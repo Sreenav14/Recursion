@@ -1,0 +1,45 @@
+services:
+  api:
+    build:
+      args:
+        INSTALL_API_MODEL_RUNTIME: "1"
+    env_file: &research_provider_env
+      - path: "${RECURSION_MODEL_PROVIDER_ENV_FILE:-./.local/model-provider.env}"
+        required: false
+    environment: &research_environment
+      RECURSION_API_MODEL_RUNTIME_CONFIG: /app/config/model-runtime.json
+      RECURSION_PLANNER_MODEL: ${RECURSION_PLANNER_MODEL:-}
+      RECURSION_RESEARCH_MODEL: ${RECURSION_RESEARCH_MODEL:-}
+      RECURSION_REASONING_MODEL: ${RECURSION_REASONING_MODEL:-}
+      RECURSION_PLANNER_PROVIDER: ${RECURSION_PLANNER_PROVIDER:-}
+      RECURSION_RESEARCH_PROVIDER: ${RECURSION_RESEARCH_PROVIDER:-}
+      RECURSION_REASONING_PROVIDER: ${RECURSION_REASONING_PROVIDER:-}
+    volumes: &research_volumes
+      - type: bind
+        source: "${RECURSION_MODEL_RUNTIME_CONFIG:?Set RECURSION_MODEL_RUNTIME_CONFIG to an approved runtime config}"
+        target: /app/config/model-runtime.json
+        read_only: true
+        bind:
+          create_host_path: false
+  research-draft:
+    profiles: [tools]
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile
+      target: api
+      args:
+        INSTALL_API_MODEL_RUNTIME: "1"
+        INSTALL_API_DATABASE: "1"
+    networks: [data, egress]
+    read_only: true
+    cap_drop: [ALL]
+    cpus: 1
+    mem_limit: 512m
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file: *research_provider_env
+    environment:
+      <<: *research_environment
+      RECURSION_RESEARCH_DSN: ${RECURSION_RESEARCH_DSN:-}
+    volumes: *research_volumes

@@ -1,0 +1,86 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Design tokens — handoff §4, values taken verbatim from the prototype.
+   Semantic names only; components never use literal colors. */
+:root {
+  --bg: #111413;
+  --rail: #181c1a;
+  --panel: #1b211e;
+  --lift: #252d28;
+  --hover: #252e28;
+  --border: #303a33;
+  --control: #728078;
+  --ink: #eef1e9;
+  --muted: #b0bcb2;
+  --sub: #98a69c;
+  --accent: #d1ef83;
+  --on: #17230d;
+  --good: #80d9a4;
+  --warn: #f0c587;
+  --bad: #ffa79f;
+  --blue: #a9c8ff;
+  --select: #303c26;
+  --shadow: 0 18px 80px #0008;
+  --railw: 220px;
+  --inspectw: 326px;
+}
+
+[data-theme="light"] {
+  --bg: #f5f5ef;
+  --rail: #eaece4;
+  --panel: #fffefa;
+  --lift: #f0f2e9;
+  --hover: #e9ede2;
+  --border: #d6dcd0;
+  --control: #778578;
+  --ink: #222c24;
+  --muted: #4f6053;
+  --sub: #5e6e61;
+  --accent: #3c691a;
+  --on: #ffffff;
+  --good: #176942;
+  --warn: #875616;
+  --bad: #a9322e;
+  --blue: #315f9e;
+  --select: #e3ecd3;
+  --shadow: 0 18px 80px #253a2528;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 14px/1.5 theme(fontFamily.sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* FocusRing (handoff §4/§7): one visible 2px focus outline everywhere. */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Tabular numbers for metric cells, IDs and elapsed values. */
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Tables scroll inside their own container, never the whole document (§3). */
+.table-scroll {
+  overflow-x: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}

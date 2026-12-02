@@ -1,0 +1,372 @@
+name: recursion
+
+services:
+  postgres:
+    image: postgres:17.11-alpine3.23
+    environment:
+      POSTGRES_DB: recursion
+      POSTGRES_USER: recursion_admin
+      POSTGRES_PASSWORD: ${RECURSION_POSTGRES_PASSWORD:-}
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks: [data]
+    cpus: 1
+    mem_limit: 512m
+    healthcheck:
+      test: [CMD-SHELL, 'PGPASSWORD="$$POSTGRES_PASSWORD" psql -w -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" -Atc "SELECT 1"']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+
+  opensearch:
+    image: opensearchproject/opensearch:3.10.1
+    environment:
+      discovery.type: single-node
+      OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+      OPENSEARCH_INITIAL_ADMIN_PASSWORD: ${RECURSION_OPENSEARCH_PASSWORD:-}
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+      - ./infrastructure/opensearch/bootstrap-benchmark.sh:/run/recursion/bootstrap-benchmark.sh:ro
+    networks:
+      data:
+        aliases: [node-0.example.com]
+    cpus: 2
+    mem_limit: 2g
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          curl --fail --silent --show-error --cacert /usr/share/opensearch/config/root-ca.pem
+          --user "admin:$$OPENSEARCH_INITIAL_ADMIN_PASSWORD"
+          'https://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=2s'
+          | grep -Eq '"timed_out"[[:space:]]*:[[:space:]]*false'
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 30s
+
+  object-store:
+    build:
+      context: .
+      dockerfile: infrastructure/storage/MinIO.Dockerfile
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - |
+        : "$${MINIO_ROOT_USER:?Set RECURSION_S3_ACCESS_KEY}" "$${MINIO_ROOT_PASSWORD:?Set RECURSION_S3_SECRET_KEY}"
+        : "$${MINIO_KMS_SECRET_KEY:?Set RECURSION_MINIO_KMS_SECRET_KEY}"
+        exec /usr/local/bin/minio server /data --address :9000
+    environment:
+      MINIO_ROOT_USER: ${RECURSION_S3_ACCESS_KEY:-}
+      MINIO_ROOT_PASSWORD: ${RECURSION_S3_SECRET_KEY:-}
+      MINIO_KMS_SECRET_KEY: ${RECURSION_MINIO_KMS_SECRET_KEY:-}
+      MINIO_BROWSER: "off"
+    volumes:
+      - minio-data:/data
+    networks: [storage]
+    cpus: 1
+    mem_limit: 1g
+    healthcheck:
+      test: [CMD, wget, -q, --spider, "http://127.0.0.1:9000/minio/health/ready"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 10s
+
+  cli:
+    profiles: [tools]
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile
+      target: cli
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cpus: 1
+    mem_limit: 256m
+    command: [smoke]
+
+  opensearch-benchmark:
+    profiles: [tools]
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile
+      target: execution
+    networks: [data]
+    read_only: true
+    cap_drop: [ALL]
+    cpus: 1
+    mem_limit: 256m
+    depends_on:
+      opensearch:
+        condition: service_healthy
+    environment:
+      RECURSION_OPENSEARCH_URL: https://node-0.example.com:9200
+      RECURSION_OPENSEARCH_CA_FILE: /run/recursion/opensearch-ca.pem
+      RECURSION_OPENSEARCH_USERNAME: recursion_benchmark
+      RECURSION_OPENSEARCH_BENCHMARK_PASSWORD: ${RECURSION_OPENSEARCH_BENCHMARK_PASSWORD:-}
+    volumes:
+      - type: bind
+        source: ./.local/opensearch-ca.pem
+        target: /run/recursion/opensearch-ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
+
+  evaluator:
+    profiles: [tools]
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile
+      target: evaluator
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cpus: 1
+    mem_limit: 256m
+
+  research-smoke:
+    profiles: [tools]
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile
+      target: research
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cpus: 1
+    mem_limit: 256m
+
+  research-live:
+    profiles: [tools]
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile
+      target: research
+    # The research image's default entrypoint is the smoke launcher;
+    # this service invokes the CLI directly with the command below.
+    entrypoint: ["python", "-m", "research.cli"]
+    command: ["research-live", "--config", "/app/config/model-runtime.json"]
+    networks: [egress]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    cpus: 1
+    mem_limit: 256m
+    env_file:
+      - path: "${RECURSION_MODEL_PROVIDER_ENV_FILE:-./.local/model-provider.env}"
+        required: false
+    environment:
+      RECURSION_MODEL_MODE: litellm
+      RECURSION_PLANNER_MODEL: ${RECURSION_PLANNER_MODEL:-}
+      RECURSION_RESEARCH_MODEL: ${RECURSION_RESEARCH_MODEL:-}
+      RECURSION_REASONING_MODEL: ${RECURSION_REASONING_MODEL:-}
+      RECURSION_PLANNER_PROVIDER: ${RECURSION_PLANNER_PROVIDER:-}
+      RECURSION_RESEARCH_PROVIDER: ${RECURSION_RESEARCH_PROVIDER:-}
+      RECURSION_REASONING_PROVIDER: ${RECURSION_REASONING_PROVIDER:-}
+      RECURSION_PLANNER_API_KEY: ${RECURSION_PLANNER_API_KEY:-}
+      RECURSION_RESEARCH_API_KEY: ${RECURSION_RESEARCH_API_KEY:-}
+      RECURSION_REASONING_API_KEY: ${RECURSION_REASONING_API_KEY:-}
+      RECURSION_PLANNER_API_BASE: ${RECURSION_PLANNER_API_BASE:-}
+      RECURSION_RESEARCH_API_BASE: ${RECURSION_RESEARCH_API_BASE:-}
+      RECURSION_REASONING_API_BASE: ${RECURSION_REASONING_API_BASE:-}
+      # Provider keys are passed by name only, and only into this service.
+      # The runtime config names the variable its route needs; Compose is
+      # a static file, so use a per-role variable above or the private
+      # provider env file for additional SDK environment settings.
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
+      COHERE_API_KEY: ${COHERE_API_KEY:-}
+      XAI_API_KEY: ${XAI_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      TOGETHERAI_API_KEY: ${TOGETHERAI_API_KEY:-}
+      FIREWORKS_API_KEY: ${FIREWORKS_API_KEY:-}
+      PERPLEXITYAI_API_KEY: ${PERPLEXITYAI_API_KEY:-}
+      AZURE_API_KEY: ${AZURE_API_KEY:-}
+      AZURE_API_BASE: ${AZURE_API_BASE:-}
+      AZURE_API_VERSION: ${AZURE_API_VERSION:-}
+    volumes:
+      - type: bind
+        source: "${RECURSION_MODEL_RUNTIME_CONFIG:-./config/model-runtime.example.json}"
+        target: /app/config/model-runtime.json
+        read_only: true
+        bind:
+          create_host_path: false
+
+  knowledge:
+    profiles: [tools]
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile
+      target: knowledge
+    networks: [data, storage]
+    read_only: true
+    cap_drop: [ALL]
+    cpus: 1
+    mem_limit: 256m
+
+  campaigns:
+    profiles: [tools]
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile
+      target: campaigns
+    networks: [data, storage]
+    read_only: true
+    cap_drop: [ALL]
+    cpus: 1
+    mem_limit: 256m
+
+  api:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile
+      target: api
+    ports:
+      - "127.0.0.1:8000:8000"
+    networks: [app, data, storage]
+    read_only: true
+    cap_drop: [ALL]
+    cpus: 1
+    mem_limit: 512m
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
+    environment:
+      RECURSION_API_JWT_SECRET: ${RECURSION_API_JWT_SECRET:-}
+      RECURSION_API_JWT_ISSUER: ${RECURSION_API_JWT_ISSUER:-https://idp.local/realms/recursion}
+      RECURSION_API_JWT_AUDIENCE: ${RECURSION_API_JWT_AUDIENCE:-recursion-api}
+      RECURSION_API_S3_ENDPOINT: http://object-store:9000
+      RECURSION_API_S3_ACCESS_KEY: ${RECURSION_API_S3_ACCESS_KEY:-}
+      RECURSION_API_S3_SECRET_KEY: ${RECURSION_API_S3_SECRET_KEY:-}
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+
+  migrate:
+    profiles: [tools]
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile
+      target: migrate
+    networks: [data]
+    read_only: true
+    cap_drop: [ALL]
+    cpus: 1
+    mem_limit: 256m
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      RECURSION_POSTGRES_HOST: postgres
+      RECURSION_MIGRATION_USER: recursion_migrator
+      RECURSION_MIGRATION_PASSWORD: ${RECURSION_MIGRATION_PASSWORD:-}
+    command: [upgrade, head]
+
+  storage-init:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile
+      target: storage-init
+    networks: [storage]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    cpus: 1
+    mem_limit: 256m
+    depends_on:
+      object-store:
+        condition: service_healthy
+    environment:
+      RECURSION_S3_ENDPOINT: http://object-store:9000
+      RECURSION_S3_ACCESS_KEY: ${RECURSION_S3_ACCESS_KEY:-}
+      RECURSION_S3_SECRET_KEY: ${RECURSION_S3_SECRET_KEY:-}
+      RECURSION_API_S3_ACCESS_KEY: ${RECURSION_API_S3_ACCESS_KEY:-}
+      RECURSION_API_S3_SECRET_KEY: ${RECURSION_API_S3_SECRET_KEY:-}
+
+  private-import:
+    profiles: [tools]
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile
+      target: private-import
+    networks: [data, storage]
+    read_only: true
+    cap_drop: [ALL]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      object-store:
+        condition: service_healthy
+    environment:
+      RECURSION_PRIVATE_IMPORT_DSN: ${RECURSION_PRIVATE_IMPORT_DSN:-}
+      RECURSION_PRIVATE_S3_ENDPOINT: http://object-store:9000
+      RECURSION_PRIVATE_S3_ACCESS_KEY: ${RECURSION_PRIVATE_S3_ACCESS_KEY:-}
+      RECURSION_PRIVATE_S3_SECRET_KEY: ${RECURSION_PRIVATE_S3_SECRET_KEY:-}
+      RECURSION_PRIVATE_S3_SESSION_TOKEN: ${RECURSION_PRIVATE_S3_SESSION_TOKEN:-}
+
+  private-evaluator:
+    profiles: [tools]
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile
+      target: private-evaluator
+    networks: [data, storage]
+    read_only: true
+    cap_drop: [ALL]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      object-store:
+        condition: service_healthy
+    environment:
+      RECURSION_PRIVATE_EVALUATOR_DSN: ${RECURSION_PRIVATE_EVALUATOR_DSN:-}
+      RECURSION_EVALUATOR_S3_ENDPOINT: http://object-store:9000
+      RECURSION_EVALUATOR_S3_ACCESS_KEY: ${RECURSION_EVALUATOR_S3_ACCESS_KEY:-}
+      RECURSION_EVALUATOR_S3_SECRET_KEY: ${RECURSION_EVALUATOR_S3_SECRET_KEY:-}
+      RECURSION_EVALUATOR_SOURCE_ACCESS_KEY: ${RECURSION_EVALUATOR_SOURCE_ACCESS_KEY:-}
+      RECURSION_EVALUATOR_SOURCE_SECRET_KEY: ${RECURSION_EVALUATOR_SOURCE_SECRET_KEY:-}
+
+  report-publisher:
+    profiles: [tools]
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile
+      target: report-publisher
+    networks: [data, storage]
+    read_only: true
+    cap_drop: [ALL]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      object-store:
+        condition: service_healthy
+    environment:
+      RECURSION_REPORT_PUBLISHER_DSN: ${RECURSION_REPORT_PUBLISHER_DSN:-}
+      RECURSION_REPORT_S3_ACCESS_KEY: ${RECURSION_REPORT_S3_ACCESS_KEY:-}
+      RECURSION_REPORT_S3_SECRET_KEY: ${RECURSION_REPORT_S3_SECRET_KEY:-}
+
+networks:
+  app:
+  data:
+    internal: true
+  storage:
+    internal: true
+  egress:
+
+volumes:
+  postgres-data:
+  opensearch-data:
+  minio-data:

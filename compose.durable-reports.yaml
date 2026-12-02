@@ -1,0 +1,10 @@
+services:
+  api:
+    build:
+      args:
+        INSTALL_API_DATABASE: "1"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      RECURSION_API_REPORT_CATALOG_DSN: ${RECURSION_API_REPORT_CATALOG_DSN:?Set the report catalog database login}

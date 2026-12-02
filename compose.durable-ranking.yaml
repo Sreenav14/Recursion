@@ -1,0 +1,15 @@
+services:
+  campaigns:
+    build:
+      args:
+        INSTALL_DURABLE_RANKING: "1"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      object-store:
+        condition: service_healthy
+    mem_limit: 512m
+    environment:
+      RECURSION_RANKING_DSN: ${RECURSION_RANKING_DSN:?Set the scoped ranking database login}
+      RECURSION_RANKING_S3_ACCESS_KEY: ${RECURSION_RANKING_S3_ACCESS_KEY:?Set the scoped ranking storage identity}
+      RECURSION_RANKING_S3_SECRET_KEY: ${RECURSION_RANKING_S3_SECRET_KEY:?Set the ranking storage secret}

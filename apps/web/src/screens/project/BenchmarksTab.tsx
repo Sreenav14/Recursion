@@ -1,0 +1,197 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
+import { sha256Hex } from "../../api/client";
+import { refreshAfterMutation, useCorpora, useDatasets, useDatasetVersions, useMe, useProtocols } from "../../api/queries";
+import { useSession } from "../../api/session";
+import { Button } from "../../components/ui/Button";
+import { Field, Input } from "../../components/ui/Input";
+import { ProblemNotice } from "../../components/ui/Notice";
+import { Select } from "../../components/ui/Select";
+import { useIdempotentAction } from "../../lib/idempotency";
+import { Link } from "../../lib/router";
+import type { ProjectScope } from "../../lib/types";
+
+export function BenchmarksTab({ scope, archived, durable = false }: { scope: ProjectScope; archived: boolean; durable?: boolean }) {
+  const { client } = useSession();
+  const me = useMe();
+  const queryClient = useQueryClient();
+  const action = useIdempotentAction();
+  const corpora = useCorpora(scope);
+  const datasets = useDatasets(scope);
+  const protocols = useProtocols(scope);
+  const [name, setName] = useState("");
+  const [existing, setExisting] = useState("");
+  const [corpus, setCorpus] = useState("");
+  const [classification, setClassification] = useState("");
+  const [file, setFile] = useState<File | null>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [dataset, setDataset] = useState("");
+  const [version, setVersion] = useState("");
+  const [protocolName, setProtocolName] = useState("");
+  const [gain, setGain] = useState("0.05");
+  const versions = useDatasetVersions(scope, dataset);
+  const role = me.data?.workspace_roles?.[scope.workspaceId];
+  const writable = !archived && (role === "owner" || role === "developer");
+  const scopeKey = [scope.workspaceId, scope.projectId];
+  const importsKey = ["dataset-imports", ...scopeKey];
+  const imports = useQuery({
+    queryKey: importsKey,
+    queryFn: () => client.listDatasetImports(scope),
+    enabled: durable,
+    refetchInterval: (query) => query.state.data?.some((row) => row.status === "queued") ? 2000 : false,
+  });
+  const readyImports = imports.data?.filter((row) => row.status === "ready").map((row) => row.id).join(",");
+  useEffect(() => {
+    if (!readyImports) return;
+    void refreshAfterMutation(queryClient, ["datasets", scope.workspaceId, scope.projectId]);
+    void refreshAfterMutation(queryClient, ["dataset-versions", scope.workspaceId, scope.projectId]);
+  }, [queryClient, readyImports, scope.workspaceId, scope.projectId]);
+  const datasetName = existing ? datasets.data?.items.find((item) => item.id === existing)?.name ?? "" : name.trim();
+  const minimumGain = Number(gain);
+  const selectedVersion = versions.data?.items.find((item) => item.id === version);
+  const selectedCorpus = corpora.data?.items.find((item) => item.id === corpus);
+
+  const upload = useMutation({
+    mutationFn: async (uploadFile: File) => {
+      if (uploadFile.size > 2 * 1024 * 1024) throw new Error("Choose a JSONL file up to 2 MiB.");
+      const form = new FormData();
+      form.set("file", uploadFile);
+      form.set("name", datasetName);
+      form.set("corpus_version_id", corpus);
+      form.set("data_classification", classification);
+      if (existing) form.set("dataset_id", existing);
+      const identity = JSON.stringify(["dataset", ...scopeKey, existing, datasetName, corpus, classification, await sha256Hex(uploadFile)]);
+      return action.run(identity, (key) => client.importDataset(scope, form, key));
+    },
+    onSuccess: (row) => {
+      setFile(null);
+      if (fileInput.current) fileInput.current.value = "";
+      if (!("splits" in row)) return refreshAfterMutation(queryClient, importsKey);
+      setDataset(row.dataset_id);
+      setVersion(row.id);
+      void refreshAfterMutation(queryClient, ["dataset-versions", ...scopeKey, row.dataset_id]);
+      return refreshAfterMutation(queryClient, ["datasets", ...scopeKey]);
+    },
+  });
+
+  const create = useMutation({
+    mutationFn: () => action.run(JSON.stringify(["protocol", ...scopeKey, protocolName.trim(), version, minimumGain]),
+      (key) => client.createProtocol(scope, protocolName.trim(), version, minimumGain, key)),
+    onSuccess: () => {
+      setProtocolName("");
+      return refreshAfterMutation(queryClient, ["protocols", ...scopeKey]);
+    },
+  });
+  const error = corpora.error ?? datasets.error ?? protocols.error ?? versions.error ?? imports.error;
+  const canImport = !!(file && corpus && classification && datasetName) && !upload.isPending;
+  const canCreate = !!(selectedVersion && protocolName.trim() && gain.trim()) &&
+    Number.isFinite(minimumGain) && minimumGain >= 0 && minimumGain <= 1 && !create.isPending;
+
+  return (
+    <div className="grid min-w-0 gap-6">
+      {error && <ProblemNotice error={error} />}
+      <section className="grid min-w-0 gap-3 rounded-lg border border-line bg-panel p-4" aria-label="Benchmark datasets">
+        <h2 className="text-base font-semibold">Benchmark datasets</h2>
+        <p className="text-sm text-muted">Use public or synthetic data. Each import pins one corpus and records distinct development, validation, and holdout splits.</p>
+        {!!imports.data?.length && (
+          <ul aria-label="Recent benchmark imports" aria-live="polite" className="grid gap-1 text-sm">
+            {imports.data.map((row) => <li key={row.id} className="break-words">
+              {row.name} · {row.status === "ready" ? "Ready" : row.status === "queued" ? "Queued" :
+                "Failed. Check that the project is active and the file has valid document IDs and all three splits."}
+            </li>)}
+          </ul>
+        )}
+        {writable && corpora.data?.items.length === 0 && <p className="text-sm text-muted">
+          Save a corpus in <Link to={`/w/${scope.workspaceId}/p/${scope.projectId}?tab=knowledge`}>Knowledge</Link> before importing a benchmark.
+        </p>}
+        {writable && !!corpora.data?.items.length && (
+          <form className="grid min-w-0 gap-3" onSubmit={(event) => {
+            event.preventDefault();
+            if (canImport && file) upload.mutate(file);
+          }}>
+            <Field label="Dataset" htmlFor="benchmark-existing">
+              <Select id="benchmark-existing" value={existing} onChange={(event) => setExisting(event.target.value)}>
+                <option value="">Create a new dataset</option>
+                {datasets.data?.items.map((row) => <option key={row.id} value={row.id}>New version of {row.name}</option>)}
+              </Select>
+            </Field>
+            {!existing && <Field label="Dataset name" htmlFor="benchmark-name">
+              <Input id="benchmark-name" value={name} maxLength={120} onChange={(event) => setName(event.target.value)} />
+            </Field>}
+            <Field label="Corpus version" htmlFor="benchmark-corpus">
+              <Select id="benchmark-corpus" value={corpus} onChange={(event) => setCorpus(event.target.value)}>
+                <option value="">Choose the corpus used by the labels</option>
+                {corpora.data?.items.map((row) => <option key={row.id} value={row.id}>{row.name} · {row.id.slice(0, 8)}</option>)}
+              </Select>
+            </Field>
+            {selectedCorpus && (
+              <details className="text-sm">
+                <summary className="cursor-pointer">Document IDs in the selected corpus</summary>
+                <ul className="mt-2 grid gap-1 break-all font-mono text-xs text-muted">
+                  {selectedCorpus.documents.map((row) => <li key={row.document_id}>{row.document_id}</li>)}
+                </ul>
+              </details>
+            )}
+            <Field label="Data classification" htmlFor="benchmark-classification">
+              <Select id="benchmark-classification" value={classification} onChange={(event) => setClassification(event.target.value)}>
+                <option value="">Choose data classification</option><option value="synthetic">Synthetic</option><option value="public">Public</option>
+              </Select>
+            </Field>
+            <Field label="Benchmark JSONL" htmlFor="benchmark-file" hint="Required fields per line: id, split, query, relevant_document_ids. Use source document IDs from the pinned corpus.">
+              <Input ref={fileInput} id="benchmark-file" type="file" accept=".jsonl"
+                onChange={(event) => setFile(event.target.files?.[0] ?? null)} />
+            </Field>
+            <div><Button variant="primary" type="submit" disabled={!canImport}>{upload.isPending ? "Importing…" : "Import benchmark"}</Button></div>
+            {upload.isError && <ProblemNotice error={upload.error} />}
+            {upload.isSuccess && "splits" in upload.data && (
+              <p role="status" className="text-sm text-positive">Benchmark version imported.</p>
+            )}
+          </form>
+        )}
+        <Field label="Browse dataset" htmlFor="benchmark-browse">
+          <Select id="benchmark-browse" value={dataset} onChange={(event) => {
+            const selected = datasets.data?.items.find((row) => row.id === event.target.value);
+            setDataset(selected?.id ?? "");
+            setVersion(selected?.latest.id ?? "");
+          }}>
+            <option value="">Choose an imported dataset</option>
+            {datasets.data?.items.map((row) => <option key={row.id} value={row.id}>{row.name}</option>)}
+          </Select>
+        </Field>
+        {dataset && <Field label="Dataset version" htmlFor="benchmark-version">
+          <Select id="benchmark-version" value={version} onChange={(event) => setVersion(event.target.value)}>
+            <option value="">Choose a version</option>
+            {versions.data?.items.map((row) => <option key={row.id} value={row.id}>{row.id.slice(0, 8)}</option>)}
+          </Select>
+        </Field>}
+        {selectedVersion && <ul className="grid gap-1 text-sm">
+          {selectedVersion.splits.map((split) => <li key={split.split} className="break-all">
+            <span className="capitalize">{split.split}</span> · {split.question_count} questions · <code>{split.sha256.slice(0, 12)}</code>
+          </li>)}
+        </ul>}
+      </section>
+      <section className="grid min-w-0 gap-3 rounded-lg border border-line bg-panel p-4" aria-label="Evaluation protocols">
+        <h2 className="text-base font-semibold">Evaluation protocols</h2>
+        <p className="text-sm text-muted">A protocol pins one benchmark version and a minimum Recall@10 gain. Frozen campaigns use those settings for evaluation.</p>
+        {writable && selectedVersion && <form className="grid gap-3" onSubmit={(event) => {
+          event.preventDefault();
+          if (canCreate) create.mutate();
+        }}>
+          <Field label="Protocol name" htmlFor="protocol-name">
+            <Input id="protocol-name" value={protocolName} maxLength={120} onChange={(event) => setProtocolName(event.target.value)} />
+          </Field>
+          <Field label="Minimum gain (0–1)" htmlFor="protocol-gain">
+            <Input id="protocol-gain" inputMode="decimal" value={gain} onChange={(event) => setGain(event.target.value)} />
+          </Field>
+          <div><Button type="submit" variant="primary" disabled={!canCreate}>{create.isPending ? "Saving…" : "Save protocol"}</Button></div>
+          {create.isError && <ProblemNotice error={create.error} />}
+          {create.isSuccess && <p role="status" className="text-sm text-positive">Protocol saved and available in campaign setup.</p>}
+        </form>}
+        {writable && !selectedVersion && <p className="text-sm text-muted">Choose a dataset version to create a protocol.</p>}
+        <ul className="grid gap-1 text-sm">
+          {protocols.data?.items.map((row) => <li key={row.id}>{row.name} · Recall@10 · minimum gain {row.minimum_gain}</li>)}
+        </ul>
+      </section>
+    </div>
+  );
+}

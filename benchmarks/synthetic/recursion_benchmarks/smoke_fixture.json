@@ -1,0 +1,27 @@
+{
+  "documents": {
+    "a01": "Backup backup backup planning requires many teams to document the full storage retention calendar and escalation route.",
+    "a02": "Backup backup backup rotation can stagger snapshots across multiple regions during routine maintenance windows.",
+    "a03": "Backup backup backup costs depend on retention windows and the size of the data retained each week.",
+    "a04": "Backup backup backup storage growth is estimated from historical write patterns and retained object versions.",
+    "a05": "Backup backup backup vendors often support tiered retention and separate auditing for stored records.",
+    "a06": "Backup backup backup jobs are scheduled overnight to reduce interference with high traffic workloads.",
+    "a07": "Backup backup backup calendars describe which datasets will be copied during every scheduled maintenance window.",
+    "a08": "Backup backup backup retention policies specify expiration schedules and administrative review for archived records.",
+    "a09": "Backup backup backup inventories enumerate location and ownership for all current snapshots across environments.",
+    "a10": "Backup backup backup encryption uses managed keys with rotation and audit controls for retained copies.",
+    "restore": "Backup restore retrieves snapshots.",
+    "recovery-check": "After restoration, a checksum verifies integrity.",
+    "versioning": "A checksum helps identify a version of an artifact."
+  },
+  "questions": {
+    "q1": "backup restore",
+    "q2": "checksum integrity",
+    "q3": "checksum version"
+  },
+  "relevance": {
+    "q1": ["restore"],
+    "q2": ["recovery-check"],
+    "q3": ["versioning"]
+  }
+}

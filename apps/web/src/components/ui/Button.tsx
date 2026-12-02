@@ -1,0 +1,32 @@
+import { type ButtonHTMLAttributes, forwardRef } from "react";
+
+type Variant = "primary" | "default" | "ghost" | "danger";
+
+const VARIANTS: Record<Variant, string> = {
+  primary:
+    "bg-brand text-onbrand border-brand font-semibold hover:brightness-95",
+  default: "bg-panel text-ink border-line hover:bg-hover hover:border-control",
+  ghost: "bg-transparent text-muted border-transparent hover:bg-hover hover:text-ink",
+  danger: "bg-panel text-failure border-failure hover:bg-hover",
+};
+
+interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  variant?: Variant;
+}
+
+export function buttonClass(variant: Variant = "default", className = "") {
+  return `inline-flex min-h-9 items-center justify-center gap-2 whitespace-nowrap rounded-md border px-3 py-1.5 text-[13px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-55 ${VARIANTS[variant]} ${className}`;
+}
+
+/** 36–40px buttons, 6–10px corners, distinguishable boundaries (§4). */
+export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
+  ({ variant = "default", className = "", type = "button", ...props }, ref) => (
+    <button
+      ref={ref}
+      type={type}
+      className={buttonClass(variant, className)}
+      {...props}
+    />
+  ),
+);
+Button.displayName = "Button";

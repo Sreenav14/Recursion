@@ -1,0 +1,17 @@
+services:
+  api:
+    depends_on:
+      opensearch:
+        condition: service_healthy
+    environment:
+      RECURSION_API_OPENSEARCH_URL: https://node-0.example.com:9200
+      RECURSION_API_OPENSEARCH_USERNAME: recursion_campaign
+      RECURSION_API_OPENSEARCH_PASSWORD: ${RECURSION_API_OPENSEARCH_PASSWORD:?Set the scoped campaign search password}
+      RECURSION_API_OPENSEARCH_CA_FILE: /run/recursion/opensearch-ca.pem
+    volumes:
+      - type: bind
+        source: ./.local/opensearch-ca.pem
+        target: /run/recursion/opensearch-ca.pem
+        read_only: true
+        bind:
+          create_host_path: false

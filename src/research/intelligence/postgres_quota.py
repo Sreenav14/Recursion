@@ -1,0 +1,94 @@
+"""Share provider admission windows across durable gateway processes."""
+
+from .gateway import QuotaReservation, QuotaWindow
+from .gateway_errors import GatewayError, QuotaExhausted, UnknownQuotaLimit
+
+
+class PostgresQuotaWindows:
+    def __init__(self, connect):
+        self._connect = connect
+
+    def open_window(self, scope_key, dimension, start, end, limit):
+        with self._connect() as connection, connection.transaction(), connection.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                           (f"provider-quota:{scope_key}:{dimension}",))
+            cursor.execute("""
+                SELECT window_start, window_end, limit_units FROM ar.provider_quota_windows
+                WHERE scope_key = %s AND dimension = %s AND window_start < %s AND window_end > %s
+            """, (scope_key, dimension, end, start))
+            existing = cursor.fetchall()
+            if existing:
+                if existing != [(start, end, limit)]:
+                    raise ValueError("A provider quota window conflicts with the registered window.")
+            else:
+                cursor.execute("""
+                    INSERT INTO ar.provider_quota_windows (scope_key, dimension, window_start, window_end, limit_units)
+                    VALUES (%s, %s, %s, %s, %s)
+                """, (scope_key, dimension, start, end, limit))
+
+    def windows(self, scope_key, dimension):
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT window_start, window_end, limit_units, reserved_units, used_units, cooldown_until, version
+                FROM ar.provider_quota_windows WHERE scope_key = %s AND dimension = %s ORDER BY window_start
+            """, (scope_key, dimension))
+            return [QuotaWindow(scope_key, dimension, *row) for row in cursor.fetchall()]
+
+    def reserve(self, scope_key, dimension, units, now):
+        if units <= 0:
+            raise ValueError("quota reservation units must be positive")
+        with self._connect() as connection, connection.transaction(), connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT window_start, window_end, limit_units, reserved_units, used_units, cooldown_until
+                FROM ar.provider_quota_windows WHERE scope_key = %s AND dimension = %s
+                    AND window_start <= %s AND window_end > %s
+                ORDER BY window_start LIMIT 1 FOR UPDATE
+            """, (scope_key, dimension, now, now))
+            row = cursor.fetchone()
+            if row is None:
+                future = [window.window_start for window in self.windows(scope_key, dimension)
+                          if window.window_start > now]
+                if future:
+                    raise QuotaExhausted("Wait for the next configured provider quota window.",
+                                         scope_key=scope_key, dimension=dimension, next_eligible_at=min(future))
+                raise UnknownQuotaLimit("No active provider quota window.")
+            start, end, limit, reserved, used, cooldown = row
+            if limit is None:
+                raise UnknownQuotaLimit("The provider quota limit is unknown.")
+            blocked_until = [end] if used + reserved + units > limit else []
+            if cooldown is not None and now < cooldown:
+                blocked_until.append(cooldown)
+            if blocked_until:
+                raise QuotaExhausted("The provider quota is exhausted.", scope_key=scope_key, dimension=dimension,
+                                     next_eligible_at=max(blocked_until))
+            cursor.execute("""
+                UPDATE ar.provider_quota_windows SET reserved_units = reserved_units + %s,
+                    version = version + 1, updated_at = clock_timestamp()
+                WHERE (scope_key, dimension, window_start) = (%s, %s, %s)
+            """, (units, scope_key, dimension, start))
+            return QuotaReservation(scope_key, dimension, start, units)
+
+    def settle(self, reservation, actual_units):
+        if actual_units < 0:
+            raise ValueError("actual quota units must be non-negative")
+        with self._connect() as connection, connection.transaction(), connection.cursor() as cursor:
+            cursor.execute("""
+                UPDATE ar.provider_quota_windows SET reserved_units = reserved_units - %s,
+                    used_units = used_units + %s, version = version + 1, updated_at = clock_timestamp()
+                WHERE (scope_key, dimension, window_start) = (%s, %s, %s) AND reserved_units >= %s
+            """, (reservation.units, actual_units, reservation.scope_key, reservation.dimension,
+                  reservation.window_start, reservation.units))
+            if cursor.rowcount != 1:
+                raise GatewayError("The stored provider reservation is no longer available.")
+
+    def release(self, reservation):
+        self.settle(reservation, 0)
+
+    def cooldown(self, scope_key, dimension, until, now):
+        with self._connect() as connection, connection.transaction(), connection.cursor() as cursor:
+            cursor.execute("""
+                UPDATE ar.provider_quota_windows SET cooldown_until = %s,
+                    version = version + 1, updated_at = clock_timestamp()
+                WHERE scope_key = %s AND dimension = %s AND window_end > %s AND window_start < %s
+                    AND (cooldown_until IS NULL OR cooldown_until < %s)
+            """, (until, scope_key, dimension, now, until, until))

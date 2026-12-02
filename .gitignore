@@ -15,6 +15,8 @@ downloads/
 eggs/
 .eggs/
 lib/
+!apps/web/src/lib/
+apps/web/node_modules/
 lib64/
 parts/
 sdist/
@@ -151,6 +153,9 @@ activemq-data/
 
 # Environments
 .env
+.env.*
+!.env.example
+.local/
 .envrc
 .venv
 env/

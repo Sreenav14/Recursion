@@ -1,0 +1,60 @@
+[build-system]
+requires = ["uv_build>=0.9.7,<0.10"]
+build-backend = "uv_build"
+
+[project]
+name = "research"
+version = "0.1.0"
+description = "A local research laboratory for measurable retrieval experiments"
+requires-python = ">=3.11"
+readme = "README.md"
+dependencies = [
+    # The core package is NOT stdlib-only: kernel contracts, candidate
+    # configs, evaluation records and campaign state are pydantic models.
+    "pydantic>=2.12,<3",
+]
+
+[project.optional-dependencies]
+# Role extras — one per runtime, mirroring the worker images. The Docker
+# builds install from workers/*/requirements.txt, which are exported
+# from this file + uv.lock (never hand-edit the pins there).
+api = [
+    "fastapi>=0.142,<1",
+    "uvicorn>=0.30,<1",
+    # FastAPI Form/File endpoints (source upload) hard-require it at
+    # runtime; it was previously only present by accident of environment.
+    "python-multipart>=0.0.20,<1",
+]
+agents = [
+    "langgraph>=1.0,<2",
+    "langchain-core>=1.0,<2",
+    # Hard import in intelligence/langchain.py and orchestration/smoke.py
+    # (tracing_context); tracing itself stays opt-in at runtime.
+    "langsmith>=0.1,<1",
+]
+models = [
+    # LiteLLM SDK only (not the Proxy distribution). The model gateway
+    # remains Recursion's policy, quota, replay and pricing boundary.
+    "litellm-core>=1.111,<2",
+]
+data = [
+    "alembic>=1.19,<2",
+    "sqlalchemy>=2.0,<2.2",
+    "psycopg[binary]>=3.1,<4",
+]
+storage = [
+    "boto3>=1.34,<2",
+]
+
+[dependency-groups]
+# Test/development toolchain: uv sync --all-extras --group dev
+dev = [
+    "httpx>=0.28,<1",
+]
+
+[project.scripts]
+research = "research.cli:main"
+
+[tool.uv.build-backend]
+module-name = "research"
+data = { purelib = "benchmarks/synthetic" }

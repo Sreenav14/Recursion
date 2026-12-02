@@ -1,0 +1,52 @@
+services:
+  api:
+    build:
+      args:
+        INSTALL_API_MODEL_RUNTIME: "1"
+    depends_on:
+      opensearch:
+        condition: service_healthy
+    env_file: &knowledge_provider_env
+      - path: "${RECURSION_MODEL_PROVIDER_ENV_FILE:-./.local/model-provider.env}"
+        required: false
+    environment: &knowledge_environment
+      RECURSION_EMBEDDING_MODEL: ${RECURSION_EMBEDDING_MODEL:?Set a LiteLLM embedding provider/model}
+      RECURSION_EMBEDDING_API_BASE: ${RECURSION_EMBEDDING_API_BASE:-}
+      RECURSION_EMBEDDING_API_KEY: ${RECURSION_EMBEDDING_API_KEY:-}
+      RECURSION_EMBEDDING_DAILY_REQUEST_LIMIT: ${RECURSION_EMBEDDING_DAILY_REQUEST_LIMIT:-}
+      RECURSION_EMBEDDING_DAILY_TOKEN_LIMIT: ${RECURSION_EMBEDDING_DAILY_TOKEN_LIMIT:-}
+      RECURSION_EMBEDDING_DAILY_BUDGET_MICROS: ${RECURSION_EMBEDDING_DAILY_BUDGET_MICROS:-}
+      RECURSION_EMBEDDING_INPUT_MICROS_PER_MILLION: ${RECURSION_EMBEDDING_INPUT_MICROS_PER_MILLION:-}
+      RECURSION_KNOWLEDGE_OPENSEARCH_URL: https://node-0.example.com:9200
+      RECURSION_KNOWLEDGE_OPENSEARCH_USERNAME: recursion_knowledge
+      RECURSION_KNOWLEDGE_OPENSEARCH_PASSWORD: ${RECURSION_KNOWLEDGE_OPENSEARCH_PASSWORD:?Set the scoped knowledge search password}
+      RECURSION_KNOWLEDGE_OPENSEARCH_CA_FILE: /run/recursion/opensearch-ca.pem
+    volumes: &knowledge_volumes
+      - type: bind
+        source: ./.local/opensearch-ca.pem
+        target: /run/recursion/opensearch-ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
+  knowledge:
+    build:
+      target: api
+      args:
+        INSTALL_API_MODEL_RUNTIME: "1"
+        INSTALL_API_DATABASE: "1"
+    networks: [data, storage, egress]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      object-store:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+    env_file: *knowledge_provider_env
+    environment:
+      <<: *knowledge_environment
+      RECURSION_KNOWLEDGE_DSN: ${RECURSION_KNOWLEDGE_DSN:-}
+      RECURSION_API_S3_ENDPOINT: http://object-store:9000
+      RECURSION_API_S3_ACCESS_KEY: ${RECURSION_KNOWLEDGE_S3_ACCESS_KEY:-}
+      RECURSION_API_S3_SECRET_KEY: ${RECURSION_KNOWLEDGE_S3_SECRET_KEY:-}
+    volumes: *knowledge_volumes
