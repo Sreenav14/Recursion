@@ -33,11 +33,12 @@ import json
 from dataclasses import asdict
 from datetime import datetime, timezone
 from itertools import islice
+from math import ceil
 from typing import Literal
 from urllib.parse import quote
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Query, Request, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
@@ -49,6 +50,7 @@ from ..campaigns.budget import ApprovalStatus, BudgetApproval
 from ..campaigns.reporting import CampaignReport
 from ..campaigns.state import ACTIVE_STATES
 from ..experiments.opensearch import OpenSearchError
+from ..experiments.local_word_vectors import NoVectorSignal
 from ..experiments.config import CandidateConfig, validate_candidate
 from ..kernel import Problem, Scope, fingerprint
 from ..knowledge.embeddings import EmbeddingError
@@ -66,7 +68,7 @@ from .contracts import (
     FreezeRequest, HypothesisView, KnowledgeBuildView, KnowledgeCorpusView, MembershipView, MetricView,
     Page, ProjectCreate, ProjectPatch,
     ProjectView, ProtocolCreate, ProtocolView, RoleAssignment, SourceVersionView, SplitSummary,
-    UserView, WorkspaceCreate, WorkspaceView,
+    UserView, WorkerCapabilitiesView, WorkspaceCreate, WorkspaceView,
 )
 from .object_storage import MemoryObjectStorage, ObjectRef, ObjectStorageError, sha256_hex
 from .durable_reports import PostgresReportCatalog
@@ -476,7 +478,11 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
     @app.exception_handler(EmbeddingError)
     async def embedding_unavailable(request: Request, error: EmbeddingError):
         if getattr(error, "code", None) == "embedding_quota_exhausted":
-            return await problem_handler(request, Problem(429, "EMBEDDING_QUOTA_EXHAUSTED", "Too Many Requests", str(error)))
+            response = await problem_handler(
+                request, Problem(429, "EMBEDDING_QUOTA_EXHAUSTED", "Too Many Requests", str(error)))
+            if (retry_at := getattr(error, "retry_at", None)) is not None:
+                response.headers["Retry-After"] = str(max(1, ceil((retry_at - datetime.now(timezone.utc)).total_seconds())))
+            return response
         problem = Problem(503, "EMBEDDING_UNAVAILABLE", "Service Unavailable",
                           str(error))
         return JSONResponse(status_code=503, content=problem.to_dict(request.state.request_id))
@@ -523,6 +529,9 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
     @app.get("/api/v1/workspaces")
     def list_workspaces(who: Principal = Depends(principal),
                         limit: int = Query(default=50, ge=1, le=100), cursor: str | None = Query(default=None)):
+        if runtime_mode is ApiMode.DURABLE:
+            persisted = report_catalog.workspaces(who, **catalog_page(limit, cursor))
+            return keyset_page([item.model_dump(mode="json") for item, _ in persisted], limit, cursor)
         items = [WorkspaceView(id=record.id, name=record.name).model_dump(mode="json")
                  for record in store.workspaces.copy().values()
                  if who.subject in store.memberships.get(record.id, ())]
@@ -645,9 +654,10 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         except Problem as error:
             if error.status != 404 or report_catalog is None:
                 raise
-            items = report_catalog.projects(workspace_id, who)
+            items = report_catalog.projects(workspace_id, who, status=status, **catalog_page(limit, cursor))
             if items is None:
                 raise
+            return model_page(items, limit, cursor)
         else:
             items = [project_view(p) for p in store.projects.copy().values() if p.workspace_id == workspace_id]
         return model_page([item for item in items if status is None or item.status == status], limit, cursor)
@@ -981,10 +991,11 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                        cursor: str | None = Query(default=None), status: str | None = Query(default=None, max_length=32)):
         view = get_project(request, workspace_id, project_id, who)
         if view.durable:
-            records = report_catalog.campaigns(Scope(workspace_id=workspace_id, project_id=project_id), who)
+            records = report_catalog.campaigns(Scope(workspace_id=workspace_id, project_id=project_id), who,
+                                               status=status, **catalog_page(limit, cursor))
             if records is None:
                 raise _not_found("Project")
-            return model_page([record for record in records if status is None or record.status == status], limit, cursor)
+            return model_page(records, limit, cursor)
         items = [campaign_view(c) for c in service.list_campaigns(
             workspace_id=workspace_id, project_id=project_id) if status is None or c.status == status]
         return keyset_page(items, limit, cursor)
@@ -1092,25 +1103,60 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
             raise _not_found("Campaign")
         return view
 
+    @app.get(P + "/worker-capabilities", response_model=WorkerCapabilitiesView)
+    def worker_capabilities(proj=Depends(content_project), who: Principal = Depends(principal)):
+        if not isinstance(proj, ProjectView):
+            raise _not_found("Durable project")
+        capabilities = report_catalog.worker_capabilities(content_scope(proj), who)
+        if capabilities is None:
+            raise _not_found("Project")
+        return {"items": capabilities}
+
     @app.post(C + "/research-rounds", status_code=202)
     def queue_draft_research(body: DraftResearchRequest, campaign_id: UUID, proj=Depends(content_project),
                              who: Principal = Depends(principal)):
         if not isinstance(proj, ProjectView):
             raise _not_found("Durable campaign")
+        scope = content_scope(proj)
+        existing = report_catalog.draft_research(scope, who, campaign_id)
+        if existing is None:
+            raise _not_found("Campaign")
+        if existing["status"] != "unrequested":
+            if existing["max_rounds"] != body.rounds:
+                raise Problem(409, "RESEARCH_ALREADY_REQUESTED", "Conflict",
+                              "This draft already has a research run with a different round limit.")
+            replay = report_catalog.draft_research(scope, who, campaign_id, rounds=body.rounds)
+            if replay is None:
+                raise _not_found("Writable campaign")
+            return replay
         if model_runtime is None:
             raise Problem(503, "MODEL_RUNTIME_UNAVAILABLE", "Service Unavailable",
                           "Configure the research model and launch the project research worker.")
-        view = report_catalog.draft_research(content_scope(proj), who, campaign_id, rounds=body.rounds)
+        capabilities = report_catalog.worker_capabilities(scope, who) or ()
+        if not any(item["capability"] == "research" and item["state"] in ("ready", "busy")
+                   for item in capabilities):
+            raise Problem(503, "RESEARCH_WORKER_UNAVAILABLE", "Service Unavailable",
+                          "The scoped research worker has not reported readiness.")
+        view = report_catalog.draft_research(scope, who, campaign_id, rounds=body.rounds)
         if view is None:
             raise _not_found("Writable campaign")
         return view
 
     @app.patch(C + "/research-rounds")
     def change_draft_research(body: DraftResearchControl, campaign_id: UUID, proj=Depends(content_project),
-                              who: Principal = Depends(principal)):
+                              who: Principal = Depends(principal),
+                              key: str | None = Header(default=None, alias="Idempotency-Key"),
+                              match: str | None = Header(default=None, alias="If-Match")):
         if not isinstance(proj, ProjectView):
             raise _not_found("Durable campaign")
-        view = report_catalog.draft_research(content_scope(proj), who, campaign_id, action=body.action)
+        if key is None or not 1 <= len(key.strip()) <= 128:
+            raise Problem(400, "IDEMPOTENCY_KEY_REQUIRED", "Bad Request", "Supply a valid Idempotency-Key header.")
+        try:
+            revision = None if match is None else int(match.strip().removeprefix("W/").strip('"'))
+        except ValueError:
+            revision = -1
+        view = report_catalog.draft_research(content_scope(proj), who, campaign_id, action=body.action,
+                                             key=key.strip(), expected_revision=revision)
         if view is None:
             raise _not_found("Writable campaign")
         return view
@@ -1682,14 +1728,18 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
     def durable_knowledge():
         if knowledge_index is None:
             raise Problem(503, "KNOWLEDGE_NOT_CONFIGURED", "Service Unavailable",
-                          "Configure OpenSearch and a 1536-dimensional embedding model for durable knowledge.")
+                          "Configure OpenSearch for durable knowledge indexing and search.")
         return knowledge_index
 
-    @app.get(P + "/knowledge/corpora", response_model=list[KnowledgeCorpusView])
-    def list_knowledge_corpora(workspace_id: UUID, project_id: UUID, who: Principal = Depends(principal)):
+    @app.get(P + "/knowledge/corpora", response_model=list[KnowledgeCorpusView] | Page[KnowledgeCorpusView])
+    def list_knowledge_corpora(workspace_id: UUID, project_id: UUID, who: Principal = Depends(principal),
+                              paged: bool = False, limit: int = Query(50, ge=1, le=100), cursor: str | None = None):
         scope = Scope(workspace_id=workspace_id, project_id=project_id)
         if report_catalog is None or report_catalog.project(scope, who) is None:
             raise _not_found("Project")
+        if paged or cursor is not None:
+            corpora = report_catalog.knowledge_corpora(scope, who, **catalog_page(limit, cursor)) or []
+            return model_page([KnowledgeCorpusView(**row) for row in corpora], limit, cursor)
         return report_catalog.knowledge_corpora(scope, who) or []
 
     @app.get(P + "/knowledge/index/{corpus_version_id}", response_model=KnowledgeBuildView,
@@ -1700,6 +1750,9 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         status = report_catalog.knowledge_status(scope, who, corpus_version_id, knowledge_index) if report_catalog else None
         if status is None:
             raise _not_found("Frozen corpus")
+        modes = getattr(knowledge_index, "retrieval_modes", None)
+        if isinstance(modes, tuple):
+            status = {**status, "retrieval_modes": list(modes)}
         return status
 
     @app.put(P + "/knowledge/index/{corpus_version_id}", status_code=202, response_model=KnowledgeBuildView,
@@ -1709,9 +1762,13 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         scope = Scope(workspace_id=workspace_id, project_id=project_id)
         if report_catalog is None or report_catalog.project(scope, who) is None:
             raise _not_found("Project")
-        status = report_catalog.queue_knowledge_build(scope, who, corpus_version_id, durable_knowledge())
+        index = durable_knowledge()
+        status = report_catalog.queue_knowledge_build(scope, who, corpus_version_id, index)
         if status is None:
             raise _not_found("Writable frozen corpus")
+        modes = getattr(index, "retrieval_modes", None)
+        if isinstance(modes, tuple):
+            status = {**status, "retrieval_modes": list(modes)}
         if status["status"] == "ready":
             return JSONResponse(content=KnowledgeBuildView(**status).model_dump(mode="json", exclude_none=True))
         return status
@@ -1739,7 +1796,20 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                     raise Problem(503, "EMBEDDING_ACCOUNTING_UNAVAILABLE", "Service Unavailable",
                                   "Configure embedding limits before running a semantic search.")
                 return embedding_meter.embed(scope, [text])[0]
-            return {"items": index.search(scope, build[0], q.strip(), limit, embed=embed, mode=mode or "vector")}
+            modes = getattr(index, "retrieval_modes", ("bm25", "vector", "hybrid"))
+            if not isinstance(modes, tuple):
+                modes = ("bm25", "vector", "hybrid")
+            effective_mode = mode or ("vector" if "vector" in modes else "bm25")
+            if effective_mode not in modes:
+                raise Problem(422, "KNOWLEDGE_MODE_UNAVAILABLE", "Validation Failed",
+                              "The ready knowledge generation does not support that retrieval mode.")
+            try:
+                return {"items": index.search(scope, build[0], q.strip(), limit,
+                                              embed=None if getattr(index, "local_embedding", False) is True else embed,
+                                              mode=effective_mode)}
+            except NoVectorSignal:
+                raise Problem(422, "KNOWLEDGE_QUERY_NO_VECTOR_SIGNAL", "Validation Failed",
+                              "The local semantic profile could not represent this query. Choose Keyword to search it.") from None
         if mode not in (None, "bm25"):
             raise Problem(422, "KNOWLEDGE_MODE_UNAVAILABLE", "Validation Failed",
                           "Choose a persisted corpus for vector or hybrid retrieval.")

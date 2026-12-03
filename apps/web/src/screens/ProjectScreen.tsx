@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { refreshAfterMutation, useMe, useProject } from "../api/queries";
 import { useSession } from "../api/session";
 import type { ProjectScope } from "../lib/types";
@@ -35,6 +35,12 @@ export function ProjectScreen({ scope }: { scope: ProjectScope }) {
   const role = useMe().data?.workspace_roles?.[scope.workspaceId];
   const { client } = useSession();
   const cache = useQueryClient();
+  const workers = useQuery({
+    queryKey: ["workers", scope.workspaceId, scope.projectId],
+    queryFn: () => client.getWorkerCapabilities(scope),
+    enabled: project.data?.durable === true,
+    refetchInterval: 15_000,
+  });
   const [rename, setRename] = useState("");
   const [archiving, setArchiving] = useState(false);
   const update = useMutation({
@@ -74,6 +80,17 @@ export function ProjectScreen({ scope }: { scope: ProjectScope }) {
         </div>
         <p className="tnum mt-1 font-mono text-[11px] text-subtle">{project.data.id}</p>
       </div>
+      {project.data.durable && <details className="text-sm">
+        <summary>Worker status</summary>
+        {workers.isError && <ProblemNotice error={workers.error} />}
+        {workers.isPending && <p role="status">Checking workers…</p>}
+        <ul className="mt-2 grid gap-1 sm:grid-cols-2">
+          {workers.data?.map(worker => <li key={worker.capability} className="flex gap-2">
+            <span>{worker.capability}</span><Chip tone={worker.state === "ready" ? "positive" : "neutral"}>{worker.state}</Chip>
+            {worker.pending > 0 && <span className="text-muted">{worker.pending} pending</span>}
+          </li>)}
+        </ul>
+      </details>}
       {project.data.status === "active" && (role === "owner" || role === "developer") && (
         <details className="text-sm">
           <summary>Project settings</summary>

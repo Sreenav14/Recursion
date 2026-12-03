@@ -1,15 +1,113 @@
 """Reserve campaign spend and persist model results before graph replay."""
 
 import json
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 
 from pydantic import ValidationError
 
 from ..intelligence.gateway_errors import GatewayError, PricingError, ProviderRateLimit, QuotaExhausted, UnknownQuotaLimit
-from ..intelligence.postgres_quota import lock_request_token_windows
+from ..intelligence.postgres_quota import lock_request_token_windows, settled_units
 from ..intelligence.pricing import quote as price_quote
 from ..intelligence.provider_approval import require_verified_zero_rate
 from ..kernel import fingerprint
 from .jobs import PostgresJobs
+
+MAX_PROVIDER_ATTEMPTS = 3
+MAX_MODEL_TOKENS_PER_ROUND = 32_000
+MAX_MODEL_ATTEMPTS_PER_ROUND = 15
+MAX_TOOL_CALLS_PER_ROUND = 4
+MAX_PROVIDER_SECONDS_PER_ROUND = 300
+
+
+def _check_cumulative_budget(cursor, identity, rounds, estimated_tokens):
+    cursor.execute("""
+        SELECT count(*), coalesce(sum(GREATEST(coalesce((estimated_usage->>'tokens')::bigint, 0),
+            coalesce((usage->>'total_tokens')::bigint, 0))), 0),
+            coalesce(sum(extract(epoch FROM (completed_at - dispatched_at))), 0)
+        FROM ar.provider_quota_operations
+        WHERE (workspace_id, project_id, campaign_id) = (%s, %s, %s)
+    """, identity)
+    attempts, tokens, provider_seconds = cursor.fetchone()
+    if (attempts >= rounds * MAX_MODEL_ATTEMPTS_PER_ROUND
+            or tokens + estimated_tokens > rounds * MAX_MODEL_TOKENS_PER_ROUND
+            or provider_seconds >= rounds * MAX_PROVIDER_SECONDS_PER_ROUND):
+        raise DraftResearchStopped("campaign_resource_limit")
+
+
+def _audit_tool(cursor, identity, request, context_digest, rounds):
+    task = request.task
+    if task is None or not task.spec.tool_names:
+        return
+    if len(task.spec.tool_names) != 1 or task.spec.max_tool_calls != 1:
+        raise DraftResearchStopped("research_tool_grant_changed")
+    tool = task.spec.tool_names[0]
+    ids = (*identity, task.id)
+    cursor.execute("""
+        SELECT tool_name, context_sha256 FROM ar.research_tool_audit
+        WHERE (workspace_id, project_id, campaign_id, task_id) = (%s, %s, %s, %s)
+    """, ids)
+    existing = cursor.fetchone()
+    if existing is not None and existing != (tool, context_digest):
+        raise DraftResearchStopped("research_tool_grant_changed")
+    if existing is None:
+        cursor.execute("""
+            SELECT count(*) FROM ar.research_tool_audit
+            WHERE (workspace_id, project_id, campaign_id) = (%s, %s, %s)
+        """, identity)
+        if cursor.fetchone()[0] >= rounds * MAX_TOOL_CALLS_PER_ROUND:
+            raise DraftResearchStopped("campaign_resource_limit")
+    refs = [
+        {"source_version": str(item.source_version_id), "chunk": item.chunk_id, "sha256": item.excerpt_sha256}
+        for item in task.development_sources or ()
+    ]
+    refs.extend({"experiment": str(item.experiment_id)} for item in task.development_history or ())
+    refs.extend({"finding": str(item.finding_id), "campaign": str(item.campaign_id), "revision": item.revision}
+                for item in task.project_findings or ())
+    refs.extend({"task": str(item.task_id)} for item in task.development_findings or ())
+    if task.retrieval_evidence is not None:
+        refs.extend({"development_query": item.query_id} for item in task.retrieval_evidence.misses)
+    encoded_refs = json.dumps(refs)
+    cursor.execute("""
+        SELECT t.id
+        FROM ar.tasks t JOIN ar.agents a ON (a.workspace_id, a.project_id, a.campaign_id, a.id) =
+            (t.workspace_id, t.project_id, t.campaign_id, t.agent_id)
+        WHERE (t.workspace_id, t.project_id, t.campaign_id, t.id) = (%s, %s, %s, %s)
+            AND t.agent_id = %s AND t.status = 'running' AND a.status = 'active'
+            AND (a.approved_grants->'tool_names') ? %s
+            AND NOT EXISTS (SELECT FROM jsonb_array_elements(%s::jsonb) AS refs(item)
+                WHERE item ? 'source_version' AND NOT EXISTS (
+                    SELECT FROM ar.source_versions v JOIN ar.sources s
+                        ON (s.workspace_id, s.project_id, s.id) = (v.workspace_id, v.project_id, v.source_id)
+                    WHERE (v.workspace_id, v.project_id, v.id) = (t.workspace_id, t.project_id, (item->>'source_version')::uuid)
+                        AND s.status = 'active' AND v.status = 'ready'))
+            AND NOT EXISTS (SELECT FROM jsonb_array_elements(%s::jsonb) AS refs(item)
+                WHERE item ? 'finding' AND NOT EXISTS (
+                    SELECT FROM ar.research_findings f
+                    WHERE (f.workspace_id, f.project_id, f.campaign_id, f.id) =
+                        (t.workspace_id, t.project_id, (item->>'campaign')::uuid, (item->>'finding')::uuid)
+                        AND f.status = 'active' AND f.revision = (item->>'revision')::integer
+                        AND f.evaluation_id IS NULL AND f.agent_id IS NOT NULL))
+    """, (*ids, task.agent_id, tool, encoded_refs, encoded_refs))
+    if cursor.fetchone() != (task.id,):
+        raise DraftResearchStopped("research_tool_grant_changed")
+    if existing is None:
+        cursor.execute("""
+            INSERT INTO ar.research_tool_audit
+                (workspace_id, project_id, campaign_id, task_id, tool_name, context_sha256, evidence_refs)
+            VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
+        """, (*ids, tool, context_digest, encoded_refs))
+
+
+def _rate_limit_due(error, attempt, now, operation):
+    if error.cooldown_until is not None and error.cooldown_until > now:
+        return error.cooldown_until
+    if error.retry_after_seconds is not None and 0 < error.retry_after_seconds <= 86400:
+        return now + timedelta(seconds=error.retry_after_seconds)
+    if error.retry_after_seconds is not None and error.retry_after_seconds > 86400:
+        return None
+    jitter_ms = int.from_bytes(sha256(operation.encode()).digest()[:2], "big") % 5000
+    return now + timedelta(seconds=15 * 2 ** (attempt - 1), milliseconds=jitter_ms)
 
 
 class DraftResearchStopped(RuntimeError):
@@ -19,15 +117,16 @@ class DraftResearchStopped(RuntimeError):
 
 
 class PostgresResearchCalls:
-    def __init__(self, connect, scope, campaign, runtime):
+    def __init__(self, connect, scope, campaign, runtime, *, control_version=None):
         self._jobs = PostgresJobs(connect, scope)
         self._scope = scope
         self._identity = scope.workspace_id, scope.project_id, campaign
         self._runtime = runtime
+        self._control_version = control_version
 
     def invoke(self, route, operation, request, contract):
         identity = self._identity
-        digest = request.operation_digest(route)
+        digest = self._runtime.gateway.operation_digest(route, request)
         with self._jobs._transaction() as cursor:
             cursor.execute("""
                 SELECT request_sha256, value, digest_version FROM ar.research_call_results
@@ -36,24 +135,49 @@ class PostgresResearchCalls:
             cached = cursor.fetchone()
             if cached is not None:
                 stored_digest, value, version = cached
-                comparison = digest if version == 2 else None
+                comparison = digest if version == 3 else None
+                if version == 2 and request.max_output_tokens is None:
+                    comparison = request.operation_digest(route)
                 if version == 1 and request.max_output_tokens is None:
                     comparison = fingerprint([
                         route, request.kind, request.objective,
                         request.baseline.model_dump(mode="json") if request.baseline else None,
-                        request.task.model_dump(mode="json") if request.task else None,
+                        request.task.model_dump(mode="json", exclude={
+                            "development_history", "development_sources", "development_findings", "project_findings",
+                        }) if request.task and not any((request.task.development_history, request.task.development_sources,
+                                                        request.task.development_findings)) else None,
                     ])
                 if stored_digest != comparison:
                     raise DraftResearchStopped("model_request_changed")
                 return contract.model_validate(value)
             cursor.execute("""
+                SELECT provider_attempt_no, status, request_digest, invalid_result->>'reason',
+                       expires_at, expires_at > clock_timestamp()
+                FROM ar.provider_quota_operations
+                WHERE (workspace_id, project_id, campaign_id, logical_operation_key) = (%s, %s, %s, %s)
+                ORDER BY provider_attempt_no DESC LIMIT 1
+            """, (*identity, operation))
+            last = cursor.fetchone()
+            attempt = 1
+            if last is not None and last[1] == "released" and last[3] == "provider_rate_limit":
+                if last[2] != digest:
+                    raise DraftResearchStopped("model_request_changed")
+                if last[0] >= MAX_PROVIDER_ATTEMPTS:
+                    raise DraftResearchStopped("provider_retry_exhausted")
+                if last[4] is None or last[5]:
+                    raise DraftResearchStopped("quota_exhausted", retry_at=last[4])
+                attempt = last[0] + 1
+            elif last is not None:
+                attempt = last[0]
+            reservation_key = operation if attempt == 1 else f"{operation}#attempt-{attempt}"
+            cursor.execute("""
                 SELECT status FROM ar.budget_reservations
                 WHERE (workspace_id, project_id, campaign_id, operation_key) = (%s, %s, %s, %s)
-            """, (*identity, operation))
+            """, (*identity, reservation_key))
             previous = cursor.fetchone()
             if previous is not None:
                 if previous[0] in ("reserved", "uncertain"):
-                    self._mark_uncertain(cursor, operation)
+                    self._mark_uncertain(cursor, reservation_key)
                     blocked = "model_outcome_uncertain"
                 else:
                     blocked = "model_request_failed"
@@ -72,7 +196,8 @@ class PostgresResearchCalls:
                 raise PricingError("Durable draft research requires a verified zero-cost rate.")
             with self._jobs._transaction() as cursor:
                 cursor.execute("""
-                    SELECT c.status, c.budget_limit_micros - c.reserved_micros - c.spent_micros, r.status, p.status
+                    SELECT c.status, c.budget_limit_micros - c.reserved_micros - c.spent_micros,
+                           r.status, p.status, r.control_version, r.max_rounds
                     FROM ar.campaigns c
                     JOIN ar.draft_research r ON (r.workspace_id, r.project_id, r.campaign_id) =
                         (c.workspace_id, c.project_id, c.id)
@@ -82,16 +207,20 @@ class PostgresResearchCalls:
                 available = cursor.fetchone()
                 if available is None or available[0] != "draft" or available[3] != "active":
                     raise DraftResearchStopped("draft_closed")
-                if available[2] != "running":
+                if available[2] != "running" or (
+                    self._control_version is not None and available[4] != self._control_version
+                ):
                     raise DraftResearchStopped("research_paused")
                 if available[1] < 0:
                     raise DraftResearchStopped("campaign_budget_exhausted")
                 cursor.execute("""
                     SELECT 1 FROM ar.budget_reservations
                     WHERE (workspace_id, project_id, campaign_id, operation_key) = (%s, %s, %s, %s)
-                """, (*identity, operation))
+                """, (*identity, reservation_key))
                 if cursor.fetchone() is not None:
                     raise DraftResearchStopped("model_outcome_uncertain")
+                _check_cumulative_budget(cursor, identity, available[5], estimated_tokens)
+                _audit_tool(cursor, identity, request, digest, available[5])
                 pricing = require_verified_zero_rate(
                     cursor, account=model_route.provider, route=route, model=model_route.model,
                     feature=model_route.feature, pricing_version=card.version, expires_at=model_route.expires_at,
@@ -102,18 +231,18 @@ class PostgresResearchCalls:
                     INSERT INTO ar.budget_reservations (workspace_id, project_id, campaign_id,
                         operation_key, category, reserved_amount_micros, status, rate_card_version, charge_class)
                     VALUES (%s, %s, %s, %s, 'research', %s, 'reserved', %s, %s) RETURNING id
-                """, (*identity, operation, 0, card.version, charge_class))
+                """, (*identity, reservation_key, 0, card.version, charge_class))
                 reservation = cursor.fetchone()[0]
-                self._ledger(cursor, reservation, operation, "reserve", 0, 0, {}, "estimated")
+                self._ledger(cursor, reservation, reservation_key, "reserve", 0, 0, {}, "estimated")
                 cursor.execute("""
                     INSERT INTO ar.provider_quota_operations (
                         workspace_id, project_id, campaign_id, logical_operation_key, provider_attempt_no,
                         provider_account_alias, route_id, rate_card_id, pricing_version, request_digest,
                         reservation_id, status, dispatch_fence, estimated_usage, dispatched_at)
-                    VALUES (%s, %s, %s, %s, 1, %s, %s, %s, %s, %s, %s, 'dispatching', 1, %s::jsonb,
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'dispatching', 1, %s::jsonb,
                             clock_timestamp())
                     RETURNING id
-                """, (*identity, operation, model_route.provider, route, pricing, card.version, digest,
+                """, (*identity, operation, attempt, model_route.provider, route, pricing, card.version, digest,
                       reservation, json.dumps({"requests": 1, "tokens": estimated_tokens})))
                 operation_id = cursor.fetchone()[0]
                 for dimension, window_id, units in windows:
@@ -131,18 +260,25 @@ class PostgresResearchCalls:
         with self._runtime.ledger.capture() as usage:
             try:
                 reply = self._runtime.gateway.invoke(route, request, scope=self._scope,
-                                                     operation_key=operation, admit_operation=reserve)
+                                                     operation_key=reservation_key, admit_operation=reserve)
             except GatewayError as error:
                 if reservation is not None:
+                    if isinstance(error, ProviderRateLimit) and not usage:
+                        due = _rate_limit_due(error, attempt, datetime.now(timezone.utc), operation)
+                        if not self.settle(reservation_key, 0, release=True, rate_limit=True, retry_at=due):
+                            raise DraftResearchStopped("model_outcome_uncertain") from None
+                        if attempt >= MAX_PROVIDER_ATTEMPTS:
+                            raise DraftResearchStopped("provider_retry_exhausted") from None
+                        raise DraftResearchStopped("quota_exhausted", retry_at=due) from None
                     if usage or isinstance(error, ProviderRateLimit):
                         card, at = admitted
                         cost = sum(item.provider_charge_micros if item.provider_charge_micros is not None
                                    else price_quote(card, route, item, at=at) for item in usage)
-                        if not self.settle(operation, cost, usage, release=not usage):
+                        if not self.settle(reservation_key, cost, usage):
                             raise DraftResearchStopped("model_outcome_uncertain") from None
                     else:
                         with self._jobs._transaction() as cursor:
-                            self._mark_uncertain(cursor, operation)
+                            self._mark_uncertain(cursor, reservation_key)
                         raise DraftResearchStopped("model_outcome_uncertain") from None
                 if isinstance(error, QuotaExhausted):
                     raise DraftResearchStopped("quota_exhausted", retry_at=error.next_eligible_at) from None
@@ -154,10 +290,10 @@ class PostgresResearchCalls:
         try:
             result = contract.model_validate(reply.result)
         except ValidationError:
-            if not self.settle(operation, cost, [reply.usage]):
+            if not self.settle(reservation_key, cost, [reply.usage]):
                 raise DraftResearchStopped("model_outcome_uncertain") from None
             raise DraftResearchStopped("model_request_failed") from None
-        if not self.settle(operation, cost, [reply.usage],
+        if not self.settle(reservation_key, cost, [reply.usage], logical_key=operation,
                            cached=(digest, result.model_dump(mode="json"))):
             raise DraftResearchStopped("model_outcome_uncertain")
         return result
@@ -176,10 +312,13 @@ class PostgresResearchCalls:
                 AND status = 'reserved'
         """, (*self._identity, operation))
         cursor.execute("""
-            UPDATE ar.provider_quota_operations SET status = 'uncertain', completed_at = clock_timestamp(),
+            UPDATE ar.provider_quota_operations AS op SET status = 'uncertain', completed_at = clock_timestamp(),
                 updated_at = clock_timestamp()
-            WHERE (workspace_id, project_id, campaign_id, logical_operation_key) = (%s, %s, %s, %s)
-                AND status = 'dispatching'
+            FROM ar.budget_reservations AS r
+            WHERE (r.workspace_id, r.project_id, r.campaign_id, r.operation_key) = (%s, %s, %s, %s)
+                AND (op.workspace_id, op.project_id, op.campaign_id, op.reservation_id) =
+                    (r.workspace_id, r.project_id, r.campaign_id, r.id)
+                AND op.status = 'dispatching'
         """, (*self._identity, operation))
 
     def _ledger(self, cursor, reservation, operation, entry, reserved, spent, usage, charge_status):
@@ -191,7 +330,7 @@ class PostgresResearchCalls:
               json.dumps(usage), charge_status))
 
     def settle(self, operation, cost, usage=(), *, cached=None, release=False, verified=False, uncertain_only=False,
-               confirmed_tokens=None):
+               confirmed_tokens=None, logical_key=None, rate_limit=False, retry_at=None):
         identity = self._identity
         with self._jobs._transaction() as cursor:
             cursor.execute("""
@@ -200,10 +339,13 @@ class PostgresResearchCalls:
             if cursor.fetchone() is None:
                 return False
             cursor.execute("""
-                SELECT id, provider_account_alias, route_id FROM ar.provider_quota_operations
-                WHERE (workspace_id, project_id, campaign_id, logical_operation_key) = (%s, %s, %s, %s)
-                    AND status IN ('dispatching', 'uncertain')
-                FOR UPDATE
+                SELECT op.id, op.provider_account_alias, op.route_id FROM ar.provider_quota_operations AS op
+                JOIN ar.budget_reservations AS r ON
+                    (op.workspace_id, op.project_id, op.campaign_id, op.reservation_id) =
+                    (r.workspace_id, r.project_id, r.campaign_id, r.id)
+                WHERE (r.workspace_id, r.project_id, r.campaign_id, r.operation_key) = (%s, %s, %s, %s)
+                    AND op.status IN ('dispatching', 'uncertain')
+                FOR UPDATE OF op
             """, (*identity, operation))
             provider_operation = cursor.fetchone()
             if provider_operation is not None and not release and not usage and confirmed_tokens is None:
@@ -236,15 +378,15 @@ class PostgresResearchCalls:
                 cursor.execute("""
                     INSERT INTO ar.research_call_results (workspace_id, project_id, campaign_id, operation_key,
                         reservation_id, request_sha256, value, digest_version)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, 2)
-                """, (*identity, operation, reservation, cached[0], json.dumps(cached[1])))
+                    VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, 3)
+                """, (*identity, logical_key or operation, reservation, cached[0], json.dumps(cached[1])))
             if provider_operation is not None:
-                self._settle_provider(cursor, provider_operation, operation, usage, evidence, charge, cost,
-                                      release, cached is not None, confirmed_tokens)
+                self._settle_provider(cursor, provider_operation, logical_key or operation, usage, evidence, charge, cost,
+                                      release, cached is not None, confirmed_tokens, rate_limit, retry_at)
             return True
 
     def _settle_provider(self, cursor, provider_operation, key, usage, evidence, charge, cost,
-                         release, saved, confirmed_tokens):
+                         release, saved, confirmed_tokens, rate_limit=False, retry_at=None):
         operation_id, account, route = provider_operation
         identity = (*self._identity, operation_id)
         tokens = confirmed_tokens if confirmed_tokens is not None else sum(item.total_tokens for item in usage)
@@ -254,10 +396,10 @@ class PostgresResearchCalls:
             ORDER BY dimension
         """, identity)
         dimensions = cursor.fetchall()
-        if [row[0] for row in dimensions] != ["requests", "tokens"]:
+        if not {"requests", "tokens"} <= {row[0] for row in dimensions}:
             raise RuntimeError("A provider operation has incomplete quota receipts.")
         for dimension, window_id, reserved in dimensions:
-            actual = 1 if dimension == "requests" else tokens
+            actual = settled_units(dimension, tokens)
             cursor.execute("""
                 UPDATE ar.provider_quota_windows SET reserved_units = reserved_units - %s,
                     used_units = used_units + %s, version = version + 1, updated_at = clock_timestamp()
@@ -277,13 +419,15 @@ class PostgresResearchCalls:
                     "estimate" if usage else "declined"}
         failure = None if saved or release else {"reason": "operator_reconciled" if confirmed_tokens is not None
                                                   else "provider_result_rejected"}
+        if rate_limit:
+            failure = {"reason": "provider_rate_limit"}
         cursor.execute("""
             UPDATE ar.provider_quota_operations SET status = %s, usage = %s::jsonb, provider_request_id = %s,
-                result_key = %s, invalid_result = %s::jsonb, completed_at = clock_timestamp(),
+                result_key = %s, invalid_result = %s::jsonb, expires_at = %s, completed_at = clock_timestamp(),
                 updated_at = clock_timestamp()
             WHERE (workspace_id, project_id, campaign_id, id) = (%s, %s, %s, %s)
         """, ("released" if release else "settled", json.dumps(metadata), request_id, key if saved else None,
-              json.dumps(failure) if failure else None, *identity))
+              json.dumps(failure) if failure else None, retry_at, *identity))
         if charge == "confirmed_billed":
             cursor.execute("""
                 INSERT INTO ar.provider_route_suspensions (provider_account_alias, route_id)

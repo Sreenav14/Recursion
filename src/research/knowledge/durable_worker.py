@@ -3,9 +3,11 @@
 from datetime import datetime, timezone
 from uuid import UUID, uuid5
 
+from ..experiments.local_word_vectors import NoVectorSignal
 from ..experiments.opensearch import OpenSearchError
 from ..persistence.jobs import PostgresJobs
 from .embeddings import EmbeddingError
+from .embedding_usage import EmbeddingAdmissionError
 
 JOB_TYPE = "knowledge.index"
 LEASE_SECONDS = 300
@@ -68,7 +70,7 @@ def run_knowledge_job(connect, scope, owner, index, catalog, read_text, meter) -
                 or sum(row[-1] for row in inputs[1]) > MAX_CORPUS_BYTES):
             jobs.finish(job.id, owner, job.fencing_token, "failed", error_code="corpus_unavailable")
             return True
-        count = index.build(scope, build_id, documents(inputs[1]), embed_many=embed)
+        count = index.build(scope, build_id, documents(inputs[1]), embed_many=embed if meter is not None else None)
         if not count:
             index.remove_generation(scope, build_id)
             jobs.finish(job.id, owner, job.fencing_token, "failed", error_code="empty_knowledge_index")
@@ -98,6 +100,20 @@ def run_knowledge_job(connect, scope, owner, index, catalog, read_text, meter) -
             index.remove_generation(scope, build_id)
     except LeaseLost:
         index.discard(scope, build_id)
+    except NoVectorSignal:
+        jobs.finish(job.id, owner, job.fencing_token, "failed", error_code="knowledge_source_no_vector_signal")
+    except EmbeddingAdmissionError as error:
+        if error.retry_at is None or job.attempt_count >= job.max_attempts:
+            jobs.finish(job.id, owner, job.fencing_token, "failed", error_code=error.code)
+        else:
+            with jobs._transaction() as cursor:
+                cursor.execute("SELECT ar.finish_job(%s, %s, %s, %s, %s, 'reconciling', %s)",
+                               (*ids, job.id, owner, job.fencing_token, error.code))
+                if cursor.fetchone() == (True,):
+                    cursor.execute("SELECT ar.resolve_job(%s, %s, %s, %s, 'queued', %s)",
+                                   (*ids, job.id, job.fencing_token + 1, error.retry_at))
+                    if cursor.fetchone() != (True,):
+                        raise RuntimeError("Could not schedule the fenced embedding retry.")
     except (EmbeddingError, OpenSearchError, UnicodeError) as error:
         index.discard(scope, build_id)
         code = getattr(error, "code", None) or (

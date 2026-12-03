@@ -422,6 +422,7 @@
           },
           "candidate_limit": {
             "default": 10,
+            "description": "Maximum allowed candidates in the request. A durable draft keeps this limit for later additions. An immediate durable run admits exactly the supplied candidate configurations.",
             "maximum": 100.0,
             "minimum": 1.0,
             "title": "Candidate Limit",
@@ -579,6 +580,62 @@
             "title": "Campaign Id",
             "type": "string"
           },
+          "confirmation_eligible": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "boolean"
+                },
+                "propertyNames": {
+                  "enum": [
+                    "baseline",
+                    "candidate"
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmation Eligible"
+          },
+          "confirmation_sample_counts": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "integer"
+                },
+                "propertyNames": {
+                  "enum": [
+                    "baseline",
+                    "candidate"
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmation Sample Counts"
+          },
+          "evaluation_stage": {
+            "anyOf": [
+              {
+                "enum": [
+                  "confirmation",
+                  "validation",
+                  "inconclusive"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evaluation Stage"
+          },
           "fingerprint": {
             "title": "Fingerprint",
             "type": "string"
@@ -595,6 +652,34 @@
             ],
             "title": "Outcome",
             "type": "string"
+          },
+          "outcome_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "confirmed_gain",
+                  "confirmation_gain_below_threshold",
+                  "confirmation_constraints_failed",
+                  "validation_did_not_select_candidate",
+                  "evaluation_inconclusive"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outcome Reason"
+          },
+          "recommended_config": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CandidateConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "reproducibility": {
             "anyOf": [
@@ -1071,7 +1156,8 @@
           "action": {
             "enum": [
               "pause",
-              "resume"
+              "resume",
+              "cancel"
             ],
             "title": "Action",
             "type": "string"
@@ -1406,6 +1492,162 @@
         "title": "FreezeRequest",
         "type": "object"
       },
+      "FrozenProvenance": {
+        "additionalProperties": false,
+        "properties": {
+          "configuration_digests": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Configuration Digests",
+            "type": "object"
+          },
+          "confirmation_failed_constraints": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmation Failed Constraints"
+          },
+          "confirmation_runtime_builds": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirmation Runtime Builds"
+          },
+          "corpus_sha256": {
+            "title": "Corpus Sha256",
+            "type": "string"
+          },
+          "corpus_version_id": {
+            "format": "uuid",
+            "title": "Corpus Version Id",
+            "type": "string"
+          },
+          "dataset_sha256": {
+            "title": "Dataset Sha256",
+            "type": "string"
+          },
+          "evaluator_version": {
+            "title": "Evaluator Version",
+            "type": "string"
+          },
+          "operator_version": {
+            "title": "Operator Version",
+            "type": "string"
+          },
+          "protocol_sha256": {
+            "title": "Protocol Sha256",
+            "type": "string"
+          },
+          "provider_usage": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ProviderUsageProvenance"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Usage"
+          },
+          "ranking_attempts": {
+            "items": {
+              "$ref": "#/components/schemas/RankingProvenance"
+            },
+            "title": "Ranking Attempts",
+            "type": "array"
+          },
+          "report_runtime_build_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Report Runtime Build Sha256"
+          },
+          "source_digests": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Source Digests",
+            "type": "object"
+          },
+          "split_digests": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Split Digests",
+            "type": "object"
+          },
+          "validation_aggregates": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ValidationAggregate"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Validation Aggregates"
+          },
+          "validation_evaluator_builds": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Validation Evaluator Builds"
+          }
+        },
+        "required": [
+          "corpus_version_id",
+          "corpus_sha256",
+          "dataset_sha256",
+          "protocol_sha256",
+          "operator_version",
+          "evaluator_version",
+          "split_digests",
+          "source_digests",
+          "configuration_digests",
+          "ranking_attempts"
+        ],
+        "title": "FrozenProvenance",
+        "type": "object"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -1480,6 +1722,25 @@
               }
             ],
             "title": "Id"
+          },
+          "retrieval_modes": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "bm25",
+                    "vector",
+                    "hybrid"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retrieval Modes"
           },
           "status": {
             "enum": [
@@ -1825,6 +2086,35 @@
         "title": "Page[HypothesisView]",
         "type": "object"
       },
+      "Page_KnowledgeCorpusView_": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/KnowledgeCorpusView"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "Page[KnowledgeCorpusView]",
+        "type": "object"
+      },
       "Page_MembershipView_": {
         "additionalProperties": false,
         "properties": {
@@ -2112,6 +2402,51 @@
         "title": "ProtocolView",
         "type": "object"
       },
+      "ProviderUsageProvenance": {
+        "additionalProperties": false,
+        "properties": {
+          "attempts": {
+            "title": "Attempts",
+            "type": "integer"
+          },
+          "known_tokens": {
+            "title": "Known Tokens",
+            "type": "integer"
+          },
+          "pricing_version": {
+            "title": "Pricing Version",
+            "type": "string"
+          },
+          "rate_card_id": {
+            "format": "uuid",
+            "title": "Rate Card Id",
+            "type": "string"
+          },
+          "recorded_cost_micros": {
+            "title": "Recorded Cost Micros",
+            "type": "integer"
+          },
+          "route_id": {
+            "title": "Route Id",
+            "type": "string"
+          },
+          "unresolved_attempts": {
+            "title": "Unresolved Attempts",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "route_id",
+          "rate_card_id",
+          "pricing_version",
+          "attempts",
+          "known_tokens",
+          "unresolved_attempts",
+          "recorded_cost_micros"
+        ],
+        "title": "ProviderUsageProvenance",
+        "type": "object"
+      },
       "QueryCountResult": {
         "additionalProperties": false,
         "properties": {
@@ -2218,6 +2553,71 @@
         "title": "QueryProviderCostResult",
         "type": "object"
       },
+      "RankingProvenance": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt_id": {
+            "format": "uuid",
+            "title": "Attempt Id",
+            "type": "string"
+          },
+          "backend": {
+            "title": "Backend",
+            "type": "string"
+          },
+          "engine_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Engine Version"
+          },
+          "experiment_id": {
+            "format": "uuid",
+            "title": "Experiment Id",
+            "type": "string"
+          },
+          "ranking_artifact_sha256": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Ranking Artifact Sha256",
+            "type": "array"
+          },
+          "runtime_build_sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Runtime Build Sha256"
+          },
+          "stage": {
+            "enum": [
+              "validation",
+              "confirmation"
+            ],
+            "title": "Stage",
+            "type": "string"
+          }
+        },
+        "required": [
+          "experiment_id",
+          "attempt_id",
+          "stage",
+          "backend",
+          "ranking_artifact_sha256"
+        ],
+        "title": "RankingProvenance",
+        "type": "object"
+      },
       "ReproducibilityManifest": {
         "additionalProperties": false,
         "properties": {
@@ -2255,6 +2655,16 @@
               }
             ],
             "title": "Protocol Id"
+          },
+          "provenance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FrozenProvenance"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "rate_card_version": {
             "anyOf": [
@@ -2437,6 +2847,59 @@
         "title": "UserView",
         "type": "object"
       },
+      "ValidationAggregate": {
+        "additionalProperties": false,
+        "properties": {
+          "attempt_id": {
+            "format": "uuid",
+            "title": "Attempt Id",
+            "type": "string"
+          },
+          "eligible": {
+            "title": "Eligible",
+            "type": "boolean"
+          },
+          "experiment_id": {
+            "format": "uuid",
+            "title": "Experiment Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "baseline",
+              "candidate"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "recall_at_10": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Recall At 10",
+            "type": "number"
+          },
+          "sample_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sample Count"
+          }
+        },
+        "required": [
+          "experiment_id",
+          "attempt_id",
+          "kind",
+          "recall_at_10",
+          "eligible"
+        ],
+        "title": "ValidationAggregate",
+        "type": "object"
+      },
       "ValidationError": {
         "properties": {
           "ctx": {
@@ -2475,6 +2938,101 @@
           "type"
         ],
         "title": "ValidationError",
+        "type": "object"
+      },
+      "WorkerCapabilitiesView": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/WorkerCapabilityView"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "WorkerCapabilitiesView",
+        "type": "object"
+      },
+      "WorkerCapabilityView": {
+        "additionalProperties": false,
+        "properties": {
+          "capability": {
+            "enum": [
+              "ranking",
+              "research",
+              "knowledge",
+              "evaluation",
+              "import",
+              "reports"
+            ],
+            "title": "Capability",
+            "type": "string"
+          },
+          "checked_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked At"
+          },
+          "last_ready_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Ready At"
+          },
+          "oldest_pending_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Oldest Pending At"
+          },
+          "pending": {
+            "title": "Pending",
+            "type": "integer"
+          },
+          "state": {
+            "enum": [
+              "ready",
+              "busy",
+              "degraded",
+              "stale",
+              "unavailable"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "capability",
+          "state",
+          "checked_at",
+          "last_ready_at",
+          "pending",
+          "oldest_pending_at"
+        ],
+        "title": "WorkerCapabilityView",
         "type": "object"
       },
       "WorkspaceCreate": {
@@ -5317,6 +5875,38 @@
               "title": "Project Id",
               "type": "string"
             }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "If-Match"
+            }
           }
         ],
         "requestBody": {
@@ -6344,6 +6934,44 @@
               "title": "Project Id",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "paged",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Paged",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
           }
         ],
         "responses": {
@@ -6351,11 +6979,18 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/KnowledgeCorpusView"
-                  },
-                  "title": "Response List Knowledge Corpora Api V1 Workspaces  Workspace Id  Projects  Project Id  Knowledge Corpora Get",
-                  "type": "array"
+                  "anyOf": [
+                    {
+                      "items": {
+                        "$ref": "#/components/schemas/KnowledgeCorpusView"
+                      },
+                      "type": "array"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Page_KnowledgeCorpusView_"
+                    }
+                  ],
+                  "title": "Response List Knowledge Corpora Api V1 Workspaces  Workspace Id  Projects  Project Id  Knowledge Corpora Get"
                 }
               }
             },
@@ -7389,6 +8024,56 @@
           }
         },
         "summary": "Get Source Version"
+      }
+    },
+    "/api/v1/workspaces/{workspace_id}/projects/{project_id}/worker-capabilities": {
+      "get": {
+        "operationId": "worker_capabilities_api_v1_workspaces__workspace_id__projects__project_id__worker_capabilities_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Workspace Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkerCapabilitiesView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Worker Capabilities"
       }
     },
     "/health/live": {

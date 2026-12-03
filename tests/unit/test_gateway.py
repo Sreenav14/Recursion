@@ -260,6 +260,31 @@ class QuotaAdmissionTests(unittest.TestCase):
 
 
 class InvocationTests(unittest.TestCase):
+    def test_replay_rejects_changed_transport_and_output_cap(self):
+        class Adapter(CountingAdapter):
+            supports_output_override = True
+
+            def plan_with_usage(self, objective, baseline, *, max_output_tokens):
+                self.cap = max_output_tokens
+                return super().plan_with_usage(objective, baseline)
+
+            def transport_identity(self):
+                return self.endpoint
+
+        route = make_route()
+        adapter = Adapter()
+        adapter.endpoint = "a"
+        gateway = self._gateway(route, adapter)
+        limited = replace(PLAN, max_output_tokens=300)
+        first = gateway.invoke(route.route_id, limited, scope=SCOPE, operation_key="bounded")
+        self.assertIs(gateway.invoke(route.route_id, limited, scope=SCOPE, operation_key="bounded"), first)
+        with self.assertRaises(OperationMismatchError):
+            gateway.invoke(route.route_id, replace(limited, max_output_tokens=301), scope=SCOPE, operation_key="bounded")
+        adapter.endpoint = "b"
+        with self.assertRaises(OperationMismatchError):
+            gateway.invoke(route.route_id, limited, scope=SCOPE, operation_key="bounded")
+        self.assertEqual((adapter.calls, adapter.cap), (1, 300))
+
     def test_replay_rejects_changed_request(self):
         route = make_route()
         adapter = CountingAdapter()

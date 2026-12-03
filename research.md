@@ -327,3 +327,18 @@ The default Compose definition now follows this decision. Storage initialization
 - MinIO is the selected local S3 provider. The October 2025 Community Edition patch is distributed as source. Build it from the upstream release and use a dedicated MinIO volume. [Release and container build guidance](https://github.com/minio/minio/releases/tag/RELEASE.2025-10-15T17-29-55Z)
 - MinIO can provide SSE-S3 using a named, Base64-encoded 256-bit local KMS key. The private importer requests encryption and verifies it when reading each exact version. Preserve the key with recovery material. [MinIO key setup](https://github.com/minio/minio/blob/RELEASE.2025-10-15T17-29-55Z/docs/kms/IAM.md)
 - Give evaluator reads, evaluator-side imports and unrelated artifact writes separate MinIO policies. Validate policy behavior through signed requests and anonymous negative checks. The browser's benchmark catalog continues to accept public or synthetic datasets. [Private evaluation requirements](docs/architecture/Research_V1_Feature_and_Codebase_Specification.md)
+
+## Second audit engineering decisions
+
+- Use application-owned round input fingerprints, task records, and transport receipts as the durable replay authority. Keep LangGraph execution in memory and fence new admissions and round publication across pause/resume. A transport receipt with an unknown result requires reconciliation.
+- Run keyless BM25 indexing and search using the existing OpenSearch service. The optional digest-pinned static token mean profile supports bounded local semantic experiments and reports unsupported inputs explicitly. The profile uses the MiniLM token layer. It has no contextual encoder.
+- Treat any failed frozen confirmation constraint as an inconclusive comparison. Keep paired protected scores, expose aggregate eligibility through a scoped PostgreSQL function, and recommend the baseline. A recommendation to deploy the candidate requires eligible confirmation above the frozen threshold.
+- Fenced release claims bound evaluator retries. Ranking credentials deny all direct holdout-release reads. An evaluator-signed GET capability identifies one stored version and is fetched through PostgreSQL only by the current sealed-pair job. The ranker checks the configured origin, exact path and version, AES256 response metadata and content digest.
+- Draft evidence tools use frozen development measurements, source excerpts and findings from prior completed rounds. The server checks the task's allowed tool and campaign scope. Only source versions in the active project's frozen corpus supply excerpts. This scope keeps protected validation and holdout inputs out of optimizer context.
+
+## Final local V1 code decisions
+
+- Drafter evidence adds bounded project knowledge search over ready frozen generations and active research findings. Indexed result IDs are checked against PostgreSQL before excerpt delivery. Audit receipts retain safe source IDs, chunk IDs, hashes and grant identity. The database rechecks active grant and evidence references before each provider admission.
+- Draft cancellation and publication use the same draft control version as admission. A stale specialist can leave an already-dispatched provider receipt for reconciliation. It cannot advance the campaign or publish a finding to the project.
+- The publisher fingerprints installed research source and selected dependency versions for provenance. The manifest records observed execution and evaluation identities, while live acceptance records the resolved container image digests.
+- Staging cleanup uses exact versions, project namespaces, reference checks and expiry claims. Its normal CLI path is a dry run. Cleanup of disposable assets joins the separately authorized acceptance steps.

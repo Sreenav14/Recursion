@@ -25,17 +25,19 @@ class TestConfirmationWorker(TestCase):
             return work_confirmation(object(), object(), scope=self.scope, worker_id="worker")
 
     def test_acknowledges_results_only_after_scoring_under_current_fence(self):
-        self.cursor.fetchone.side_effect = [(self.job, self.campaign, 4), (True,), (True,)]
+        self.cursor.fetchone.side_effect = [(self.job, self.campaign, 4), (True,), (True,), (True,)]
 
-        def scorer(connection, s3, *, scope, campaign_id, check_lease):
+        def scorer(connection, s3, *, scope, campaign_id, check_lease, keep_lease):
             self.assertEqual((scope, campaign_id), (self.scope, self.campaign))
+            keep_lease()
             check_lease(self.cursor)
 
         self.assertTrue(self.work(scorer))
-        queued, renew, finish = self.cursor.execute.call_args_list
+        queued, preflight, renew, finish = self.cursor.execute.call_args_list
         self.assertIn("claim_confirmation_job", queued.args[0])
         self.assertIn("renew_confirmation_job", renew.args[0])
         self.assertEqual(renew.args[1][-3:], (self.job, "worker", 4))
+        self.assertEqual(preflight, renew)
         self.assertIn("finish_confirmation_job", finish.args[0])
         self.assertTrue(finish.args[1][-1])
 

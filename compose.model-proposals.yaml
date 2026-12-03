@@ -14,8 +14,9 @@ services:
       RECURSION_PLANNER_PROVIDER: ${RECURSION_PLANNER_PROVIDER:-}
       RECURSION_RESEARCH_PROVIDER: ${RECURSION_RESEARCH_PROVIDER:-}
       RECURSION_REASONING_PROVIDER: ${RECURSION_REASONING_PROVIDER:-}
-    volumes: &research_volumes
-      - type: bind
+    volumes:
+      - &research_config
+        type: bind
         source: "${RECURSION_MODEL_RUNTIME_CONFIG:?Set RECURSION_MODEL_RUNTIME_CONFIG to an approved runtime config}"
         target: /app/config/model-runtime.json
         read_only: true
@@ -23,6 +24,9 @@ services:
           create_host_path: false
   research-draft:
     profiles: [tools]
+    restart: "on-failure:3"
+    stop_grace_period: 45s
+    command: [--research-worker, --workspace-id, "${RECURSION_WORKER_WORKSPACE_ID:-}", --project-id, "${RECURSION_WORKER_PROJECT_ID:-}"]
     build:
       context: .
       dockerfile: infrastructure/docker/Dockerfile
@@ -42,4 +46,14 @@ services:
     environment:
       <<: *research_environment
       RECURSION_RESEARCH_DSN: ${RECURSION_RESEARCH_DSN:-}
-    volumes: *research_volumes
+      RECURSION_RESEARCH_OPENSEARCH_URL: ${RECURSION_RESEARCH_OPENSEARCH_URL:-}
+      RECURSION_RESEARCH_OPENSEARCH_PASSWORD: ${RECURSION_RESEARCH_OPENSEARCH_PASSWORD:-}
+      RECURSION_RESEARCH_OPENSEARCH_CA_FILE: /run/recursion/opensearch-ca.pem
+    volumes:
+      - *research_config
+      - type: bind
+        source: ./.local/opensearch-ca.pem
+        target: /run/recursion/opensearch-ca.pem
+        read_only: true
+        bind:
+          create_host_path: false

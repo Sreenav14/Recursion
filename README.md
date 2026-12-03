@@ -67,25 +67,25 @@ The schema harness runs role bootstrap twice, applies Alembic, and runs the M1 t
 
 The campaign API can use the existing OpenSearch cluster for BM25 scoring. Start OpenSearch and stage its TLS CA using the benchmark setup, then provision the separate campaign identity. Pass a JSON document with `password` and `opendistro_security_roles: ["recursion_campaign"]` to `docker compose exec -T opensearch sh /run/recursion/bootstrap-benchmark.sh campaign` over stdin. Set the same password as `RECURSION_API_OPENSEARCH_PASSWORD` in the local environment. Launch the API with `docker compose -f compose.yaml -f compose.campaign-search.yaml up -d --build api`. The override supports stacking with the local web and model proposal overrides. Draft previews, candidate comparisons and evaluation share the selected ranker.
 
-### Semantic knowledge search
+### Project knowledge search
 
-Set `RECURSION_EMBEDDING_MODEL` in `.env` to the exact LiteLLM `provider/model` for an embedding model that returns 1536 values. Set provider credentials through the private provider env file or `RECURSION_EMBEDDING_API_KEY`. A custom HTTPS endpoint can be configured with `RECURSION_EMBEDDING_API_BASE`. Indexing sends the frozen corpus text to that provider. Search sends the query text.
+The knowledge overlay supports BM25 indexing and search without provider credentials. The optional local retrieval overlay adds semantic and hybrid modes using the digest-pinned static token mean profile. The profile uses learned MiniLM token vectors with mean pooling and runs no transformer. A semantic query with no matching vocabulary returns a validation error. Keyword search remains available for these queries.
 
-Use the same OpenSearch CA staged for the benchmark. Provision the knowledge credential by passing a JSON document with `password` and `opendistro_security_roles: ["recursion_knowledge"]` over stdin to `docker compose exec -T opensearch sh /run/recursion/bootstrap-benchmark.sh knowledge`. Put its password in `RECURSION_KNOWLEDGE_OPENSEARCH_PASSWORD`. Apply Alembic through `0018_protocol_requests` and configure the report catalog login and MinIO API credentials before starting the API.
+Use the same OpenSearch CA staged for the benchmark. Provision the knowledge credential by passing a JSON document with `password` and `opendistro_security_roles: ["recursion_knowledge"]` over stdin to `docker compose exec -T opensearch sh /run/recursion/bootstrap-benchmark.sh knowledge`. Put its password in `RECURSION_KNOWLEDGE_OPENSEARCH_PASSWORD`. Apply the current Alembic head and configure the report catalog login and MinIO API credentials before starting the API.
 
 ```powershell
 docker compose -f compose.yaml -f compose.durable-reports.yaml -f compose.knowledge-search.yaml -f apps/web/compose.local.yaml up -d --build api web
 ```
 
-Set the route's daily request, token and USD-micro spend limits with `RECURSION_EMBEDDING_DAILY_REQUEST_LIMIT`, `RECURSION_EMBEDDING_DAILY_TOKEN_LIMIT` and `RECURSION_EMBEDDING_DAILY_BUDGET_MICROS`. Set the approved input price in USD micros per million tokens with `RECURSION_EMBEDDING_INPUT_MICROS_PER_MILLION`. Use the same settings in the API and worker. The worker uses `RECURSION_KNOWLEDGE_DSN` with `ar_control` and version-read access to the project's `ar-sources` prefix via its dedicated S3 credentials.
+The knowledge worker uses `RECURSION_KNOWLEDGE_DSN` with `ar_control` and version-read access to the project's `ar-sources` prefix via its dedicated S3 credentials. Set `RECURSION_WORKER_WORKSPACE_ID` and `RECURSION_WORKER_PROJECT_ID` to the created scope.
 
 ```powershell
-docker compose -f compose.yaml -f compose.knowledge-search.yaml run --rm --build knowledge --knowledge-worker --workspace-id $workspaceId --project-id $projectId
+docker compose -f compose.yaml -f compose.knowledge-search.yaml run --rm --build knowledge
 ```
 
 In **Knowledge**, upload UTF-8 text or Markdown and freeze the exact source revisions. Select the corpus and queue its index. The screen shows persisted queue and readiness state after refresh. Keyword, semantic and hybrid searches use the selected ready generation. The worker also projects research findings and validation observations into a separate scoped index. Reapply the knowledge OpenSearch role bootstrap when upgrading so it can access the new findings index family.
 
-An interrupted embedding with an unknown outcome holds its reservation. Inspect pending rows in `ar.embedding_operations` with the scoped database role. After confirming the actual provider outcome, reconcile using the same worker service, `--reconcile-embedding <operation-key>`, the workspace and project, and `--confirmed-tokens` and `--confirmed-cost-micros`. The original charge remains in the usage ledger and the operator can retry the build.
+To opt in to hosted embeddings, set `RECURSION_ENABLE_HOSTED_EMBEDDINGS=1` and configure the exact LiteLLM model, separately approved zero-cost route and quotas on both the API and worker. The provider receives frozen source text during indexing and query text during semantic searches. An interrupted embedding with an unknown outcome holds its reservation. Inspect pending rows in `ar.embedding_operations` with the scoped database role. After confirming the actual provider outcome, reconcile using the same worker service, `--reconcile-embedding <operation-key>`, the workspace and project, and `--confirmed-tokens` and `--confirmed-cost-micros`.
 
 ### Durable draft research
 
@@ -96,6 +96,10 @@ docker compose -f compose.yaml -f compose.model-proposals.yaml run --rm --build 
 ```
 
 Save a durable campaign draft, request a development review or up to three research rounds, and inspect the evidence before starting validation. A round can admit one supervisor-approved follow-up. The worker replays committed results and stops if it cannot determine whether a provider call completed. Inspect the uncertain `ar.budget_reservations` row, confirm the bill, then use `--reconcile-research <operation-key>` with the workspace, project, campaign, and `--confirmed-cost-micros`. Protected validation and holdout still run in their separate workers.
+
+Provision the optional project knowledge reader using the OpenSearch bootstrap script's `research <workspace-id> <project-id>` mode with a dedicated password and the `recursion_research` role. In the research worker set `RECURSION_RESEARCH_OPENSEARCH_URL` to the internal TLS endpoint and `RECURSION_RESEARCH_OPENSEARCH_PASSWORD` to that password. The role reads only that project's knowledge indexes. When enabled, specialists use lexical search and exact source selection on authorized frozen generations. The worker also searches development findings from that project and records per-task audit receipts. The project screen shows observed worker state and pending work. New research requests require a current observation and the project admits up to twenty active or paused research runs.
+
+The durable quota account accepts the existing `requests` and `tokens` windows and any verified supplemental `requests_minute`, `requests_day`, `tokens_minute`, `tokens_day` and `concurrency` windows registered for that account. Each configured dimension must have a unique active window. An unresolved reservation in a previous concurrency window blocks additional dispatches until reconciliation. Chat and approved hosted embeddings share these limits.
 
 ### Local vector and hybrid campaigns
 
@@ -137,7 +141,7 @@ The Vite development proxy defaults to API port 8000. Set `RECURSION_API_PORT` i
 
 For the Compose API, set `RECURSION_API_S3_ACCESS_KEY` and `RECURSION_API_S3_SECRET_KEY` in `.env` alongside the MinIO root credentials and KMS key. Use a dedicated API identity. When you start the API, `storage-init` creates the versioned buckets and provisions that identity for source, artifact and report objects. The API writes files to MinIO and reads their exact versions. Development project and campaign metadata still live in the API process.
 
-The local Docker web launcher at `127.0.0.1:5174` opens the workspace as `dev-user` automatically. Build the current frontend from the repository root with `npm --prefix apps/web run build -- --mode local-compose`. Vite writes the assets to `.local/web-local-build/`, which the web service mounts. Start the launcher with `docker compose -f compose.yaml -f apps/web/compose.local.yaml up -d --build api web`. Keep it bound to loopback. It uses the same signing settings as the API. The regular Vite entry still supports manual development sign-in.
+The local Docker web launcher at `127.0.0.1:5174` opens the workspace as `dev-user` automatically and uses the API signing settings. The normal Compose service builds the frontend from source using `npm ci` and `apps/web/package-lock.json`. An existing development bundle in `.local/web-local-build/` can be mounted explicitly by adding `-f apps/web/compose.cached-assets.yaml` after the normal web overlay. Keep the launcher bound to loopback. The regular Vite entry supports manual development sign-in.
 
 ### Private benchmark import
 
@@ -200,9 +204,13 @@ The same override enables campaign creation in registered PostgreSQL projects. O
 
 After migration `0015_workspace_discovery`, the same API override lists persisted workspaces on Home. Use the usual **Create workspace** and **Create project** forms to create PostgreSQL records. Workspace creation links the verified account as owner. The project page lists supported saved protocols once they are registered for that project.
 
-Use `-f compose.durable-ranking.yaml` with the tools profile and run the `campaigns` service with `--durable --workspace-id $workspaceId --project-id $projectId`. Set `RECURSION_RANKING_DSN` to a dedicated login able to switch to `ar_control` and `ar_execution`. Generate the dedicated MinIO ranking policy with `python infrastructure/storage/ranking_policy.py <workspace-id> <project-id>`. Attach it to the dedicated ranking principal and remove old broad policies before enabling ranking. It permits exact validation query reads and released holdout query reads in the project prefix. It explicitly denies reads of original holdout queries, relevance judgments and private final evidence.
+Use `-f compose.durable-ranking.yaml` with the durable profile. Set `RECURSION_RANKING_DSN` to a dedicated login able to switch to `ar_control` and `ar_execution`. Generate the dedicated MinIO ranking policy with `python infrastructure/storage/ranking_policy.py <workspace-id> <project-id>`. Attach it to the dedicated ranking principal and remove old broad policies before enabling ranking. The policy permits exact validation query versions and denies direct reads of the holdout release bucket, original holdout queries, relevance judgments and private final evidence.
 
-The evaluator needs versioned write and read-back access to its project prefix in `ar-holdout-queries`. It reserves the input digest, publishes only the query map into that bucket, and records the exact new version. Re-run the evaluator before restarting ranking on deployments with sealed campaigns created before migration `0034_holdout_release`. The API object policy has no access to the release bucket. The publisher issues a keep-baseline report when validation finds no gain or publishes the outcome after private confirmation.
+The evaluator needs versioned write and read-back access to its project prefix in `ar-holdout-queries`. It reserves the input digest, publishes the query map, and mints a two-minute signed download for that exact object version. Migration `0044_holdout_download` exposes the capability to the leased ranking job for the sealed pair. Use the same MinIO origin for both workers and start the evaluator before restarting ranking so it can refresh capabilities for existing releases. The publisher issues a keep-baseline report when validation finds no gain or publishes the outcome after private confirmation.
+
+### Retention and interrupted staging
+
+Run `research staging-inventory --workspace-id <id> --project-id <id>` from an environment with the PostgreSQL runtime dependencies and a dedicated `RECURSION_STAGING_DSN`. The command defaults to read-only inventory. Use `--role evaluator` or `--role importer` with the corresponding scoped credential to inspect protected staging. An unknown object version requires reconciliation before it can be removed. During later authorized validation, use the disposable environment to verify exact-version cleanup with narrowly scoped cleanup credentials before considering `--apply`. The command checks recorded references again when claiming an item. It preserves referenced objects and active staging.
 
 ### Test suites
 
@@ -215,4 +223,4 @@ uv run --locked python -m unittest discover -s tests/integration -v
 
 See [planning.md](planning.md) for milestones, [research.md](research.md) for research findings, and [progress.md](progress.md) for measured results and open verification gates.
 
-Implemented code lives in `src/research/` with Docker entry points under `workers/`. Public fixtures live under `benchmarks/`, schema revisions under `migrations/`, and the React application under `apps/web/`. The Alembic head is `0027_public_artifacts`. M7 release engineering is deferred. See [progress.md](progress.md) for current verification and open gates.
+Implemented code lives in `src/research/` with Docker entry points under `workers/`. Public fixtures live under `benchmarks/`, schema revisions under `migrations/`, and the React application under `apps/web/`. The Alembic head is `0053_import_claims`. M7 release engineering is deferred. See [progress.md](progress.md) for current verification and open gates.

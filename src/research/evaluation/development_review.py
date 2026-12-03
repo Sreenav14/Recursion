@@ -9,38 +9,69 @@ from ..experiments.config import CandidateConfig
 from ..kernel import fingerprint
 from .metrics import score_rankings
 from .private_validation import evaluator_cursor, fetch_encrypted_version, frozen_inputs, read_frozen_inputs
+from .protocol_policy import RetrievalConstraints
 
 SAMPLE_SIZE = 25
 MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
 MAX_CORPUS_BYTES = 100 * 1024 * 1024
 
 
-def review_candidates(benchmark, documents, references, candidates, ranker=None, *, sample_seed="development-v1"):
+class LostDevelopmentLease(RuntimeError):
+    pass
+
+
+def review_candidates(benchmark, documents, references, candidates, ranker=None, *, sample_seed="development-v1",
+                      policy=None, backend=None, renew=None):
     ranker = ranker or CandidateRanker()
+    policy = policy or RetrievalConstraints()
     sampled_ids = sorted(benchmark.queries, key=lambda key: (fingerprint([sample_seed, key]), key))[:SAMPLE_SIZE]
     queries = {key: benchmark.queries[key] for key in sampled_ids}
     labels = {key: benchmark.labels[key] for key in queries}
     summaries, examples = [], []
     misses = 0
     for ident, kind, config in candidates:
-        rankings = ranker(documents, queries, CandidateConfig.model_validate(config))
+        if renew is not None:
+            renew()
+        timings = {} if policy.maximum_p95_query_ms is not None else None
+        errors = {} if policy.maximum_query_error_rate is not None else None
+        rankings = ranker(documents, queries, CandidateConfig.model_validate(config),
+                          **({"query_times": timings} if timings is not None else {}),
+                          **({"query_errors": errors} if errors is not None else {}))
         metrics = score_rankings(labels, rankings, document_ids=set(documents))
-        summaries.append({"experiment_id": str(ident), "kind": kind, "config": config,
+        if timings is not None and timings.keys() != queries.keys():
+            raise ValueError("Development timing evidence is incomplete.")
+        sample_is_partial = len(queries) < len(benchmark.queries)
+        scoped_policy = policy.model_copy(update={"minimum_queries": None}) if sample_is_partial else policy
+        eligibility = scoped_policy.evaluate(metrics.question_count,
+                                             list(timings.values()) if timings is not None else None,
+                                             failed_queries=len(errors) if errors is not None else None, backend=backend)
+        unknown = sample_is_partial and policy.minimum_queries is not None
+        eligible = False if any(not item["passed"] for item in eligibility.values()) else None if unknown else True
+        misses_for_candidate, examples_for_candidate = _miss_examples(queries, labels, rankings, references)
+        summaries.append({"experiment_id": str(ident), "kind": kind, "config": config, "config_sha256": fingerprint(config),
                           "recall_at_10": metrics.recall_at_10, "mrr_at_10": metrics.mrr_at_10,
-                          "question_count": metrics.question_count})
+                          "question_count": metrics.question_count, "eligible": eligible, "constraint_results": eligibility,
+                          "minimum_queries_not_measured": unknown, "examples": examples_for_candidate})
         if kind == "baseline":
-            for query_id, text in queries.items():
-                retrieved = rankings[query_id]
-                missing = sorted(labels[query_id] - set(retrieved))
-                if missing:
-                    misses += 1
-                    if len(examples) < 5:
-                        examples.append({"query_id": query_id, "query": text,
-                                         "retrieved": [references[ident] for ident in retrieved],
-                                         "missed": [references[ident] for ident in missing[:10]]})
+            misses, examples = misses_for_candidate, examples_for_candidate
     return {"sample_policy": "frozen-hash-sample-v1", "sample_seed": sample_seed,
             "questions_checked": len(queries), "development_questions": len(benchmark.queries),
             "questions_with_misses": misses, "examples": examples, "experiments": summaries}
+
+
+def _miss_examples(queries, labels, rankings, references):
+    misses, examples = 0, []
+    for query_id, text in queries.items():
+        retrieved = rankings[query_id]
+        missing = sorted(labels[query_id] - set(retrieved))
+        if not missing:
+            continue
+        misses += 1
+        if len(examples) < 5:
+            examples.append({"query_id": query_id, "query": text,
+                             "retrieved": [references[ident] for ident in retrieved],
+                             "missed": [references[ident] for ident in missing[:10]]})
+    return misses, examples
 
 
 def work_development_review(connection, benchmark_s3, source_s3, scope, *, ranker):
@@ -70,11 +101,27 @@ def work_development_review(connection, benchmark_s3, source_s3, scope, *, ranke
         if cursor.fetchone() == ("failed",):
             return True
     result = None
+
+    def renew():
+        with evaluator_cursor(connection, scope) as cursor:
+            cursor.execute("""
+                UPDATE ar.development_reviews r SET lease_until = clock_timestamp() + interval '15 minutes'
+                FROM ar.campaigns c
+                WHERE (r.workspace_id, r.project_id, r.campaign_id, r.revision) = (%s, %s, %s, %s)
+                    AND (c.workspace_id, c.project_id, c.id) = (r.workspace_id, r.project_id, r.campaign_id)
+                    AND c.status = 'draft' AND c.row_version = r.revision AND r.status = 'queued'
+                    AND r.claim_token = %s AND r.lease_until > clock_timestamp()
+            """, (*identity, token))
+            if cursor.rowcount != 1:
+                raise LostDevelopmentLease()
+
     try:
         with evaluator_cursor(connection, scope) as cursor:
             snapshot = _snapshot(cursor, scope, identity, ranker)
         if snapshot is not None:
-            result = _evaluate(benchmark_s3, source_s3, snapshot, ranker)
+            result = _evaluate(benchmark_s3, source_s3, snapshot, ranker, renew=renew)
+    except LostDevelopmentLease:
+        return True
     except ValueError:
         result = None
 
@@ -95,7 +142,7 @@ def work_development_review(connection, benchmark_s3, source_s3, scope, *, ranke
 
 def _snapshot(cursor, scope, identity, ranker):
     cursor.execute("""
-        SELECT s.id, d.corpus_version_id, s.split_sha256, s.query_count, p.operator_version
+        SELECT s.id, d.corpus_version_id, s.split_sha256, s.query_count, p.operator_version, p.constraints
         FROM ar.campaigns c
         JOIN ar.evaluation_protocols p ON (p.workspace_id, p.project_id, p.id) =
             (c.workspace_id, c.project_id, c.protocol_id)
@@ -113,7 +160,7 @@ def _snapshot(cursor, scope, identity, ranker):
 
 
 def _read_metadata(cursor, scope, campaign, inputs, ranker):
-    split, corpus, digest, count, protocol = inputs
+    split, corpus, digest, count, protocol, constraints = inputs
     require_protocol_ranker(protocol, ranker.backend, getattr(ranker, "semantic_profile", None))
     ref, document_ids = frozen_inputs(cursor, scope, split, corpus, "development")
     cursor.execute("""
@@ -140,20 +187,35 @@ def _read_metadata(cursor, scope, campaign, inputs, ranker):
         WHERE (workspace_id, project_id, campaign_id) = (%s, %s, %s) AND status = 'validated'
         ORDER BY kind, id
     """, (scope.workspace_id, scope.project_id, campaign))
-    return ref, document_ids, digest, count, refs, cursor.fetchall(), protocol
+    return ref, document_ids, digest, count, refs, cursor.fetchall(), protocol, constraints
 
 
-def _evaluate(benchmark_s3, source_s3, snapshot, ranker):
-    ref, document_ids, digest, count, refs, candidates, protocol = snapshot
+def _evaluate(benchmark_s3, source_s3, snapshot, ranker, *, renew=None):
+    ref, document_ids, digest, count, refs, candidates, protocol, constraints = snapshot
+    if renew is not None:
+        renew()
     benchmark = read_frozen_inputs(benchmark_s3, ref, document_ids, digest, count)
     documents, references = {}, {}
     for source, version_id, name, bucket, key, version, checksum, size in refs:
+        if renew is not None:
+            renew()
         obj = fetch_encrypted_version(source_s3, bucket, key, version, size)
         if obj.version != version or len(obj.data) != size or sha256(obj.data).hexdigest() != checksum:
             raise ValueError("Source version failed integrity verification.")
         documents[str(source)] = obj.data.decode("utf-8")
         references[str(source)] = {"document_id": str(source), "source_version_id": str(version_id),
                                    "name": name, "content_sha256": checksum}
-    return {**review_candidates(benchmark, documents, references, candidates, ranker, sample_seed=digest),
-            "operator_version": protocol,
-            "retrieval_backend": require_protocol_ranker(protocol, ranker.backend, getattr(ranker, "semantic_profile", None))}
+    backend = require_protocol_ranker(protocol, ranker.backend, getattr(ranker, "semantic_profile", None))
+    review = review_candidates(benchmark, documents, references, candidates, ranker, sample_seed=digest,
+                               policy=RetrievalConstraints.model_validate(constraints), backend=backend, renew=renew)
+    ids = dict.fromkeys(item["document_id"] for row in review["experiments"] for example in row["examples"]
+                        for item in (*example["missed"], *example["retrieved"]))
+    excerpts = []
+    for ident in list(ids)[:24]:
+        ref = references[ident]
+        excerpt = documents[ident][:900]
+        excerpts.append({"document_id": ident, "source_version_id": ref["source_version_id"],
+                         "name": ref["name"][:240], "excerpt": excerpt,
+                         "excerpt_sha256": sha256(excerpt.encode()).hexdigest()})
+    return {**review, "source_excerpts": excerpts,
+            "operator_version": protocol, "retrieval_backend": backend}

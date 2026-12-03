@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import time
+from functools import partial
 from dataclasses import asdict
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -16,9 +17,11 @@ from botocore.config import Config
 
 from research.evaluation.confirmation_worker import work_confirmation
 from research.evaluation.development_review import work_development_review
-from research.evaluation.holdout_reservation import reserve_pending_holdouts
+from research.evaluation.holdout_reservation import refresh_holdout_downloads, reserve_pending_holdouts
 from research.evaluation.private_confirmation import confirm_private_campaign
-from research.evaluation.private_validation import score_private_validation
+from research.evaluation.private_validation import evaluator_cursor, score_private_validation
+from research.persistence.worker_health import WorkerHealth, worker_stop_event
+from research.persistence.staged_assets import StagedAssets
 from research.evaluation.registered_validation import score_pending_validation
 from research.experiments.candidate import OpenSearchCandidateRanker
 from research.experiments.local_word_vectors import load_local_word_vectors
@@ -67,6 +70,7 @@ def main() -> None:
         with psycopg.connect(os.environ["RECURSION_PRIVATE_EVALUATOR_DSN"], autocommit=True,
                              connect_timeout=10) as connection:
             scope = Scope(workspace_id=args.workspace_id, project_id=args.project_id)
+            staging = StagedAssets(lambda: evaluator_cursor(connection, scope), scope)
             if args.worker:
                 worker_id = f"private-evaluator:{uuid4()}"
                 source_key = os.environ.get("RECURSION_EVALUATOR_SOURCE_ACCESS_KEY")
@@ -87,24 +91,45 @@ def main() -> None:
                         os.environ["RECURSION_EVALUATOR_OPENSEARCH_PASSWORD"],
                         ca_file=os.environ.get("RECURSION_EVALUATOR_OPENSEARCH_CA_FILE") or None,
                         development_review=True,
+                        track_temporary_index=staging.temporary_index, temporary_index_scope=scope,
                     ), embedding=load_local_word_vectors(os.environ))
-                while True:
-                    reserved = reserve_pending_holdouts(connection, s3, scope=scope)
-                    confirmed = work_confirmation(connection, s3, scope=scope, worker_id=worker_id)
-                    validated = score_pending_validation(connection, s3, scope=scope)
-                    reviewed = False
-                    if source_s3 is not None:
+                health = WorkerHealth(lambda: evaluator_cursor(connection, scope), scope, "evaluation")
+                operations = {
+                    "holdout reservation": partial(reserve_pending_holdouts, connection, s3, scope=scope, staging=staging),
+                    "holdout access": partial(refresh_holdout_downloads, connection, s3, scope=scope),
+                    "confirmation": partial(work_confirmation, connection, s3, scope=scope, worker_id=worker_id,
+                                            staging=staging),
+                    "validation": partial(score_pending_validation, connection, s3, scope=scope),
+                }
+                if source_s3 is not None:
+                    operations["development"] = partial(work_development_review, connection, s3, source_s3, scope,
+                                                         ranker=development_ranker)
+                failures = {}
+                retry_at = {}
+                stop = worker_stop_event()
+                while not stop.is_set():
+                    worked = False
+                    for name, operation in operations.items():
+                        if time.monotonic() < retry_at.get(name, 0):
+                            continue
                         try:
-                            reviewed = work_development_review(connection, s3, source_s3, scope,
-                                                               ranker=development_ranker)
+                            worked = operation() or worked
                         except psycopg.OperationalError:
                             raise
                         except Exception as error:
-                            logging.warning("Development review will retry (%s).", type(error).__name__)
-                    if not reserved and not confirmed and not validated and not reviewed:
-                        time.sleep(1)
+                            failures[name] = min(5, failures.get(name, 0) + 1)
+                            retry_at[name] = time.monotonic() + 2 ** failures[name]
+                            logging.warning("Evaluator %s deferred (%s).", name, type(error).__name__)
+                        else:
+                            failures.pop(name, None)
+                            retry_at.pop(name, None)
+                    health.record("degraded" if failures else "ready")
+                    if not worked:
+                        stop.wait(1)
+                return
             elif args.campaign_id is not None:
-                finalization = confirm_private_campaign(connection, s3, scope=scope, campaign_id=args.campaign_id)
+                finalization = confirm_private_campaign(connection, s3, scope=scope, campaign_id=args.campaign_id,
+                                                        staging=staging)
                 output = {"finalization_id": str(finalization), "status": "scores_recorded"}
             else:
                 metrics = score_private_validation(connection, s3, scope=scope,

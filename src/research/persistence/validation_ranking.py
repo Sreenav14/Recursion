@@ -2,19 +2,28 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 import json
 import logging
 from threading import Event, Thread
 from time import monotonic
+from urllib.parse import parse_qs, quote, urlsplit
 from uuid import UUID, uuid5
+
+from botocore.exceptions import ClientError, ConnectionError as S3ConnectionError, HTTPClientError
 
 from ..evaluation.private_confirmation import store_versioned_json
 from ..evaluation.private_validation import fetch_encrypted_version
 from ..evaluation.protocol_policy import RetrievalConstraints
+from ..experiments.candidate import OpenSearchCandidateRanker
+from ..experiments.local_word_vectors import NoVectorSignal
+from ..experiments.opensearch import OpenSearchError
 from ..experiments.candidate import require_protocol_ranker
 from ..experiments.config import CandidateConfig
 from ..kernel import Scope
+from ..kernel.runtime_build import runtime_build_sha256
 from .campaigns import CAMPAIGN_RUN, PostgresCampaignCommands
 
 LEASE_SECONDS = 900
@@ -80,7 +89,36 @@ def _read(s3, row, maximum):
     return artifact.data
 
 
-def work_validation_ranking(connect, s3, *, scope: Scope, ranker, owner: str) -> bool:
+def _read_holdout_download(endpoint, row):
+    bucket, key, version, checksum, size, url = row
+    signed, origin = urlsplit(url), urlsplit(endpoint)
+    path = f"/{bucket}/{quote(key, safe='/')}"
+    if (bucket != "ar-holdout-queries" or not 0 < size <= MAX_QUERIES_BYTES
+            or signed.scheme not in ("http", "https") or (signed.scheme, signed.netloc) != (origin.scheme, origin.netloc)
+            or signed.path != path or signed.fragment or signed.username is not None
+            or parse_qs(signed.query).get("versionId") != [version]):
+        raise ValueError("Confirmation requires an exact released query object.")
+    transport = HTTPSConnection if origin.scheme == "https" else HTTPConnection
+    connection = transport(origin.hostname, origin.port, timeout=10)
+    try:
+        connection.request("GET", f"{signed.path}?{signed.query}")
+        with connection.getresponse() as response:
+            if response.status in (403, 429) or 500 <= response.status <= 599:
+                raise HoldoutReleasePending("The exact holdout download is temporarily unavailable.")
+            if (response.status != 200 or response.getheader("x-amz-version-id") != version
+                    or response.getheader("x-amz-server-side-encryption") != "AES256"):
+                raise ValueError("The released query object has invalid version or encryption metadata.")
+            content = response.read(size + 1)
+    except (OSError, HTTPException):
+        raise HoldoutReleasePending("The exact holdout download is temporarily unavailable.") from None
+    finally:
+        connection.close()
+    if len(content) != size or sha256(content).hexdigest() != checksum:
+        raise ValueError("The released query object failed integrity verification.")
+    return content
+
+
+def work_validation_ranking(connect, s3, *, scope: Scope, ranker, owner: str, staging=None) -> bool:
     commands = PostgresCampaignCommands(connect, scope)
     with commands.jobs._transaction() as cursor:
         cursor.execute("SELECT ar.recover_ranking_jobs(%s, %s)", (scope.workspace_id, scope.project_id))
@@ -114,12 +152,13 @@ def work_validation_ranking(connect, s3, *, scope: Scope, ranker, owner: str) ->
             if not active():
                 return True
             queries, documents, configs, backend, policy, prior_engine = _read_inputs(
-                commands, s3, campaign, experiment_ids, stage, ranker.backend, getattr(ranker, "semantic_profile", None))
+                commands, s3, campaign, experiment_ids, stage, ranker.backend, getattr(ranker, "semantic_profile", None),
+                job=job)
             timed = policy.maximum_p95_query_ms is not None
             track_errors = policy.maximum_query_error_rate is not None
-            engine = ranker.operator.version() if timed else None
-            if timed and stage == "confirmation" and prior_engine != engine:
-                raise ValueError("The measured confirmation requires the original OpenSearch version.")
+            engine = ranker.operator.version() if timed or isinstance(ranker, OpenSearchCandidateRanker) else None
+            if stage == "confirmation" and (timed or prior_engine is not None) and prior_engine != engine:
+                raise ValueError("Confirmation requires the original recorded OpenSearch version.")
             artifacts = []
             for experiment in experiment_ids:
                 if not active():
@@ -144,18 +183,50 @@ def work_validation_ranking(connect, s3, *, scope: Scope, ranker, owner: str) ->
                 digest = sha256(body).hexdigest()
                 attempt = uuid5(job.id, str(experiment))
                 key = f"{scope.workspace_id}/{scope.project_id}/{campaign}/{stage}/{attempt}/{digest}.json"
+                if staging is not None:
+                    staging.begin("ar-artifacts", key)
                 version = store_versioned_json(s3, "ar-artifacts", key, body)
+                if staging is not None:
+                    staging.written("ar-artifacts", key, version)
                 artifacts.append(RankingArtifact(experiment, attempt, key, version, digest, len(body)))
-            if timed and ranker.operator.version() != engine:
+            if engine is not None and ranker.operator.version() != engine:
                 raise ValueError("OpenSearch changed during the measurement batch.")
             if active():
-                _register(commands, job, campaign, artifacts, backend, stage, engine=engine)
+                _register(commands, job, campaign, artifacts, backend, stage, engine=engine, staging=staging)
+    except HoldoutReleasePending:
+        _defer_ranking(commands, job, "holdout_download_pending")
+    except (S3ConnectionError, HTTPClientError, OSError):
+        _defer_ranking(commands, job, "ranking_storage_unavailable")
+    except (ClientError, OpenSearchError) as error:
+        status = (error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+                  if isinstance(error, ClientError) else error.status)
+        if status is None or status in (408, 429) or status >= 500:
+            _defer_ranking(commands, job, "ranking_backend_unavailable")
+        else:
+            _fail(commands, job, "ranking_backend_rejected")
+    except NoVectorSignal:
+        _fail(commands, job, "ranking_no_vector_signal")
     except ValueError:
         _fail(commands, job)
     return True
 
 
-def _read_inputs(commands, s3, campaign, experiment_ids, stage, backend, semantic_profile=None):
+def _defer_ranking(commands, job, error_code):
+    if job.attempt_count >= job.max_attempts:
+        _fail(commands, job, error_code)
+        return
+    scope = commands.scope.workspace_id, commands.scope.project_id
+    with commands.jobs._transaction() as cursor:
+        cursor.execute("SELECT ar.finish_job(%s, %s, %s, %s, %s, 'reconciling', %s)",
+                       (*scope, job.id, job.lease_owner, job.fencing_token, error_code))
+        if cursor.fetchone() == (True,):
+            cursor.execute("SELECT ar.resolve_job(%s, %s, %s, %s, 'queued', %s)",
+                           (*scope, job.id, job.fencing_token + 1, datetime.now(timezone.utc) + timedelta(seconds=60)))
+            if cursor.fetchone() != (True,):
+                raise RuntimeError("Could not schedule the fenced ranking retry.")
+
+
+def _read_inputs(commands, s3, campaign, experiment_ids, stage, backend, semantic_profile=None, *, job=None):
     scope = commands.scope.workspace_id, commands.scope.project_id
     with commands.jobs._transaction() as cursor:
         cursor.execute("""
@@ -170,7 +241,10 @@ def _read_inputs(commands, s3, campaign, experiment_ids, stage, backend, semanti
         policy = RetrievalConstraints.model_validate(protocol[1] if len(protocol) > 1 else {})
         original_engine = None
         if stage == "confirmation":
-            cursor.execute("SELECT * FROM ar.released_holdout_queries(%s, %s, %s)", (*scope, campaign))
+            if job is None:
+                raise ValueError("Confirmation requires a fenced ranking job.")
+            cursor.execute("SELECT * FROM ar.active_holdout_download(%s, %s, %s, %s, %s, %s)",
+                           (*scope, campaign, job.id, job.lease_owner, job.fencing_token))
         else:
             cursor.execute("SELECT * FROM ar.campaign_validation_queries(%s, %s, %s)", (*scope, campaign))
         query_ref = cursor.fetchone()
@@ -215,18 +289,19 @@ def _read_inputs(commands, s3, campaign, experiment_ids, stage, backend, semanti
             """, (*scope, campaign, list(experiment_ids)))
             if cursor.fetchall() != [(resolved,)]:
                 raise ValueError("Confirmation requires the same ranking backend as validation.")
-            if policy.maximum_p95_query_ms is not None:
-                cursor.execute("""
+            cursor.execute("""
                     SELECT DISTINCT environment->>'opensearch_version' FROM ar.experiment_attempts
                     WHERE (workspace_id, project_id, campaign_id) = (%s, %s, %s)
                         AND experiment_id = ANY(%s::uuid[])
                         AND purpose = 'validation' AND status = 'succeeded'
                 """, (*scope, campaign, list(experiment_ids)))
-                versions = cursor.fetchall()
-                if len(versions) != 1 or not versions[0][0]:
-                    raise ValueError("The validation pair lacks comparable measurement provenance.")
-                original_engine = versions[0][0]
-    queries = json.loads(_read(s3, query_object, MAX_QUERIES_BYTES))
+            versions = cursor.fetchall()
+            if len(versions) != 1 or (policy.maximum_p95_query_ms is not None and not versions[0][0]):
+                raise ValueError("The validation pair lacks comparable measurement provenance.")
+            original_engine = versions[0][0]
+    query_data = (_read_holdout_download(s3.meta.endpoint_url, query_object) if stage == "confirmation"
+                  else _read(s3, query_object, MAX_QUERIES_BYTES))
+    queries = json.loads(query_data)
     if (not isinstance(queries, dict) or len(queries) != query_count
             or any(not isinstance(text, str) or not text.strip() for text in queries.values())):
         raise ValueError("The frozen query object is invalid.")
@@ -234,7 +309,7 @@ def _read_inputs(commands, s3, campaign, experiment_ids, stage, backend, semanti
     return queries, documents, configs, resolved, policy, original_engine
 
 
-def _register(commands, job, campaign, artifacts, backend, stage, *, engine=None):
+def _register(commands, job, campaign, artifacts, backend, stage, *, engine=None, staging=None):
     scope = commands.scope.workspace_id, commands.scope.project_id
     with commands.jobs._transaction() as cursor:
         cursor.execute("""
@@ -255,7 +330,7 @@ def _register(commands, job, campaign, artifacts, backend, stage, *, engine=None
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, 'succeeded', now(), now())
             """, (*scope, campaign, item.attempt, item.experiment, stage, item.attempt,
                   2 if stage == "confirmation" else 1, backend,
-                  json.dumps({"opensearch_version": engine} if engine else {})))
+                  json.dumps({"opensearch_version": engine, "runtime_build_sha256": runtime_build_sha256()})))
             cursor.execute("SET LOCAL ROLE ar_execution")
             cursor.execute("""
                 INSERT INTO ar.artifacts (workspace_id, project_id, kind, bucket, object_key,
@@ -269,6 +344,8 @@ def _register(commands, job, campaign, artifacts, backend, stage, *, engine=None
                 VALUES (%s, %s, %s, %s, %s, 'rankings')
             """, (*scope, campaign, item.attempt, artifact_id))
             cursor.execute("SET LOCAL ROLE ar_control")
+            if staging is not None:
+                staging.registered(cursor, "ar-artifacts", item.key, item.version)
         if stage == "confirmation":
             commands.jobs._enqueue(cursor, f"confirmation:{job.payload['finalization_id']}",
                                   "private_confirmation", {}, campaign_id=campaign)
@@ -278,7 +355,7 @@ def _register(commands, job, campaign, artifacts, backend, stage, *, engine=None
             raise RuntimeError("Ranking job lost its lease before artifact registration.")
 
 
-def _fail(commands, job):
+def _fail(commands, job, error_code="invalid_ranking_inputs"):
     scope = commands.scope.workspace_id, commands.scope.project_id
     with commands.jobs._transaction() as cursor:
         cursor.execute("""
@@ -290,8 +367,8 @@ def _fail(commands, job):
         campaign = cursor.fetchone()
         if campaign is None or campaign[1] not in ("running", "finalizing"):
             return
-        cursor.execute("SELECT ar.finish_job(%s, %s, %s, %s, %s, 'failed', 'invalid_ranking_inputs')",
-                       (*scope, job.id, job.lease_owner, job.fencing_token))
+        cursor.execute("SELECT ar.finish_job(%s, %s, %s, %s, %s, 'failed', %s)",
+                       (*scope, job.id, job.lease_owner, job.fencing_token, error_code))
         if cursor.fetchone() != (True,):
             return
         if job.job_type == "holdout_rank" and campaign[1] == "finalizing":

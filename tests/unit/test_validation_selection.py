@@ -90,7 +90,7 @@ class TestValidationSelection(unittest.TestCase):
         scope = Scope(workspace_id=uuid4(), project_id=uuid4())
         campaign, finalization, split, corpus = (uuid4() for _ in range(4))
         cursor.fetchall.return_value = [(campaign, finalization, split, corpus, "frozen", 1)]
-        cursor.fetchone.return_value = None
+        cursor.fetchone.side_effect = [(1,), None, None, (1,)]
 
         @contextmanager
         def transaction(*args):
@@ -105,14 +105,14 @@ class TestValidationSelection(unittest.TestCase):
         ):
             self.assertTrue(reserve_pending_holdouts(object(), object(), scope=scope))
         store.assert_not_called()
-        reservation, lookup, unavailable = cursor.execute.call_args_list[-3:]
+        reservation, lookup, _, unavailable = cursor.execute.call_args_list[-4:]
         self.assertIn("INSERT INTO vault.holdout_consumptions", reservation.args[0])
         self.assertEqual(reservation.args[1][0], "canonical-query-digest")
         self.assertEqual(lookup.args[1][-1], "canonical-query-digest")
-        self.assertIn("ar.mark_holdout_unavailable", unavailable.args[0])
+        self.assertIn("ar.mark_holdout_release_failed", unavailable.args[0])
 
         cursor.reset_mock()
-        cursor.fetchone.side_effect = [None, (1,)]
+        cursor.fetchone.side_effect = [(1,), None, (1,)]
         with (
             patch("research.evaluation.holdout_reservation.evaluator_cursor", transaction),
             patch("research.evaluation.holdout_reservation.frozen_inputs", return_value=(None, {"document"})),
@@ -123,5 +123,5 @@ class TestValidationSelection(unittest.TestCase):
         self.assertEqual(store.call_args.args[1], "ar-holdout-queries")
         self.assertEqual(store.call_args.args[3], b'{"q":"holdout question"}')
         self.assertIn("INSERT INTO vault.holdout_query_releases", cursor.execute.call_args.args[0])
-        self.assertTrue(all("ar.mark_holdout_unavailable" not in call.args[0]
+        self.assertTrue(all("ar.mark_holdout_release_failed" not in call.args[0]
                             for call in cursor.execute.call_args_list))

@@ -5,7 +5,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from time import sleep
+from contextlib import contextmanager
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -13,7 +13,10 @@ import boto3
 import psycopg
 from botocore.config import Config
 
-from research.evaluation.private_import import MAX_BENCHMARK_BYTES, import_private_benchmark, process_queued_import
+from research.evaluation.private_import import MAX_BENCHMARK_BYTES, _importer_scope, import_private_benchmark, process_queued_import
+from research.kernel import Scope
+from research.persistence.worker_health import WorkerHealth, worker_stop_event
+from research.persistence.staged_assets import StagedAssets
 
 
 def main() -> None:
@@ -50,23 +53,38 @@ def main() -> None:
         )
         with psycopg.connect(os.environ["RECURSION_PRIVATE_IMPORT_DSN"], autocommit=True,
                              connect_timeout=10) as connection:
-            while args.serve:
+            @contextmanager
+            def transaction():
+                with connection.transaction(), connection.cursor() as cursor:
+                    _importer_scope(cursor, args.workspace_id)
+                    yield cursor
+
+            scope = Scope.parse(args.workspace_id, args.project_id)
+            health = WorkerHealth(transaction, scope, "import")
+            staging = StagedAssets(transaction, scope)
+            stop = worker_stop_event() if args.serve else None
+            while stop is not None and not stop.is_set():
                 try:
-                    if process_queued_import(connection, s3, workspace_id=args.workspace_id, project_id=args.project_id):
+                    health.record("ready")
+                    if process_queued_import(connection, s3, workspace_id=args.workspace_id, project_id=args.project_id,
+                                             staging=staging):
                         continue
                 except (psycopg.OperationalError, PermissionError):
                     raise
                 except Exception as error:
+                    health.record("degraded")
                     print(f"Benchmark queue attempt failed ({type(error).__name__}).", file=sys.stderr)
-                    sleep(10)
+                    stop.wait(10)
                     continue
-                sleep(2)
+                stop.wait(2)
+            if args.serve:
+                return
             with args.jsonl.open("rb") as stream:
                 content = stream.read(MAX_BENCHMARK_BYTES + 1)
             result = import_private_benchmark(
                 connection, s3, workspace_id=args.workspace_id, project_id=args.project_id,
                 corpus_id=args.corpus_id, dataset_id=args.dataset_id, version_id=args.version_id,
-                name=args.name, content=content,
+                name=args.name, content=content, staging=staging,
             )
     except KeyError:
         parser.exit(1, "Private import credentials and endpoint must be set in the importer environment.\n")

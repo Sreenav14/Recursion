@@ -32,13 +32,14 @@ def _evidence_record(task: TaskSpec) -> str:
 class PostgresResearchTasks:
     def __init__(
         self, connect: Callable[[], Connection], *, model_provider: str, prompt_version: str, policy_version: str,
-        durable_draft: bool = False, cited_versions=None,
+        durable_draft: bool = False, cited_versions=None, control_version=None,
     ):
         self._connect = connect
         self._versions = model_provider, prompt_version, policy_version
         self._campaign_state = "draft" if durable_draft else "running"
         self._durable_draft = durable_draft
         self._cited_versions = cited_versions or {}
+        self._control_version = control_version
 
     @contextmanager
     def _transaction(self, scope: ResearchScope) -> Iterator[Cursor]:
@@ -172,6 +173,11 @@ class PostgresResearchTasks:
 
     def complete_task(self, task: TaskSpec, finding: SpecialistFinding) -> None:
         with self._transaction(task.scope) as cursor:
+            if self._control_version is not None:
+                cursor.execute("SELECT ar.guard_draft_task_commit(%s, %s, %s, %s)",
+                               (*_scope_ids(task.scope), self._control_version))
+                if cursor.fetchone() != (True,):
+                    raise TaskUnavailable("The draft no longer accepts this specialist result.")
             cursor.execute("""
                 UPDATE ar.tasks SET status = 'succeeded', result_summary = %s::jsonb, updated_at = clock_timestamp()
                 WHERE (workspace_id, project_id, campaign_id, id, agent_id) = (%s, %s, %s, %s, %s)

@@ -58,6 +58,20 @@ class TestPrivateConfirmation(unittest.TestCase):
         self.assertEqual([json.loads(row[7])["recall_at_10"] for row in rows], [0, 1])
         self.assertEqual([row[8] for row in rows], [True, True])
 
+    def test_constraint_failure_records_both_scores_and_cannot_pass_candidate(self):
+        constraints = {"minimum_queries": 2}
+        self.lookup.fetchone.return_value = (*self.lookup.fetchone.return_value, constraints)
+        artifacts = self.lookup.fetchall.return_value
+        self.input_digest = fingerprint(
+            [self.benchmark.content_digest, "0.1", artifacts[1][1:], artifacts[0][1:], constraints], default=str)
+        self.reserve.fetchone.side_effect = [(*self.identity[:-1], self.input_digest), (0,)]
+        self.commit.fetchone.return_value = (0,)
+        self.assertEqual(self.run_confirmation(), self.finalization)
+        rows = self.commit.executemany.call_args.args[1]
+        self.assertEqual([row[8] for row in rows], [False, False])
+        self.assertEqual([json.loads(row[7])["recall_at_10"] for row in rows], [0, 1])
+        self.assertEqual([json.loads(row[12])["minimum_queries"]["passed"] for row in rows], [False, False])
+
     def test_rejects_a_different_consumer_or_changed_inputs(self):
         self.reserve.fetchone.return_value = (*self.identity[:-1], "different digest")
         with self.assertRaisesRegex(ValueError, "inputs changed"):

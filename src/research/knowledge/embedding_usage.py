@@ -2,23 +2,24 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from math import isfinite
 from struct import pack, unpack
 from uuid import uuid4
 from zlib import compress, decompressobj, error as CompressionError
 
 from ..intelligence.gateway_errors import GatewayError, QuotaExhausted
-from ..intelligence.postgres_quota import lock_request_token_windows
+from ..intelligence.postgres_quota import REQUEST_DIMENSIONS, lock_request_token_windows, settled_units
 from ..intelligence.provider_approval import require_verified_zero_rate
 from ..kernel import Scope, fingerprint
-from .embeddings import EmbeddingError, LiteLLMEmbedder, UnexpectedEmbeddingCharge
+from .embeddings import EmbeddingError, EmbeddingRateLimit, LiteLLMEmbedder, UnexpectedEmbeddingCharge
 
 
 class EmbeddingAdmissionError(EmbeddingError):
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, retry_at=None):
         super().__init__(message)
         self.code = code
+        self.retry_at = retry_at
 
 
 def _cached_vectors(blob, count, dimension):
@@ -128,18 +129,34 @@ class PostgresEmbeddingMeter:
         vector_format = f"!{len(texts) * dimension}f"
         tokens_reserved = sum(len(text.encode("utf-8")) for text in texts)
         with self._operation(scope, key) as connection:
+            logical_key = key
+            attempt = 1
             with connection.transaction(), self._cursor(connection, scope) as cursor:
                 cursor.execute("""
-                    SELECT settled_tokens, vectors, route FROM ar.embedding_operations
-                    WHERE (workspace_id, project_id, operation_key) = (%s, %s, %s)
-                """, (*ids, key))
+                    SELECT settled_tokens, vectors, route, attempt_no, declined_retry_at,
+                        declined_retry_at > clock_timestamp()
+                    FROM ar.embedding_operations WHERE (workspace_id, project_id) = (%s, %s)
+                        AND (operation_key = %s OR retry_parent = %s)
+                    ORDER BY attempt_no DESC LIMIT 1
+                """, (*ids, key, logical_key))
                 if row := cursor.fetchone():
                     if len(row) > 2 and row[2] != self._embedder.route_fingerprint:
                         raise EmbeddingAdmissionError("embedding_route_unapproved", "Saved embeddings use another profile.")
-                    if row[0] is None or row[1] is None:
+                    retry_at = row[4] if len(row) > 4 else None
+                    if retry_at is not None:
+                        if row[3] >= 3:
+                            raise EmbeddingAdmissionError("embedding_retry_exhausted",
+                                                          "The hosted embedding provider declined three attempts.")
+                        if row[5]:
+                            raise EmbeddingAdmissionError("embedding_quota_exhausted",
+                                                          "The hosted embedding route is cooling down.", retry_at=retry_at)
+                        attempt = row[3] + 1
+                        key = fingerprint([logical_key, attempt])
+                    elif row[0] is None or row[1] is None:
                         raise EmbeddingAdmissionError("embedding_outcome_uncertain",
                                                       "A previous embedding request needs reconciliation.")
-                    return _cached_vectors(row[1], len(texts), dimension)
+                    else:
+                        return _cached_vectors(row[1], len(texts), dimension)
                 limits = self._limits
                 if approval is not None:
                     rate, windows = self._admit(cursor, tokens_reserved)
@@ -151,10 +168,46 @@ class PostgresEmbeddingMeter:
                 if cursor.fetchone() != (True,):
                     raise EmbeddingAdmissionError("embedding_quota_exhausted",
                                                   "The configured embedding route reached a daily limit.")
+                if attempt > 1:
+                    cursor.execute("""
+                        UPDATE ar.embedding_operations SET retry_parent = %s, attempt_no = %s
+                        WHERE (workspace_id, project_id, operation_key) = (%s, %s, %s)
+                    """, (logical_key, attempt, *ids, key))
                 if approval is not None:
                     self._reserve_account(cursor, (*ids, key), rate, windows, tokens_reserved)
             try:
                 vectors, provider_tokens = self._embedder.embed_with_usage(texts)
+            except EmbeddingRateLimit as error:
+                now = datetime.now(timezone.utc)
+                # Long provider waits remain explicit and consume no additional attempt while cooling down.
+                delay = error.retry_after_seconds or (15 * 2 ** (attempt - 1) + int(logical_key[:4], 16) % 5)
+                try:
+                    due = error.cooldown_until or now + timedelta(seconds=delay)
+                except OverflowError:
+                    due = datetime.max.replace(tzinfo=timezone.utc)
+                due = max(due, now + timedelta(seconds=1))
+                with connection.transaction(), self._cursor(connection, scope) as cursor:
+                    if approval is not None:
+                        self._settle_account(cursor, (*ids, key), 0, require=True)
+                        cursor.execute("""
+                            UPDATE ar.provider_quota_windows SET cooldown_until = %s, version = version + 1,
+                                updated_at = clock_timestamp()
+                            WHERE scope_key = %s AND dimension = ANY(%s) AND window_end > clock_timestamp()
+                              AND window_start < %s AND (cooldown_until IS NULL OR cooldown_until < %s)
+                        """, (due, approval.account, list(REQUEST_DIMENSIONS), due, due))
+                    cursor.execute("SELECT ar.settle_embedding(%s, %s, %s, 0, 0, 'provider', NULL, NULL)", (*ids, key))
+                    if cursor.fetchone() != (True,):
+                        raise EmbeddingAdmissionError("embedding_outcome_uncertain",
+                                                      "The declined embedding receipt could not be confirmed.") from None
+                    cursor.execute("""
+                        UPDATE ar.embedding_operations SET declined_retry_at = %s
+                        WHERE (workspace_id, project_id, operation_key) = (%s, %s, %s)
+                    """, (due, *ids, key))
+                if attempt >= 3:
+                    raise EmbeddingAdmissionError("embedding_retry_exhausted",
+                                                  "The hosted embedding provider declined three attempts.") from None
+                raise EmbeddingAdmissionError("embedding_quota_exhausted",
+                                              "The hosted embedding route is cooling down.", retry_at=due) from None
             except UnexpectedEmbeddingCharge:
                 if approval is not None:
                     with connection.transaction(), self._cursor(connection, scope) as cursor:
@@ -211,8 +264,9 @@ class PostgresEmbeddingMeter:
                                    "embedding_project": str(approval.scope.project_id)},
             )
             return rate, lock_request_token_windows(cursor, approval.account, estimated_tokens)
-        except QuotaExhausted:
-            raise EmbeddingAdmissionError("embedding_quota_exhausted", "The provider account quota is exhausted.") from None
+        except QuotaExhausted as error:
+            raise EmbeddingAdmissionError("embedding_quota_exhausted", "The provider account quota is exhausted.",
+                                          retry_at=error.next_eligible_at) from None
         except GatewayError:
             raise EmbeddingAdmissionError("embedding_route_unapproved",
                                           "The embedding route or its quota has no active approval.") from None
@@ -224,7 +278,13 @@ class PostgresEmbeddingMeter:
                 route_id, rate_card_id, request_window, token_window, reserved_tokens)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
         """, (*identity, approval.account, approval.route_id, rate, windows[0][1], windows[1][1], tokens))
-        for _, window, units in windows:
+        for dimension, window, units in windows:
+            if dimension not in ("requests", "tokens"):
+                cursor.execute("""
+                    INSERT INTO ar.embedding_quota_windows
+                        (workspace_id, project_id, operation_key, dimension, quota_window_id, reserved_units)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                """, (*identity, dimension, window, units))
             cursor.execute("""
                 UPDATE ar.provider_quota_windows SET reserved_units = reserved_units + %s,
                     version = version + 1, updated_at = clock_timestamp() WHERE id = %s
@@ -244,7 +304,14 @@ class PostgresEmbeddingMeter:
             raise EmbeddingAdmissionError("embedding_outcome_uncertain", "The provider quota receipt is unavailable.")
         account, route, request_window, token_window, reserved, _ = row
         cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"research-quota:{account}",))
-        for window, previous, actual in ((request_window, 1, 1), (token_window, reserved, tokens)):
+        cursor.execute("""
+            SELECT dimension, quota_window_id, reserved_units FROM ar.embedding_quota_windows
+            WHERE (workspace_id, project_id, operation_key) = (%s, %s, %s)
+            ORDER BY dimension
+        """, identity)
+        windows = [("requests", request_window, 1), ("tokens", token_window, reserved), *cursor.fetchall()]
+        for dimension, window, previous in windows:
+            actual = settled_units(dimension, tokens)
             cursor.execute("""
                 UPDATE ar.provider_quota_windows SET reserved_units = reserved_units - %s,
                     used_units = used_units + %s, version = version + 1, updated_at = clock_timestamp()

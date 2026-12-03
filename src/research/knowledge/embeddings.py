@@ -48,6 +48,13 @@ class UnexpectedEmbeddingCharge(EmbeddingError):
     """A zero-cost embedding route returned positive charge evidence."""
 
 
+class EmbeddingRateLimit(EmbeddingError):
+    def __init__(self, error):
+        super().__init__("The hosted provider declined the embedding request.")
+        self.retry_after_seconds = error.retry_after_seconds
+        self.cooldown_until = error.cooldown_until
+
+
 class LiteLLMEmbedder:
     dimension = SEMANTIC_EMBEDDING_DIMENSION
     test_double = False
@@ -83,10 +90,19 @@ class LiteLLMEmbedder:
                 from litellm import embedding
 
                 request = embedding
-            response = request(
-                model=self.model_version, input=texts, dimensions=self.dimension,
-                drop_params=True, timeout=20, num_retries=0, caching=False, **self._options,
-            )
+            try:
+                response = request(
+                    model=self.model_version, input=texts, dimensions=self.dimension,
+                    drop_params=True, timeout=20, num_retries=0, caching=False, **self._options,
+                )
+            except Exception as error:
+                from ..intelligence.gateway_errors import ProviderRateLimit
+                from ..intelligence.litellm_adapter import _map_completion_error
+
+                mapped = _map_completion_error(error)
+                if isinstance(mapped, ProviderRateLimit):
+                    raise EmbeddingRateLimit(mapped) from None
+                raise
             if self.response_model is not None:
                 sdk_cost = (getattr(response, "_hidden_params", None) or {}).get("response_cost")
                 if isinstance(sdk_cost, (int, float)) and sdk_cost > 0:
@@ -109,7 +125,7 @@ class LiteLLMEmbedder:
             return [vectors[index] for index in range(len(texts))], (
                 tokens if type(tokens) is int and 0 <= tokens <= 10**12 else None
             )
-        except UnexpectedEmbeddingCharge:
+        except (EmbeddingRateLimit, UnexpectedEmbeddingCharge):
             raise
         except Exception:
             raise EmbeddingError("The configured provider did not supply valid 1536-dimensional embeddings.") from None

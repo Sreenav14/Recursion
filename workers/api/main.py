@@ -11,7 +11,6 @@ to start rather than serve with an unverifiable or empty secret.
 import argparse
 import logging
 import os
-from time import sleep
 from uuid import uuid4
 
 
@@ -32,7 +31,7 @@ def main() -> None:
     research_mode = args.research_worker or args.reconcile_research is not None
     worker_mode = knowledge_mode or research_mode
     if worker_mode and not (args.workspace_id and args.project_id):
-        parser.error("Supply the workspace and project IDs for a knowledge worker or reconciliation.")
+        parser.error("Supply the workspace and project IDs for scoped workers and reconciliation.")
     from research.api.runtime_mode import ApiMode, validate_api_environment
 
     if worker_mode:
@@ -81,7 +80,7 @@ def main() -> None:
             ca_file=os.environ.get("RECURSION_API_OPENSEARCH_CA_FILE") or None))
     model_runtime = None
     report_catalog = None
-    local_vectors = load_local_word_vectors(environment) if not worker_mode else None
+    local_vectors = load_local_word_vectors(environment) if not research_mode else None
     dsn_name = ("RECURSION_RESEARCH_DSN" if research_mode else
                 "RECURSION_KNOWLEDGE_DSN" if knowledge_mode else "RECURSION_API_REPORT_CATALOG_DSN")
     if report_dsn := environment.get(dsn_name, "").strip():
@@ -156,39 +155,71 @@ def main() -> None:
         if model_runtime is None:
             parser.error("Configure the approved research model routes.")
         from research.orchestration.durable_draft import work_draft_research
+        from research.persistence.jobs import PostgresJobs
+        from research.persistence.worker_health import WorkerHealth, worker_stop_event
 
+        research_index = None
+        if research_search := environment.get("RECURSION_RESEARCH_OPENSEARCH_URL"):
+            from research.knowledge.opensearch import OpenSearchKnowledgeIndex
+
+            password = environment.get("RECURSION_RESEARCH_OPENSEARCH_PASSWORD")
+            if not password:
+                parser.error("Configure the project-scoped read-only OpenSearch identity for research.")
+            research_index = OpenSearchKnowledgeIndex(OpenSearchOperator(
+                research_search, "recursion_research", password,
+                ca_file=environment.get("RECURSION_RESEARCH_OPENSEARCH_CA_FILE") or None,
+            ))
+            research_index.check_ready()
+        report_catalog.check_ready()
+        health = WorkerHealth(PostgresJobs(connect_control, scope)._transaction, scope, "research")
+        stop = worker_stop_event()
+        failures = 0
         try:
-            while True:
+            while not stop.is_set():
                 try:
-                    if work_draft_research(connect_control, connect_tasks, scope, model_runtime):
-                        continue
+                    worked = work_draft_research(connect_control, connect_tasks, scope, model_runtime,
+                                                 knowledge_index=research_index)
+                    health.record("ready")
                 except Exception as error:
+                    failures += 1
                     logging.warning("Draft research needs recovery (%s).", type(error).__name__)
-                sleep(2)
+                    if failures >= 5:
+                        raise
+                    stop.wait(2 ** failures)
+                else:
+                    failures = 0
+                    if not worked:
+                        stop.wait(2)
         except KeyboardInterrupt:
-            return
+            pass
+        return
     knowledge_index = None
     embedding_meter = None
     knowledge_url = environment.get("RECURSION_KNOWLEDGE_OPENSEARCH_URL", "").strip()
     embedding_model = environment.get("RECURSION_EMBEDDING_MODEL", "").strip()
-    if knowledge_url or embedding_model:
-        if not knowledge_url or not embedding_model or report_catalog is None:
-            raise SystemExit("Configure the knowledge OpenSearch URL, embedding model and PostgreSQL catalog together.")
-        from research.knowledge.embeddings import LiteLLMEmbedder
-        from research.knowledge.embedding_usage import ApprovedEmbeddingRoute, EmbeddingLimits, PostgresEmbeddingMeter
+    hosted_embeddings = environment.get("RECURSION_ENABLE_HOSTED_EMBEDDINGS") == "1"
+    if knowledge_url or hosted_embeddings or args.reconcile_embedding is not None:
+        if not knowledge_url or report_catalog is None:
+            raise SystemExit("Configure the knowledge OpenSearch URL and PostgreSQL catalog together.")
         from research.knowledge.opensearch import OpenSearchKnowledgeIndex
 
-        approval = None
-        if args.reconcile_embedding is None:
-            if environment.get("RECURSION_ENABLE_HOSTED_EMBEDDINGS") != "1":
-                parser.error("Hosted embeddings require explicit enablement and a verified scoped route.")
+        embedder = local_vectors
+        if hosted_embeddings or args.reconcile_embedding is not None:
+            from research.knowledge.embeddings import LiteLLMEmbedder
+            from research.knowledge.embedding_usage import ApprovedEmbeddingRoute, EmbeddingLimits, PostgresEmbeddingMeter
+
+            if not embedding_model:
+                parser.error("Configure the exact hosted embedding model.")
             try:
-                approval = ApprovedEmbeddingRoute.from_environment(environment)
+                approval = (None if args.reconcile_embedding is not None
+                            else ApprovedEmbeddingRoute.from_environment(environment))
+                limits = EmbeddingLimits.from_environment(environment)
             except (KeyError, ValueError):
-                parser.error("Set a complete hosted embedding approval for one workspace and project.")
-        embedder = LiteLLMEmbedder(embedding_model, api_base=os.environ.get("RECURSION_EMBEDDING_API_BASE") or None,
-                                  api_key=os.environ.get("RECURSION_EMBEDDING_API_KEY") or None,
-                                  response_model=approval.response_model if approval else None)
+                parser.error("Configure the hosted embedding approval and limits.")
+            embedder = LiteLLMEmbedder(embedding_model, api_base=environment.get("RECURSION_EMBEDDING_API_BASE") or None,
+                                      api_key=environment.get("RECURSION_EMBEDDING_API_KEY") or None,
+                                      response_model=approval.response_model if approval else None)
+            embedding_meter = PostgresEmbeddingMeter(connect_control, embedder, limits, approval=approval)
         knowledge_index = OpenSearchKnowledgeIndex(
             OpenSearchOperator(
                 knowledge_url, os.environ.get("RECURSION_KNOWLEDGE_OPENSEARCH_USERNAME", ""),
@@ -197,17 +228,14 @@ def main() -> None:
             embedder,
         )
 
-        try:
-            limits = EmbeddingLimits.from_environment(os.environ)
-        except (KeyError, ValueError):
-            parser.error("Configure the embedding route's request, token, budget and input price settings.")
-        embedding_meter = PostgresEmbeddingMeter(connect_control, embedder, limits, approval=approval)
     if knowledge_mode:
-        if knowledge_index is None or embedding_meter is None:
-            parser.error("Configure the durable embedding route, OpenSearch and knowledge database login.")
+        if knowledge_index is None:
+            parser.error("Configure OpenSearch and the scoped knowledge database login.")
         from research.kernel import Scope
         from research.knowledge.durable_findings import deliver_finding
         from research.knowledge.durable_worker import run_knowledge_job
+        from research.persistence.jobs import PostgresJobs
+        from research.persistence.worker_health import WorkerHealth, worker_stop_event
 
         scope = Scope.parse(args.workspace_id, args.project_id)
         if args.reconcile_embedding is not None:
@@ -222,23 +250,36 @@ def main() -> None:
 
         from research.api.object_storage import ObjectRef
 
+        report_catalog.check_ready()
+
         def read_text(ref):
             return store.objects.read(ObjectRef(*ref)).decode("utf-8")
 
         owner = f"knowledge:{uuid4()}"
+        health = WorkerHealth(PostgresJobs(connect_control, scope)._transaction, scope, "knowledge")
+        stop = worker_stop_event()
         try:
-            while True:
+            while not stop.is_set():
+                indexed = delivered = False
+                degraded = False
                 try:
                     indexed = run_knowledge_job(connect_control, scope, owner, knowledge_index,
                                                 report_catalog, read_text, embedding_meter)
-                    delivered = deliver_finding(connect_control, scope, knowledge_index)
-                    if indexed or delivered:
-                        continue
                 except Exception as error:
+                    degraded = True
                     logging.warning("Knowledge job needs recovery (%s).", type(error).__name__)
-                sleep(2)
+                try:
+                    delivered = deliver_finding(connect_control, scope, knowledge_index)
+                except Exception as error:
+                    degraded = True
+                    logging.warning("Finding delivery needs recovery (%s).", type(error).__name__)
+                health.record("degraded" if degraded else "ready")
+                if indexed or delivered:
+                    continue
+                stop.wait(2)
         except KeyboardInterrupt:
-            return
+            pass
+        return
     app = create_app(Hs256Verifier(verifier_key, issuer, audience), store=store,
                      service=CampaignService(candidate_ranker=ranker, publish_report=store.publish_report),
                      run_in_background=True, model_runtime=model_runtime, report_catalog=report_catalog,

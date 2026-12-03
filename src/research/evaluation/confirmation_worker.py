@@ -12,7 +12,7 @@ class LostConfirmationLease(RuntimeError):
     pass
 
 
-def work_confirmation(connection, s3, *, scope, worker_id: str) -> bool:
+def work_confirmation(connection, s3, *, scope, worker_id: str, staging=None) -> bool:
     """Process one eligible job. Return False when the queue is empty."""
     scoped_ids = (scope.workspace_id, scope.project_id)
     with evaluator_cursor(connection, scope) as cursor:
@@ -29,9 +29,14 @@ def work_confirmation(connection, s3, *, scope, worker_id: str) -> bool:
         if cursor.fetchone() != (True,):
             raise LostConfirmationLease("Evaluator job lease expired.")
 
+    def keep_lease():
+        with evaluator_cursor(connection, scope) as cursor:
+            require_lease(cursor)
+
     try:
         confirm_private_campaign(connection, s3, scope=scope, campaign_id=campaign_id,
-                                 check_lease=require_lease)
+                                 check_lease=require_lease, keep_lease=keep_lease,
+                                 **({"staging": staging} if staging is not None else {}))
     except LostConfirmationLease:
         logger.warning("Confirmation job %s lost its lease.", job_id)
         return True

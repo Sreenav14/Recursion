@@ -49,7 +49,11 @@ def choose_candidate(rows, minimum_gain) -> ValidationDecision | None:
 def validation_scores(cursor, scope_ids, campaign_id):
     cursor.execute("""
         SELECT experiment.id, experiment.kind, metric.value, evaluation.passed, secondary.value, scoring.status
-        FROM ar.jobs job
+        FROM (
+            SELECT * FROM ar.jobs WHERE (workspace_id, project_id, campaign_id) = (%s, %s, %s)
+                AND job_type = 'campaign_run' AND status = 'succeeded'
+            ORDER BY updated_at DESC, id DESC LIMIT 1
+        ) job
         CROSS JOIN LATERAL jsonb_array_elements_text(
             jsonb_build_array(job.payload->>'baseline_experiment_id') ||
             job.payload->'candidate_experiment_ids'
@@ -57,10 +61,17 @@ def validation_scores(cursor, scope_ids, campaign_id):
         JOIN ar.experiments experiment
           ON (experiment.workspace_id, experiment.project_id, experiment.campaign_id, experiment.id) =
              (job.workspace_id, job.project_id, job.campaign_id, item.id::uuid)
+        LEFT JOIN LATERAL (
+            SELECT attempt.id FROM ar.experiment_attempts attempt
+            WHERE (attempt.workspace_id, attempt.project_id, attempt.campaign_id, attempt.experiment_id) =
+                (experiment.workspace_id, experiment.project_id, experiment.campaign_id, experiment.id)
+                AND attempt.purpose = 'validation' AND attempt.status = 'succeeded'
+            ORDER BY attempt.attempt_no DESC, attempt.finished_at DESC NULLS LAST, attempt.id DESC LIMIT 1
+        ) canonical ON true
         LEFT JOIN ar.evaluations evaluation
           ON (evaluation.workspace_id, evaluation.project_id, evaluation.campaign_id, evaluation.experiment_id) =
              (experiment.workspace_id, experiment.project_id, experiment.campaign_id, experiment.id)
-             AND evaluation.stage = 'validation'
+             AND evaluation.stage = 'validation' AND evaluation.attempt_id = canonical.id
         LEFT JOIN ar.metrics metric
           ON (metric.workspace_id, metric.project_id, metric.campaign_id, metric.evaluation_id) =
              (evaluation.workspace_id, evaluation.project_id, evaluation.campaign_id, evaluation.id)
@@ -69,21 +80,14 @@ def validation_scores(cursor, scope_ids, campaign_id):
           ON (secondary.workspace_id, secondary.project_id, secondary.campaign_id, secondary.evaluation_id) =
              (evaluation.workspace_id, evaluation.project_id, evaluation.campaign_id, evaluation.id)
              AND secondary.metric_name = 'mrr_at_10'
-        LEFT JOIN LATERAL (
-            SELECT claim.status FROM ar.validation_claims claim
-            JOIN ar.experiment_attempts attempt
-              ON (attempt.workspace_id, attempt.project_id, attempt.campaign_id, attempt.id) =
-                 (claim.workspace_id, claim.project_id, claim.campaign_id, claim.attempt_id)
-            WHERE (attempt.workspace_id, attempt.project_id, attempt.campaign_id, attempt.experiment_id) =
-                  (experiment.workspace_id, experiment.project_id, experiment.campaign_id, experiment.id)
-              AND attempt.purpose = 'validation'
-            ORDER BY attempt.attempt_no DESC, attempt.id LIMIT 1
-        ) scoring ON true
-        WHERE (job.workspace_id, job.project_id, job.campaign_id) = (%s, %s, %s)
-          AND job.job_type = 'campaign_run' AND job.status = 'succeeded'
+        LEFT JOIN ar.validation_claims scoring
+            ON (scoring.workspace_id, scoring.project_id, scoring.campaign_id, scoring.attempt_id) =
+               (experiment.workspace_id, experiment.project_id, experiment.campaign_id, canonical.id)
     """, (*scope_ids, campaign_id))
     rows = cursor.fetchall()
-    return rows if len({row[0] for row in rows}) == len(rows) else []
+    if len({row[0] for row in rows}) != len(rows):
+        rows = list({row[0]: (*row[:2], None, None, None, "failed") for row in rows}.values())
+    return rows
 
 
 def seal_ready_candidates(connect, scope) -> int:
@@ -170,6 +174,7 @@ def enqueue_reserved_pairs(connect, scope) -> int:
             FROM ar.finalizations f
             WHERE (f.workspace_id, f.project_id) = (%s, %s) AND f.status = 'sealed'
               AND EXISTS (SELECT FROM ar.released_holdout_queries(f.workspace_id, f.project_id, f.campaign_id))
+              AND ar.holdout_download_ready(f.workspace_id, f.project_id, f.campaign_id, f.id)
               AND NOT EXISTS (SELECT FROM ar.jobs j
                   WHERE (j.workspace_id, j.project_id, j.campaign_id) =
                         (f.workspace_id, f.project_id, f.campaign_id)

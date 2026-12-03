@@ -16,3 +16,6 @@ services:
   private-evaluator:
     environment: *local_retrieval_env
     volumes: *local_retrieval_volumes
+  knowledge:
+    environment: *local_retrieval_env
+    volumes: *local_retrieval_volumes

@@ -1,6 +1,8 @@
 services:
   campaigns:
     profiles: [durable]
+    restart: "on-failure:3"
+    stop_grace_period: 45s
     command: [--durable, --workspace-id, "${RECURSION_WORKER_WORKSPACE_ID:-}", --project-id, "${RECURSION_WORKER_PROJECT_ID:-}"]
     build:
       args:
@@ -30,6 +32,8 @@ services:
           create_host_path: false
   private-evaluator:
     profiles: [durable]
+    restart: "on-failure:3"
+    stop_grace_period: 45s
     command: [--worker, --workspace-id, "${RECURSION_WORKER_WORKSPACE_ID:-}", --project-id, "${RECURSION_WORKER_PROJECT_ID:-}"]
     depends_on:
       storage-init:
@@ -48,7 +52,11 @@ services:
           create_host_path: false
   private-import:
     profiles: [durable]
+    restart: "on-failure:3"
+    stop_grace_period: 45s
     command: [--serve, --workspace-id, "${RECURSION_WORKER_WORKSPACE_ID:-}", --project-id, "${RECURSION_WORKER_PROJECT_ID:-}"]
   report-publisher:
     profiles: [durable]
+    restart: "on-failure:3"
+    stop_grace_period: 45s
     command: [--worker, --workspace-id, "${RECURSION_WORKER_WORKSPACE_ID:-}", --project-id, "${RECURSION_WORKER_PROJECT_ID:-}"]

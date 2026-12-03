@@ -29,6 +29,7 @@ import type {
   Page,
   ProjectScope,
   ProjectView,
+  WorkerCapability,
   ProtocolView,
   SourceVersionView,
   UserView,
@@ -169,6 +170,10 @@ export class ApiClient {
     return (await this.request<ProjectView>(projectBase(scope))).body;
   }
 
+  async getWorkerCapabilities(scope: ProjectScope): Promise<WorkerCapability[]> {
+    return (await this.request<{ items: WorkerCapability[] }>(`${projectBase(scope)}/worker-capabilities`)).body.items;
+  }
+
   async patchProject(scope: ProjectScope, body: { name?: string; status?: "archived" }) {
     return (await this.request<ProjectView>(projectBase(scope), {
       method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
@@ -295,9 +300,11 @@ export class ApiClient {
       : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ rounds }) })).body;
   }
 
-  async changeDraftResearch(scope: CampaignScope, action: "pause" | "resume") {
+  async changeDraftResearch(scope: CampaignScope, action: "pause" | "resume" | "cancel", revision: string, key: string) {
     return (await this.request<DraftResearch>(`${campaignBase(scope)}/research-rounds`, {
-      method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action }),
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", "If-Match": `"${revision}"`, "Idempotency-Key": key },
+      body: JSON.stringify({ action }),
     })).body;
   }
 
@@ -456,6 +463,13 @@ export class ApiClient {
 
   async listKnowledgeCorpora(scope: ProjectScope): Promise<{ id: string; name: string }[]> {
     return (await this.request<{ id: string; name: string }[]>(`${projectBase(scope)}/knowledge/corpora`)).body;
+  }
+
+  async listKnowledgeCorpusPage(scope: ProjectScope, cursor?: string) {
+    const query = new URLSearchParams({ paged: "true" });
+    if (cursor) query.set("cursor", cursor);
+    return (await this.request<Page<{ id: string; name: string }>>(
+      `${projectBase(scope)}/knowledge/corpora?${query}`)).body;
   }
 
   async knowledgeIndexStatus(scope: ProjectScope, corpusVersionId: string) {

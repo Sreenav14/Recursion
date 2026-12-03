@@ -318,11 +318,15 @@ class PrivateBenchmarkTest(unittest.TestCase):
             control.execute("SET LOCAL ROLE ar_control")
             control.execute("SELECT content FROM ar.benchmark_imports")
         worker_scope = dict(workspace_id=scope[0], project_id=scope[1])
-        with self.assertRaises(ConnectionError):
-            process_queued_import(importer, InterruptedUpload(writer), **worker_scope)
+        self.assertTrue(process_queued_import(importer, InterruptedUpload(writer), **worker_scope))
         self.assertEqual(admin.execute("SELECT status FROM ar.benchmark_imports WHERE id=%s", (queued_id,)).fetchone(),
                          ("queued",))
         self.assertIsNone(admin.execute("SELECT 1 FROM ar.dataset_versions WHERE id=%s", (queued_id,)).fetchone())
+        self.assertFalse(process_queued_import(importer, writer, **worker_scope))
+        admin.execute("""
+            UPDATE ar.benchmark_imports SET eligible_at = clock_timestamp()
+            WHERE (workspace_id, project_id, id) = (%s, %s, %s)
+        """, (*scope, queued_id))
         self.assertTrue(process_queued_import(importer, writer, **worker_scope))
         self.assertFalse(process_queued_import(importer, writer, **worker_scope))
         self.assertEqual(admin.execute("SELECT status, content FROM ar.benchmark_imports WHERE id=%s",

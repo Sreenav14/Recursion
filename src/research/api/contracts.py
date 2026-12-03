@@ -30,6 +30,19 @@ class Page(Contract, Generic[Item]):
     next_cursor: str | None
 
 
+class WorkerCapabilityView(Contract):
+    capability: Literal["ranking", "research", "knowledge", "evaluation", "import", "reports"]
+    state: Literal["ready", "busy", "degraded", "stale", "unavailable"]
+    checked_at: datetime | None
+    last_ready_at: datetime | None
+    pending: int
+    oldest_pending_at: datetime | None
+
+
+class WorkerCapabilitiesView(Contract):
+    items: list[WorkerCapabilityView]
+
+
 class WorkspaceCreate(Contract):
     name: Name
 
@@ -40,6 +53,7 @@ class KnowledgeCorpusView(Contract):
 
 
 class KnowledgeBuildView(Contract):
+    retrieval_modes: list[Literal["bm25", "vector", "hybrid"]] | None = None
     status: Literal["unconfigured", "unbuilt", "queued", "running", "reconciling", "ready", "failed"]
     id: UUID | None = None
     chunk_count: int | None = None
@@ -79,7 +93,10 @@ class CampaignCreate(Contract):
     a protocol is a separate command with its own payload."""
     objective: Objective
     hypothesis: Objective
-    candidate_limit: StrictInt = Field(default=10, ge=1, le=100)
+    candidate_limit: StrictInt = Field(default=10, ge=1, le=100, description=(
+        "Maximum allowed candidates in the request. A durable draft keeps this limit for later additions. "
+        "An immediate durable run admits exactly the supplied candidate configurations."
+    ))
     budget_limit_micros: StrictInt = Field(ge=0)
     minimum_gain: float = Field(default=0.0, ge=0, le=1)
     durable: DurableCampaignInputs | None = None
@@ -134,7 +151,7 @@ class DraftResearchRequest(Contract):
 
 
 class DraftResearchControl(Contract):
-    action: Literal["pause", "resume"]
+    action: Literal["pause", "resume", "cancel"]
 
 
 class DevelopmentChange(Contract):

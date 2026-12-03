@@ -19,9 +19,16 @@ class TestConfirmedReportPublication(unittest.TestCase):
             uuid4() for _ in range(6))
         self.read, self.write = MagicMock(), MagicMock()
         self.values = (self.finalization, 8, self.protocol, self.dataset, 0.1, 500, 0.5, 0.75,
-                       {"bm25_b": 0.75}, {"bm25_b": 0.0})
-        self.read.fetchone.side_effect = [None, self.values]
-        self.read.fetchall.side_effect = [[(self.source, self.version)], [("opensearch-bm25",)]]
+                       {"bm25_b": 0.75}, {"bm25_b": 0.0}, True, True, 10, 10)
+        self.frozen = (uuid4(), "a" * 64, "b" * 64, "c" * 64, "opensearch-bm25-v1", "evaluator-v1",
+                       {"holdout": "d" * 64, "validation": "e" * 64})
+        self.read.fetchone.side_effect = [None, self.values, self.frozen]
+        self.read.fetchall.side_effect = [[(self.source, self.version, "1" * 64)], [("opensearch-bm25",)],
+                                         [(uuid4(), uuid4(), "confirmation", "opensearch-bm25", "3.1.0",
+                                           "3" * 64, ["2" * 64])],
+                                         [("private-validation-v1:fixture",)], [("4" * 64,)],
+                                         [("route", uuid4(), "rate-v1", 2, 500, 1, 0)],
+                                         [(uuid4(), uuid4(), "candidate", 0.75, 10, True)], []]
         self.stored = MagicMock(return_value="stored-version")
 
     def publish(self):
@@ -46,8 +53,21 @@ class TestConfirmedReportPublication(unittest.TestCase):
         self.assertEqual(self.stored.call_count, 2)
         payload = json.loads(self.stored.call_args_list[0].args[-1])
         self.assertEqual(payload["reproducibility"]["source_versions"], {str(self.source): str(self.version)})
+        provenance = payload["reproducibility"]["provenance"]
+        self.assertEqual(provenance["split_digests"]["holdout"], "d" * 64)
+        self.assertEqual(provenance["ranking_attempts"][0]["engine_version"], "3.1.0")
+        self.assertEqual(provenance["ranking_attempts"][0]["ranking_artifact_sha256"], ["2" * 64])
+        self.assertEqual(provenance["ranking_attempts"][0]["runtime_build_sha256"], "3" * 64)
+        self.assertEqual(provenance["confirmation_runtime_builds"], ["4" * 64])
+        self.assertEqual(provenance["provider_usage"][0]["unresolved_attempts"], 1)
+        self.assertEqual(provenance["validation_aggregates"][0]["sample_count"], 10)
+        self.assertEqual(provenance["source_digests"], {str(self.source): "1" * 64})
         self.assertEqual(payload["winner_holdout_recall_at_10"], 0.75)
+        self.assertEqual(payload["recommended_config"]["bm25_b"], 0.0)
+        self.assertEqual((payload["evaluation_stage"], payload["outcome_reason"]), ("confirmation", "confirmed_gain"))
+        self.assertFalse(report.model_copy(update={"outcome_reason": "evaluation_inconclusive"}).verify_fingerprint())
         self.assertEqual(payload["retrieval_backend"], "opensearch-bm25")
+        self.assertEqual(payload["confirmation_sample_counts"], {"baseline": 10, "candidate": 10})
         self.assertNotIn("private_object_key", payload)
         calls = [call.args[0] for call in self.write.execute.call_args_list]
         self.assertTrue(any("INSERT INTO ar.reports" in statement for statement in calls))
@@ -60,6 +80,26 @@ class TestConfirmedReportPublication(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed during report staging"):
             self.publish()
         self.assertEqual(self.write.execute.call_count, 2)
+
+    def test_confirmation_at_threshold_retains_baseline(self):
+        self.values = (*self.values[:7], 0.6, *self.values[8:])
+        self.read.fetchone.side_effect = [None, self.values, self.frozen]
+        self.write.fetchone.side_effect = [("finalizing", 8), None, self.values, (uuid4(),), (uuid4(),), (7,)]
+        report = self.publish()
+        self.assertEqual(report.outcome, "no_verified_improvement")
+        self.assertEqual(report.outcome_reason, "confirmation_gain_below_threshold")
+        self.assertEqual(report.recommended_config.bm25_b, 0.75)
+        self.assertEqual(report.winner_config["bm25_b"], 0.0)
+
+    def test_ineligible_confirmation_is_inconclusive_even_above_threshold(self):
+        self.values = (*self.values[:11], False, *self.values[12:])
+        self.read.fetchone.side_effect = [None, self.values, self.frozen]
+        self.write.fetchone.side_effect = [("finalizing", 8), None, self.values, (uuid4(),), (uuid4(),), (7,)]
+        report = self.publish()
+        self.assertEqual(report.outcome, "inconclusive")
+        self.assertEqual(report.outcome_reason, "confirmation_constraints_failed")
+        self.assertEqual(report.confirmation_eligible, {"baseline": True, "candidate": False})
+        self.assertEqual(report.recommended_config.bm25_b, 0.75)
 
     def test_existing_report_replays_without_storage_writes(self):
         self.write.fetchone.side_effect = [("finalizing", 8), None, self.values, (uuid4(),), (uuid4(),), (7,)]

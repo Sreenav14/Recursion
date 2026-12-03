@@ -59,6 +59,16 @@ afterEach(() => {
 });
 
 describe("campaign command gate headers (C-3)", () => {
+  it("scopes draft cancellation and sends its current control version", async () => {
+    const calls = stubFetch({ status: "cancelled", control_version: "8" });
+    const client = new ApiClient("dev-token");
+    expect((await client.changeDraftResearch(scope, "cancel", "7", "cancel-req")).status).toBe("cancelled");
+    expect(calls[0]!.url).toBe("/api/v1/workspaces/w1/projects/p1/campaigns/c1/research-rounds");
+    expect(calls[0]!.headers.get("If-Match")).toBe('"7"');
+    expect(calls[0]!.headers.get("Idempotency-Key")).toBe("cancel-req");
+    expect(JSON.parse(calls[0]!.body!)).toEqual({ action: "cancel" });
+  });
+
   it("sends Idempotency-Key and a quoted decimal-string If-Match", async () => {
     const calls = stubFetch(campaignViewJson);
     const client = new ApiClient("dev-token");

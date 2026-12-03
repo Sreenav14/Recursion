@@ -10,16 +10,27 @@ security_api() {
         "https://localhost:9200/_plugins/_security/api/$1"
 }
 
+cluster='"cluster:monitor/main", "indices:data/write/bulk"'
+actions='"indices_all"'
 case "${1:-benchmark}" in
     benchmark) role=recursion_benchmark; patterns='"ar-cand-smoke-*"' ;;
     campaign) role=recursion_campaign; patterns='"ar-cand-campaign-*"' ;;
     development-review) role=recursion_development_review; patterns='"ar-cand-development-*"' ;;
     knowledge) role=recursion_knowledge; patterns='"ar-knowledge-*", "ar-memory-*"' ;;
-    *) echo 'Expected benchmark, campaign, development-review or knowledge' >&2; exit 1 ;;
+    research)
+        workspace=$(printf '%s' "${2:?Supply workspace UUID}" | tr -d '-')
+        project=$(printf '%s' "${3:?Supply project UUID}" | tr -d '-')
+        printf '%s\n%s\n' "$workspace" "$project" | awk 'length != 32 || /[^0-9a-f]/ { exit 1 }'
+        role=recursion_research
+        patterns="\"ar-knowledge-$workspace-$project-*\""
+        cluster='"cluster:monitor/main"'
+        actions='"indices:data/read/search*"'
+        ;;
+    *) echo 'Expected benchmark, campaign, development-review, knowledge or research' >&2; exit 1 ;;
 esac
 security_api "roles/$role" "{
-  \"cluster_permissions\": [\"cluster:monitor/main\", \"indices:data/write/bulk\"],
-  \"index_permissions\": [{\"index_patterns\": [$patterns], \"allowed_actions\": [\"indices_all\"]}]
+  \"cluster_permissions\": [$cluster],
+  \"index_permissions\": [{\"index_patterns\": [$patterns], \"allowed_actions\": [$actions]}]
 }"
 
 # stdin is a JSON user document with the password and the matching role.

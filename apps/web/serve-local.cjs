@@ -6,9 +6,16 @@ const { join } = require("node:path");
 
 const directory = "/assets";
 const upstream = "http://api:8000";
+const maximumBodyBytes = 12 * 1024 * 1024;
+const upstreamIdleMs = 45_000;
 const files = {
   "/app.js": ["app.js", "text/javascript; charset=utf-8"],
   "/app.css": ["app.css", "text/css; charset=utf-8"],
+};
+const contentTypes = {
+  js: "text/javascript; charset=utf-8", css: "text/css; charset=utf-8", svg: "image/svg+xml",
+  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp",
+  woff: "font/woff", woff2: "font/woff2",
 };
 const localAccess = process.env.RECURSION_LOCAL_SIGN_IN === "1";
 const secret = process.env.RECURSION_API_JWT_SECRET;
@@ -22,7 +29,7 @@ for (const [filename] of Object.values(files)) {
   if (!existsSync(join(directory, filename))) throw new Error(`Missing frontend file ${filename}`);
 }
 
-http.createServer((request, response) => {
+http.createServer({ headersTimeout: 10_000, requestTimeout: 60_000 }, (request, response) => {
   response.setHeader("X-Content-Type-Options", "nosniff");
   response.setHeader("Referrer-Policy", "no-referrer");
   response.setHeader("X-Frame-Options", "DENY");
@@ -51,21 +58,54 @@ http.createServer((request, response) => {
       .end(JSON.stringify({ token: `${input}.${signature}` }));
   }
   if (pathname.startsWith("/api/") || pathname.startsWith("/health/")) {
+    if (Number(request.headers["content-length"]) > maximumBodyBytes) {
+      return response.writeHead(413, { Connection: "close" }).end();
+    }
     const proxy = http.request(upstream + request.url, { method: request.method, headers: request.headers }, (upstreamResponse) => {
       response.writeHead(upstreamResponse.statusCode, upstreamResponse.headers);
       upstreamResponse.pipe(response);
     });
+    proxy.setTimeout(upstreamIdleMs, () => {
+      if (response.headersSent) response.destroy();
+      else response.writeHead(504).end("Recursion API timed out");
+      proxy.destroy();
+    });
     proxy.on("error", () => {
+      if (response.writableEnded) return;
       if (response.headersSent) response.destroy();
       else response.writeHead(502).end("Recursion API unavailable");
     });
+    request.on("aborted", () => proxy.destroy());
     response.on("close", () => proxy.destroy());
-    return request.pipe(proxy);
+    let bytes = 0;
+    request.on("data", (chunk) => {
+      bytes += chunk.length;
+      if (bytes > maximumBodyBytes && !response.writableEnded) {
+        request.unpipe(proxy);
+        if (response.headersSent) response.destroy();
+        else response.writeHead(413, { Connection: "close" }).end();
+        proxy.destroy();
+      }
+    });
+    request.pipe(proxy);
+    return;
   }
   if (Object.hasOwn(files, pathname)) {
     const [filename, contentType] = files[pathname];
     response.writeHead(200, { "Content-Type": contentType });
     return createReadStream(join(directory, filename)).pipe(response);
+  }
+  if (pathname.startsWith("/assets/")) {
+    const asset = /^\/assets\/([A-Za-z0-9._-]+)\.([a-z0-9]+)$/.exec(pathname);
+    const contentType = asset && Object.hasOwn(contentTypes, asset[2]) ? contentTypes[asset[2]] : null;
+    if (!contentType) return response.writeHead(404).end();
+    const file = createReadStream(join(directory, "assets", `${asset[1]}.${asset[2]}`));
+    file.once("error", () => response.writeHead(404).end());
+    file.once("open", () => {
+      response.writeHead(200, { "Content-Type": contentType });
+      file.pipe(response);
+    });
+    return;
   }
   response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(html);
 }).listen(5174, "0.0.0.0");

@@ -16,6 +16,15 @@ export interface WorkspaceView {
   name: string;
 }
 
+export interface WorkerCapability {
+  capability: "ranking" | "research" | "knowledge" | "evaluation" | "import" | "reports";
+  state: "ready" | "busy" | "degraded" | "stale" | "unavailable";
+  checked_at: string | null;
+  last_ready_at: string | null;
+  pending: number;
+  oldest_pending_at: string | null;
+}
+
 export interface ProjectView {
   durable?: boolean;
   id: string;
@@ -39,10 +48,10 @@ export interface CorpusView {
   documents: { document_id: string; source_version_id: string; content_sha256: string }[];
 }
 
-export type KnowledgeIndexStatus =
+export type KnowledgeIndexStatus = { retrieval_modes?: ("bm25" | "vector" | "hybrid")[] } & (
   | { status: "unconfigured" | "unbuilt" }
   | { status: "queued" | "running" | "reconciling" | "failed"; id: string; error_code?: string }
-  | { status: "ready"; id: string; chunk_count: number };
+  | { status: "ready"; id: string; chunk_count: number });
 
 export interface KnowledgeUsage {
   operation: "indexing" | "search";
@@ -199,6 +208,12 @@ export interface CampaignView {
  */
 export interface CampaignReportView {
   retrieval_backend?: string | null;
+  recommended_config?: CandidateConfigInput | null;
+  evaluation_stage?: "confirmation" | "validation" | "inconclusive" | null;
+  outcome_reason?: "confirmed_gain" | "confirmation_gain_below_threshold" |
+    "confirmation_constraints_failed" | "validation_did_not_select_candidate" | "evaluation_inconclusive" | null;
+  confirmation_eligible?: { baseline: boolean; candidate: boolean } | null;
+  confirmation_sample_counts?: { baseline: number; candidate: number } | null;
   reproducibility?: {
     frozen_fingerprint: string;
     protocol_id: string | null;
@@ -207,6 +222,25 @@ export interface CampaignReportView {
     baseline_config: CandidateConfigInput;
     evaluator_build: string;
     rate_card_version: string | null;
+    provenance?: {
+      corpus_version_id: string;
+      corpus_sha256: string;
+      dataset_sha256: string;
+      protocol_sha256: string;
+      operator_version: string;
+      evaluator_version: string;
+      split_digests: Record<string, string>;
+      source_digests: Record<string, string>;
+      configuration_digests: Record<string, string>;
+      ranking_attempts: {
+        experiment_id: string;
+        attempt_id: string;
+        stage: "validation" | "confirmation";
+        backend: string;
+        engine_version: string | null;
+        ranking_artifact_sha256: string[];
+      }[];
+    } | null;
   } | null;
   campaign_id: string;
   outcome: CampaignOutcome;
@@ -349,8 +383,8 @@ export interface DraftDevelopmentReview {
 
 export type DraftResearch =
   | { status: "unrequested" }
-  | { status: "running" | "paused" | "completed" | "failed"; id: string; max_rounds: number; rounds_completed: number;
-    stop_reason: string | null; next_eligible_at?: string | null; results: { round: number; added_candidates: number;
+  | { status: "running" | "paused" | "completed" | "failed" | "cancelled"; id: string; max_rounds: number; rounds_completed: number;
+    control_version: string; stop_reason: string | null; next_eligible_at?: string | null; results: { round: number; added_candidates: number;
       findings: Record<string, { summary: string }> }[] };
 
 export interface CandidateProposal {

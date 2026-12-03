@@ -285,11 +285,17 @@ class TestDurableKnowledge(unittest.TestCase):
         client = TestClient(app)
         payload = {"q": "Frozen", "corpus_version_id": str(corpus)}
         self.assertEqual(client.get(f"{base}/corpora", headers=_headers()).json()[0]["id"], str(corpus))
+        self.assertEqual(client.get(f"{base}/corpora", params={"paged": True, "limit": 1},
+                                    headers=_headers()).json(),
+                         {"items": [{"id": str(corpus), "name": catalog.knowledge_corpora.return_value[0]["name"]}],
+                          "next_cursor": None})
+        self.assertEqual(catalog.knowledge_corpora.call_args.kwargs, {"limit": 2})
         self.assertEqual(client.get(f"{base}/search", headers=_headers(), params=payload).status_code, 404)
         self.assertEqual(client.put(f"{base}/index/{corpus}", headers=_headers("outsider", (workspace,))).status_code, 404)
 
         queued = client.put(f"{base}/index/{corpus}", headers=_headers())
-        self.assertEqual((queued.status_code, queued.json()), (202, {"id": str(job_id), "status": "queued"}))
+        self.assertEqual((queued.status_code, queued.json()),
+                         (202, {"id": str(job_id), "status": "queued", "retrieval_modes": ["bm25", "vector", "hybrid"]}))
         self.assertEqual(client.get(f"{base}/index/{corpus}", headers=_headers()).json(), queued.json())
         provider.assert_not_called()
         scope = Scope(workspace_id=workspace, project_id=project)
@@ -322,14 +328,56 @@ class TestDurableKnowledge(unittest.TestCase):
                                     params=payload).status_code, 404)
 
 
+    def test_lexical_knowledge_build_and_search_require_no_embedder(self):
+        from research.kernel import Scope
+        from research.knowledge.opensearch import OpenSearchKnowledgeIndex
+
+        scope = Scope(workspace_id=uuid4(), project_id=uuid4())
+        build, source, version, corpus = (uuid4() for _ in range(4))
+        operator = Mock()
+        indexed = []
+
+        def search_backend(method, path, body=None):
+            if method == "PUT":
+                self.assertNotIn("vector", body["mappings"]["properties"])
+                return {"acknowledged": True}
+            if path.endswith("/_bulk"):
+                chunk = json.loads(body.splitlines()[1])
+                self.assertNotIn("vector", chunk)
+                indexed.append(chunk)
+                return {"errors": False, "items": [{"index": {"_id": chunk["chunk_id"], "status": 201}}]}
+            if path.endswith("/_refresh"):
+                return {"_shards": {"failed": 0}}
+            self.assertEqual(body["query"], {"match": {"excerpt": "orchid"}})
+            return {"timed_out": False, "_shards": {"failed": 0},
+                    "hits": {"hits": [{"_source": indexed[0], "_score": 1.0}]}}
+
+        operator._request.side_effect = search_backend
+        knowledge = OpenSearchKnowledgeIndex(operator)
+        self.assertEqual(knowledge.build(scope, build, [(source, version, "Orchids", "Water the orchid.")]), 1)
+        catalog = Mock(spec=PostgresReportCatalog)
+        catalog.project.return_value = True
+        catalog.knowledge_build.return_value = (build, 1)
+        client = TestClient(create_app(Hs256Verifier(SECRET, ISSUER, AUDIENCE), report_catalog=catalog,
+                                       knowledge_index=knowledge))
+        path = f"/api/v1/workspaces/{scope.workspace_id}/projects/{scope.project_id}/knowledge/search"
+        params = {"q": "orchid", "corpus_version_id": str(corpus)}
+        hits = client.get(path, headers=_headers(), params=params)
+        self.assertEqual(hits.status_code, 200, hits.text)
+        self.assertEqual(hits.json()["items"][0]["source_version_id"], str(version))
+        denied = client.get(path, headers=_headers(), params={**params, "mode": "vector"})
+        self.assertEqual(denied.status_code, 422, denied.text)
+        self.assertEqual(denied.json()["code"], "KNOWLEDGE_MODE_UNAVAILABLE")
+
+
 class TestPublishedCampaignRoutes(ApiTestCase):
     def test_workspace_discovery_and_creation_use_durable_membership(self):
         catalog = Mock(spec=PostgresReportCatalog)
         workspace_id, project_id = uuid4(), uuid4()
         workspace = WorkspaceView(id=workspace_id, name="Research")
         project = ProjectView(id=project_id, workspace_id=workspace_id, name="Search", durable=True)
-        catalog.workspaces.side_effect = lambda who: [(workspace, "owner")] if who.subject == "alice" else []
-        catalog.projects.side_effect = lambda ws, who: [project] if (
+        catalog.workspaces.side_effect = lambda who, **page: [(workspace, "owner")] if who.subject == "alice" else []
+        catalog.projects.side_effect = lambda ws, who, **page: [project] if (
             ws == workspace_id and who.subject == "alice") else None
         catalog.create_workspace.return_value = workspace
         catalog.create_project.return_value = project

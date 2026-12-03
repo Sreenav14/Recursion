@@ -1,4 +1,4 @@
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { useMe } from "../../api/queries";
 import { useSession } from "../../api/session";
@@ -18,12 +18,15 @@ export function DurableKnowledgeTab({ scope, archived }: { scope: ProjectScope; 
   const [text, setText] = useState("");
   const [mode, setMode] = useState<"bm25" | "vector" | "hybrid">("vector");
   const [findingQuery, setFindingQuery] = useState("");
-  const corpora = useQuery({
+  const corpora = useInfiniteQuery({
     queryKey: ["knowledge-corpora", scope.workspaceId, scope.projectId],
-    queryFn: () => client.listKnowledgeCorpora(scope),
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam }) => client.listKnowledgeCorpusPage(scope, pageParam),
+    getNextPageParam: page => page.next_cursor ?? undefined,
     retry: false,
   });
-  const corpus = corpora.data?.find((item) => item.id === selected)?.id ?? corpora.data?.[0]?.id;
+  const corpusItems = corpora.data?.pages.flatMap(page => page.items) ?? [];
+  const corpus = corpusItems.find(item => item.id === selected)?.id ?? corpusItems[0]?.id;
   const index = useQuery({
     queryKey: ["knowledge-index", scope.workspaceId, scope.projectId, corpus],
     queryFn: () => client.knowledgeIndexStatus(scope, corpus!),
@@ -50,13 +53,15 @@ export function DurableKnowledgeTab({ scope, archived }: { scope: ProjectScope; 
   const findings = useMutation({ mutationFn: (query: string) => client.searchFindings(scope, query) });
   const busy = build.isPending || search.isPending;
   const readyIndex = index.data?.status === "ready" ? index.data : undefined;
+  const supportedModes = index.data?.retrieval_modes ?? ["bm25", "vector", "hybrid"];
+  const effectiveMode = supportedModes.includes(mode) ? mode : "bm25";
   const submitted = search.variables;
   const matchingSearch = !!submitted && submitted.id === corpus && submitted.indexId === readyIndex?.id
-    && submitted.query === text.trim() && submitted.mode === mode;
+    && submitted.query === text.trim() && submitted.mode === effectiveMode;
   const matches = matchingSearch ? search.data : undefined;
 
   if (corpora.isPending) return <p role="status">Loading frozen corpora…</p>;
-  if (corpora.isError) return <ProblemNotice error={corpora.error} />;
+  if (corpora.isError && !corpora.data) return <ProblemNotice error={corpora.error} />;
   if (!corpus) return <p role="status">No frozen corpora are available in this project.</p>;
 
   return (
@@ -67,13 +72,16 @@ export function DurableKnowledgeTab({ scope, archived }: { scope: ProjectScope; 
           build.reset();
           search.reset();
         }}>
-          {corpora.data?.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+          {corpusItems.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
         </Select>
       </Field>
+      {corpora.hasNextPage && <div><Button disabled={corpora.isFetchingNextPage}
+        onClick={() => void corpora.fetchNextPage()}>Load more corpora</Button></div>}
+      {corpora.isFetchNextPageError && <ProblemNotice error={corpora.error} />}
       {index.isPending && <p role="status">Checking index…</p>}
       {index.isError && <div className="grid gap-2"><ProblemNotice error={index.error} />
         <div><Button onClick={() => void index.refetch()}>Retry index status</Button></div></div>}
-      {index.data?.status === "unconfigured" && <p role="status">Knowledge indexing needs a configured embedding model and OpenSearch.</p>}
+      {index.data?.status === "unconfigured" && <p role="status">Knowledge indexing needs a configured OpenSearch service.</p>}
       {index.data?.status === "unbuilt" && <p role="status">This corpus has no index yet.</p>}
       {index.data?.status === "queued" && <p role="status">Waiting for an indexing worker.</p>}
       {index.data?.status === "running" && <p role="status">Indexing the frozen source revisions.</p>}
@@ -83,7 +91,11 @@ export function DurableKnowledgeTab({ scope, archived }: { scope: ProjectScope; 
           ? "An interrupted embedding request needs operator reconciliation before indexing can continue."
           : index.data.error_code === "embedding_quota_exhausted"
             ? "The embedding route reached its daily limit. Retry after the quota resets."
-            : "The indexing worker could not complete this build."}
+            : index.data.error_code === "embedding_retry_exhausted"
+              ? "The hosted embedding provider kept declining requests for this build."
+            : index.data.error_code === "knowledge_source_no_vector_signal"
+              ? "The local semantic profile could not represent a source chunk. Use a keyword-only index for this corpus."
+              : "The indexing worker could not complete this build."}
       </p>}
       {canBuild && (index.data?.status === "unbuilt" || index.data?.status === "failed") && <div>
         <Button disabled={busy} onClick={() => { search.reset(); build.mutate(corpus); }}>
@@ -103,7 +115,7 @@ export function DurableKnowledgeTab({ scope, archived }: { scope: ProjectScope; 
       {build.isError && <ProblemNotice error={build.error} />}
       {readyIndex && <form className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(8rem,10rem)_auto] sm:items-end" onSubmit={(event) => {
         event.preventDefault();
-        if (!busy && text.trim()) search.mutate({ id: corpus, indexId: readyIndex.id, query: text.trim(), mode });
+        if (!busy && text.trim()) search.mutate({ id: corpus, indexId: readyIndex.id, query: text.trim(), mode: effectiveMode });
       }}>
         <Field label="Search knowledge" htmlFor="knowledge-query">
           <Input id="knowledge-query" value={text} maxLength={1000} onChange={(event) => {
@@ -112,11 +124,13 @@ export function DurableKnowledgeTab({ scope, archived }: { scope: ProjectScope; 
           }} />
         </Field>
         <Field label="Retrieval mode" htmlFor="knowledge-mode">
-          <Select id="knowledge-mode" value={mode} disabled={busy} onChange={event => {
+          <Select id="knowledge-mode" value={effectiveMode} disabled={busy} onChange={event => {
             setMode(event.target.value as typeof mode);
             search.reset();
           }}>
-            <option value="vector">Semantic</option><option value="bm25">Keyword</option><option value="hybrid">Hybrid</option>
+            {supportedModes.includes("vector") && <option value="vector">Semantic</option>}
+            {supportedModes.includes("bm25") && <option value="bm25">Keyword</option>}
+            {supportedModes.includes("hybrid") && <option value="hybrid">Hybrid</option>}
           </Select>
         </Field>
         <Button type="submit" disabled={busy || !text.trim()}>{search.isPending ? "Searching…" : "Search"}</Button>

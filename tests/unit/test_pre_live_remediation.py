@@ -25,7 +25,7 @@ from research.knowledge.embedding_usage import EmbeddingAdmissionError, _cached_
 from research.knowledge.durable_findings import deliver_finding, enqueue_finding
 from research.knowledge.opensearch import OpenSearchKnowledgeIndex
 from research.persistence.campaigns import PostgresCampaignCommands
-from research.persistence.validation_ranking import _read_inputs
+from research.persistence.validation_ranking import _read_holdout_download, _read_inputs
 
 
 class PreLiveTests(unittest.TestCase):
@@ -76,9 +76,43 @@ class PreLiveTests(unittest.TestCase):
         ]
         s3 = MagicMock()
         with self.assertRaisesRegex(ValueError, "released query object"):
-            _read_inputs(commands, s3, uuid4(), [], "confirmation", "opensearch-bm25")
+            _read_inputs(commands, s3, uuid4(), [], "confirmation", "opensearch-bm25", job=MagicMock())
         s3.get_object.assert_not_called()
-        self.assertIn("ar.released_holdout_queries", cursor.execute.call_args.args[0])
+        self.assertIn("ar.active_holdout_download", cursor.execute.call_args.args[0])
+
+    def test_holdout_capability_cannot_change_origin_path_or_version(self):
+        endpoint = "http://object-store:9000"
+        for url in (
+            "http://another-store:9000/ar-holdout-queries/pinned?versionId=v1",
+            endpoint + "/ar-benchmarks/pinned?versionId=v1",
+            endpoint + "/ar-holdout-queries/pinned?versionId=v2",
+        ):
+            with self.subTest(url=url), patch("research.persistence.validation_ranking.HTTPConnection") as transport:
+                with self.assertRaisesRegex(ValueError, "exact released query object"):
+                    _read_holdout_download(endpoint, ("ar-holdout-queries", "pinned", "v1", "0" * 64, 25, url))
+                transport.assert_not_called()
+
+    def test_holdout_capability_reads_matching_version_and_rejects_changed_content(self):
+        from hashlib import sha256
+
+        endpoint = "http://object-store:9000"
+        body = b'{"q":"fixture"}'
+        url = endpoint + "/ar-holdout-queries/pinned?versionId=v1&X-Amz-Signature=test"
+        row = ("ar-holdout-queries", "pinned", "v1", sha256(body).hexdigest(), len(body), url)
+        with patch("research.persistence.validation_ranking.HTTPConnection") as transport:
+            connection = transport.return_value
+            response = connection.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.getheader.side_effect = {"x-amz-version-id": "v1",
+                                              "x-amz-server-side-encryption": "AES256"}.__getitem__
+            response.read.return_value = body
+            self.assertEqual(_read_holdout_download(endpoint, row), body)
+            transport.assert_called_with("object-store", 9000, timeout=10)
+            connection.request.assert_called_with("GET", "/ar-holdout-queries/pinned?versionId=v1&X-Amz-Signature=test")
+            response.read.assert_called_with(len(body) + 1)
+            response.read.return_value = body.replace(b"fixture", b"changed")
+            with self.assertRaisesRegex(ValueError, "integrity verification"):
+                _read_holdout_download(endpoint, row)
 
     def test_review_releases_claim_transaction_before_transport_and_fences_commit(self):
         cursor = MagicMock()
@@ -95,19 +129,22 @@ class PreLiveTests(unittest.TestCase):
             finally:
                 active = False
 
-        def evaluate(*_):
+        def evaluate(*_, renew):
             self.assertFalse(active)
+            renew()
             return {"questions_checked": 1}
 
+        cursor.rowcount = 1
         with (
             patch("research.evaluation.development_review.evaluator_cursor", transaction),
             patch("research.evaluation.development_review._snapshot", return_value=object()),
             patch("research.evaluation.development_review._evaluate", side_effect=evaluate),
         ):
             self.assertTrue(work_development_review(None, None, None, self.scope, ranker=object()))
-        _, claim, commit = cursor.execute.call_args_list
+        _, claim, renewal, commit = cursor.execute.call_args_list
         self.assertEqual(claim.args[1][0], commit.args[1][-1])
         self.assertIn("r.lease_until > clock_timestamp()", commit.args[0])
+        self.assertIn("r.claim_token = %s", renewal.args[0])
         self.assertIn("c.row_version = r.revision", commit.args[0])
 
     def test_experiment_filters_and_anchor_reach_database_before_limit(self):

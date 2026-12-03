@@ -25,7 +25,7 @@ returned on the GatewayResult for the campaigns budget to settle.
 
 import threading
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
@@ -53,6 +53,10 @@ from .usage import UsageLedger, UsageRecord, estimate_tokens
 PLAN_MAX_OUTPUT_TOKENS = 2400  # mirrors langchain.PLAN_MAX_TOKENS (the plan adapter's cap)
 SPEND_MODES = ("free_only", "free_preferred", "performance")
 CHARGE_CLASSES = ("verified_zero", "metered")
+OUTPUT_SCHEMA_DIGESTS = {
+    "plan": fingerprint(ResearchPlan.model_json_schema()),
+    "specialist": fingerprint(SpecialistFinding.model_json_schema()),
+}
 
 
 def _utcnow() -> datetime:
@@ -318,7 +322,7 @@ class GatewayRequest:
     objective: str | None = None                       # plan
     baseline: BaselineEvidence | None = None           # plan (required) / specialist (optional)
     task: TaskSpec | None = None                       # specialist
-    max_output_tokens: int | None = None               # admission estimate override
+    max_output_tokens: int | None = None               # optional tighter transport cap
 
     def __post_init__(self) -> None:
         if self.kind == "plan":
@@ -329,6 +333,11 @@ class GatewayRequest:
                 raise ValueError("a specialist request requires a task")
         else:
             raise ValueError(f"unknown gateway request kind {self.kind!r}")
+        maximum = self.task.spec.max_output_tokens if self.kind == "specialist" else PLAN_MAX_OUTPUT_TOKENS
+        if self.max_output_tokens is not None and (
+            type(self.max_output_tokens) is not int or not 1 <= self.max_output_tokens <= maximum
+        ):
+            raise ValueError("An output cap must be a positive integer within the approved allowance.")
 
     @property
     def output_allowance(self) -> int:
@@ -338,14 +347,15 @@ class GatewayRequest:
             return self.task.spec.max_output_tokens
         return PLAN_MAX_OUTPUT_TOKENS
 
-    def prompt_text(self, structured_output: str = "schema") -> str:
+    def messages(self, structured_output: str = "schema") -> list[dict[str, str]]:
         if self.kind == "plan":
-            messages = output_messages(
+            return output_messages(
                 plan_messages(self.objective, self.baseline), ResearchPlan, structured_output)
-        else:
-            messages = output_messages(
-                specialist_messages(self.task, self.baseline), SpecialistFinding, structured_output)
-        return "".join(part["content"] for part in messages)
+        return output_messages(
+            specialist_messages(self.task, self.baseline), SpecialistFinding, structured_output)
+
+    def prompt_text(self, structured_output: str = "schema") -> str:
+        return "".join(part["content"] for part in self.messages(structured_output))
 
     def operation_digest(self, route_id: str) -> str:
         contract = ResearchPlan if self.kind == "plan" else SpecialistFinding
@@ -410,6 +420,25 @@ class ModelGateway:
     def spend_mode(self) -> str:
         return self._spend_mode
 
+    def operation_digest(self, route_id: str, request: GatewayRequest) -> str:
+        route = self._registry.get(route_id)
+        adapter = self._adapters.get(route_id)
+        if adapter is None:
+            raise RouteIneligibleError(f"no adapter bound to route {route_id!r}")
+        mode = getattr(adapter, "structured_output", "schema")
+        identity = getattr(adapter, "transport_identity", None)
+        try:
+            rate = asdict(self._cards.get(route.rate_card_version).route(route_id))
+        except (PricingError, LookupError):
+            rate = None  # Admission still handles unpriced routes.
+        return fingerprint({
+            "version": 3, "request": request.operation_digest(route_id),
+            "messages": request.messages(mode), "structured_output": mode,
+            "output_schema": OUTPUT_SCHEMA_DIGESTS[request.kind],
+            "account": route.provider, "model": route.model, "card": route.rate_card_version, "rate": rate,
+            "transport": identity() if callable(identity) else type(adapter).__qualname__,
+        }, default=str)
+
     def invoke(self, route_id: str, request: GatewayRequest, *, scope: Scope,
                operation_key: str,
                reserve_spend: Callable[[int, RateCard, datetime], None] | None = None,
@@ -418,7 +447,7 @@ class ModelGateway:
             raise ValueError("Select one model admission path.")
         route = self._registry.get(route_id)
         op_key = (scope.workspace_id, scope.project_id, operation_key)
-        request_digest = request.operation_digest(route_id)
+        request_digest = self.operation_digest(route_id, request)
         with self._lock:
             existing = self._operations.get(op_key)
             if existing is not None and existing.request_digest != request_digest:
@@ -441,6 +470,9 @@ class ModelGateway:
                     f"route {route_id!r} is metered and spend mode is free_only; "
                     "paid fallback is never implicit")
             card = self._cards.get(route.rate_card_version)
+            needs_durable = getattr(self._quota, "requires_durable_admission", None)
+            if admit_operation is None and needs_durable is not None and needs_durable(route.provider):
+                raise RouteIneligibleError("The provider's quota policy requires durable operation admission.")
             try:
                 card_route = card.route(route_id)
             except LookupError as error:
@@ -456,6 +488,11 @@ class ModelGateway:
             adapter = self._adapters.get(route_id)
             if adapter is None:
                 raise RouteIneligibleError(f"no adapter bound to route {route_id!r}")
+            override = {}
+            if request.max_output_tokens is not None:
+                if not getattr(adapter, "supports_output_override", False):
+                    raise RouteIneligibleError("The selected adapter cannot enforce a request-specific output cap.")
+                override["max_output_tokens"] = request.output_allowance
 
             prompt = request.prompt_text(getattr(adapter, "structured_output", "schema"))
             estimated_tokens = estimate_tokens(prompt) + request.output_allowance
@@ -486,9 +523,9 @@ class ModelGateway:
         with self._ledger.capture() as records:
             try:
                 if request.kind == "plan":
-                    model_result = adapter.plan_with_usage(request.objective, request.baseline)
+                    model_result = adapter.plan_with_usage(request.objective, request.baseline, **override)
                 else:
-                    model_result = adapter.run_specialist_with_usage(request.task, request.baseline)
+                    model_result = adapter.run_specialist_with_usage(request.task, request.baseline, **override)
                 usage = model_result.usage
                 if getattr(adapter, "ledger", None) is not self._ledger:
                     self._ledger.append(usage)

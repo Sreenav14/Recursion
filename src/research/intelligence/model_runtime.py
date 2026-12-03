@@ -119,7 +119,8 @@ class RateCardConfig(_ConfigModel):
 
 class QuotaWindowConfig(_ConfigModel):
     scope_key: str  # provider alias, matching the route's provider
-    dimension: Literal["requests", "tokens"]
+    dimension: Literal["requests", "tokens", "requests_minute", "requests_day", "tokens_minute", "tokens_day",
+                       "concurrency"]
     window_start: datetime
     window_end: datetime
     limit: int | None = None  # None = unknown limit; admission denies
@@ -475,6 +476,8 @@ def build_model_runtime(config: ModelRuntimeConfig, *,
             verified_at=route.verified_at, expires_at=route.expires_at))
 
     quota = quota_windows if quota_windows is not None else QuotaWindows()
+    if quota_windows is None and any(window.dimension not in ("requests", "tokens") for window in config.quota_windows):
+        raise ValueError("Supplemental provider quota windows require durable operation admission.")
     for window in config.quota_windows:
         quota.open_window(window.scope_key, window.dimension, window.window_start,
                           window.window_end, window.limit)
@@ -488,7 +491,9 @@ def build_model_runtime(config: ModelRuntimeConfig, *,
             raise ValueError(f"rate card {route.rate_card_version!r} is not active for "
                              f"route {route.route_id!r}")
     for provider in sorted({route.provider for route in config.routes}):
-        for dimension in ("requests", "tokens"):
+        dimensions = {"requests", "tokens"} | {window.dimension for window in config.quota_windows
+                                                  if window.scope_key == provider}
+        for dimension in sorted(dimensions):
             if not any(window.window_start <= now < window.window_end
                        for window in quota.windows(provider, dimension)):
                 raise ValueError(

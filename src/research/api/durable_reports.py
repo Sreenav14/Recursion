@@ -13,6 +13,7 @@ from ..experiments.local_word_vectors import SEMANTIC_PROTOCOL_PREFIX
 from ..kernel import Problem, Scope, fingerprint
 from ..persistence.campaigns import PostgresCampaignCommands
 from ..persistence.jobs import PostgresJobs
+from ..persistence.worker_health import read_worker_health
 from .auth import Principal
 from .contracts import CampaignCreate, CampaignView, ProjectView, WorkspaceView
 from .durable_admin import PostgresAdministration
@@ -45,7 +46,7 @@ class PostgresReportCatalog:
         self.administration = PostgresAdministration(self._authorized)
         self.inspection = PostgresInspection(self._authorized)
 
-    def workspaces(self, who):
+    def workspaces(self, who, *, after=None, limit=None):
         if not who.issuer:
             return []
         with self._connect() as connection, connection.transaction(), connection.cursor() as cursor:
@@ -57,9 +58,9 @@ class PostgresReportCatalog:
             cursor.execute("""
                 SELECT w.id, w.name, m.role FROM ar.workspaces w
                 JOIN ar.memberships m ON m.workspace_id = w.id
-                WHERE m.user_id = %s AND w.status = 'active'
-                ORDER BY w.id
-            """, (actor,))
+                WHERE m.user_id = %s AND w.status = 'active' AND (%s::uuid IS NULL OR w.id >= %s)
+                ORDER BY w.id LIMIT %s
+            """, (actor, after, after, limit))
             return [(WorkspaceView(id=row[0], name=row[1]), row[2]) for row in cursor.fetchall()]
 
     @staticmethod
@@ -83,14 +84,32 @@ class PostgresReportCatalog:
     def check_ready(self):
         with self._connect() as connection, connection.transaction(), connection.cursor() as cursor:
             cursor.execute("SET LOCAL ROLE ar_control")
-            cursor.execute("SELECT next_eligible_at, wait_reason FROM ar.draft_research LIMIT 0")
+            cursor.execute("SELECT next_eligible_at, wait_reason, active_round_input_sha256, control_version "
+                           "FROM ar.draft_research LIMIT 0")
             cursor.execute("SELECT digest_version FROM ar.research_call_results LIMIT 0")
             cursor.execute("SELECT claim_token FROM ar.development_reviews LIMIT 0")
             cursor.execute("SELECT fencing_token FROM ar.outbox_events LIMIT 0")
             cursor.execute("SELECT status FROM ar.validation_claims LIMIT 0")
             cursor.execute("SELECT result_key FROM ar.provider_quota_operations LIMIT 0")
             cursor.execute("SELECT used_tokens FROM ar.embedding_account_receipts LIMIT 0")
+            cursor.execute("SELECT retry_parent FROM ar.embedding_operations LIMIT 0")
+            cursor.execute("SELECT dimension FROM ar.embedding_quota_windows LIMIT 0")
+            cursor.execute("SELECT context_sha256 FROM ar.research_tool_audit LIMIT 0")
+            cursor.execute("SELECT * FROM ar.confirmation_runtime_builds(NULL::uuid, NULL::uuid, NULL::uuid) LIMIT 0")
+            cursor.execute("SELECT capability FROM ar.worker_health LIMIT 0")
+            cursor.execute("SELECT state FROM ar.staged_assets LIMIT 0")
+            cursor.execute("SELECT ar.holdout_download_ready(NULL::uuid, NULL::uuid, NULL::uuid, NULL::uuid)")
             cursor.execute("SELECT ar.supports_retrieval_constraints('{}'::jsonb)")
+            cursor.execute("SELECT * FROM ar.confirmation_report_evidence(NULL::uuid, NULL::uuid, NULL::uuid) LIMIT 0")
+
+    def worker_capabilities(self, scope, who):
+        with self._authorized(scope.workspace_id, who) as authorized:
+            if authorized is None:
+                return None
+            cursor, _ = authorized
+            cursor.execute("SELECT 1 FROM ar.projects WHERE (workspace_id, id) = (%s, %s)",
+                           (scope.workspace_id, scope.project_id))
+            return read_worker_health(cursor, scope) if cursor.fetchone() is not None else None
 
     def create_workspace(self, who, name, key):
         if not who.issuer:
@@ -124,15 +143,17 @@ class PostgresReportCatalog:
                 """, (workspace_id, actor))
         return WorkspaceView(id=workspace_id, name=name)
 
-    def projects(self, workspace_id, who):
+    def projects(self, workspace_id, who, *, after=None, limit=None, status=None):
         with self._authorized(workspace_id, who) as authorized:
             if authorized is None:
                 return None
             cursor, _ = authorized
             cursor.execute("""
                 SELECT id, name, status FROM ar.projects
-                WHERE workspace_id = %s AND status IN ('active', 'archived') ORDER BY id
-            """, (workspace_id,))
+                WHERE workspace_id = %s AND status IN ('active', 'archived')
+                    AND (%s::uuid IS NULL OR id >= %s) AND (%s::text IS NULL OR status = %s)
+                ORDER BY id LIMIT %s
+            """, (workspace_id, after, after, status, status, limit))
             return [ProjectView(id=row[0], workspace_id=workspace_id, name=row[1],
                                 status=row[2], durable=True) for row in cursor.fetchall()]
 
@@ -184,7 +205,7 @@ class PostgresReportCatalog:
                     return
             yield cursor, membership[0]
 
-    def knowledge_corpora(self, scope, who):
+    def knowledge_corpora(self, scope, who, *, after=None, limit=None):
         with self._authorized(scope.workspace_id, who) as authorized:
             if authorized is None:
                 return None
@@ -194,8 +215,9 @@ class PostgresReportCatalog:
                 JOIN ar.projects p ON (p.workspace_id, p.id) = (c.workspace_id, c.project_id)
                 WHERE (c.workspace_id, c.project_id) = (%s, %s)
                     AND c.status = 'frozen' AND p.status IN ('active', 'archived')
-                ORDER BY c.frozen_at DESC, c.id
-            """, (scope.workspace_id, scope.project_id))
+                    AND (%s::uuid IS NULL OR c.id >= %s)
+                ORDER BY CASE WHEN %s::int IS NULL THEN c.frozen_at END DESC NULLS LAST, c.id LIMIT %s
+            """, (scope.workspace_id, scope.project_id, after, after, limit, limit))
             return [{"id": identity, "name": name} for identity, name in cursor.fetchall()]
 
     @staticmethod
@@ -449,11 +471,11 @@ class PostgresReportCatalog:
                      "available": not row[3].startswith(SEMANTIC_PROTOCOL_PREFIX) or row[3] == self._semantic_profile}
                     for row in cursor.fetchall()]
 
-    def campaigns(self, scope, who, campaign_id=None):
+    def campaigns(self, scope, who, campaign_id=None, *, after=None, limit=None, status=None):
         with self._authorized(scope.workspace_id, who) as authorized:
             if authorized is None:
                 return None
-            return self._campaigns(authorized[0], scope, campaign_id)
+            return self._campaigns(authorized[0], scope, campaign_id, after=after, limit=limit, status=status)
 
     def development_reviews(self, scope, who, campaign_id, *, queue=False):
         identity = scope.workspace_id, scope.project_id, campaign_id
@@ -490,13 +512,13 @@ class PostgresReportCatalog:
             return [{"id": identity, "revision": str(revision), "status": status, "result": result}
                     for identity, revision, status, result in cursor.fetchall()]
 
-    def draft_research(self, scope, who, campaign_id, *, rounds=None, action=None):
+    def draft_research(self, scope, who, campaign_id, *, rounds=None, action=None, key=None, expected_revision=None):
         identity = scope.workspace_id, scope.project_id, campaign_id
         write = rounds is not None or action is not None
         with self._authorized(scope.workspace_id, who, write=write) as authorized:
             if authorized is None:
                 return None
-            cursor, _ = authorized
+            cursor, actor = authorized
             if write:
                 cursor.execute("""
                     SELECT 1 FROM ar.projects WHERE (workspace_id, id) = (%s, %s)
@@ -511,35 +533,79 @@ class PostgresReportCatalog:
             if campaign is None:
                 return None
             if action is not None:
+                receipt_key = (*identity, actor, f"research_{action}", key)
+                cursor.execute("""
+                    SELECT snapshot FROM ar.campaign_control_requests
+                    WHERE (workspace_id, project_id, campaign_id, actor_id, command, request_key) =
+                        (%s, %s, %s, %s, %s, %s)
+                """, receipt_key)
+                receipt = cursor.fetchone()
+                if receipt is not None:
+                    return receipt[0]
+                if expected_revision is None:
+                    raise Problem(428, "PRECONDITION_REQUIRED", "Precondition Required",
+                                  "Research commands require an If-Match header.")
                 if campaign[0] != "draft":
                     raise Problem(409, "CAMPAIGN_STATE_CONFLICT", "Conflict", "Research requires a campaign draft.")
-                source, target = ("running", "paused") if action == "pause" else ("paused", "running")
                 cursor.execute("""
-                    UPDATE ar.draft_research SET status = %s, wait_reason = NULL, next_eligible_at = NULL
-                    WHERE (workspace_id, project_id, campaign_id) = (%s, %s, %s) AND status = %s
-                """, (target, *identity, source))
+                    SELECT control_version FROM ar.draft_research
+                    WHERE (workspace_id, project_id, campaign_id) = (%s, %s, %s)
+                    FOR UPDATE
+                """, identity)
+                if cursor.fetchone() != (expected_revision,):
+                    raise Problem(412, "ETAG_MISMATCH", "Precondition Failed", "The research control version changed.")
+                allowed, target = {
+                    "pause": (["running"], "paused"), "resume": (["paused"], "running"),
+                    "cancel": (["running", "paused"], "cancelled"),
+                }[action]
+                cursor.execute("""
+                    UPDATE ar.draft_research SET status = %s, wait_reason = NULL, next_eligible_at = NULL,
+                        stop_reason = %s, control_version = control_version + 1
+                    WHERE (workspace_id, project_id, campaign_id) = (%s, %s, %s) AND status = ANY(%s)
+                """, (target, "cancelled" if action == "cancel" else None, *identity, allowed))
                 if cursor.rowcount != 1:
                     raise Problem(409, "RESEARCH_STATE_CONFLICT", "Conflict", "The research run is in a different state.")
+                if action == "cancel":
+                    cursor.execute("SELECT ar.cancel_draft_tasks(%s, %s, %s, %s)", (*identity, expected_revision + 1))
             if rounds is not None:
                 if campaign[0] != "draft":
                     raise Problem(409, "CAMPAIGN_STATE_CONFLICT", "Conflict", "Research requires a campaign draft.")
+                cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                               (f"research-admission:{scope.workspace_id}:{scope.project_id}",))
+                cursor.execute("""
+                    SELECT count(*) FROM ar.draft_research
+                    WHERE (workspace_id, project_id) = (%s, %s) AND campaign_id <> %s
+                        AND status IN ('running', 'paused')
+                """, identity)
+                pending = cursor.fetchone()[0]
                 cursor.execute("""
                     INSERT INTO ar.draft_research (workspace_id, project_id, campaign_id, max_rounds)
-                    VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING
-                """, (*identity, rounds))
+                    SELECT %s, %s, %s, %s WHERE %s < 20 ON CONFLICT DO NOTHING
+                """, (*identity, rounds, pending))
             cursor.execute("""
                 SELECT run_id, max_rounds, rounds_completed, status, coalesce(wait_reason, stop_reason),
-                       results, next_eligible_at
+                       results, next_eligible_at, control_version
                 FROM ar.draft_research WHERE (workspace_id, project_id, campaign_id) = (%s, %s, %s)
             """, identity)
             row = cursor.fetchone()
             if row is None:
+                if rounds is not None:
+                    raise Problem(429, "RESEARCH_QUEUE_FULL", "Too Many Requests",
+                                  "This project already has twenty active or paused research runs.")
                 return {"status": "unrequested"}
             if rounds is not None and row[1] != rounds:
                 raise Problem(409, "RESEARCH_ALREADY_REQUESTED", "Conflict",
                               "This draft already has a research run with a different round limit.")
-            return dict(zip(("id", "max_rounds", "rounds_completed", "status", "stop_reason", "results",
-                             "next_eligible_at"), row))
+            snapshot = dict(zip(("id", "max_rounds", "rounds_completed", "status", "stop_reason", "results",
+                                 "next_eligible_at", "control_version"), row))
+            snapshot["control_version"] = str(snapshot["control_version"])
+            if action is not None:
+                cursor.execute("""
+                    INSERT INTO ar.campaign_control_requests (
+                        workspace_id, project_id, campaign_id, actor_id, command, request_key, request_sha256, snapshot
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                """, (*receipt_key, fingerprint({"action": action}), json.dumps(snapshot, default=str)))
+            return snapshot
 
     def campaign_events(self, scope, who, campaign_id, after):
         with self._authorized(scope.workspace_id, who) as authorized:
@@ -625,7 +691,7 @@ class PostgresReportCatalog:
             return snapshot
 
     @staticmethod
-    def _campaigns(cursor, scope, campaign_id):
+    def _campaigns(cursor, scope, campaign_id, *, after=None, limit=None, status=None):
         cursor.execute("""
             SELECT c.id, c.objective, c.policy->>'hypothesis', c.created_at, c.status, c.outcome,
                    base.configuration, c.max_experiments, c.budget_limit_micros, p.minimum_gain,
@@ -641,8 +707,9 @@ class PostgresReportCatalog:
                 AND r.published_summary->>'verification_status' = 'independently_evaluated'
             WHERE (c.workspace_id, c.project_id) = (%s, %s) AND project.status IN ('active', 'archived')
                 AND (%s::uuid IS NULL OR c.id = %s)
-            ORDER BY c.id
-        """, (scope.workspace_id, scope.project_id, campaign_id, campaign_id))
+                AND (%s::uuid IS NULL OR c.id >= %s) AND (%s::text IS NULL OR c.status = %s)
+            ORDER BY c.id LIMIT %s
+        """, (scope.workspace_id, scope.project_id, campaign_id, campaign_id, after, after, status, status, limit))
         return [
             CampaignView(
                 id=row[0], workspace_id=scope.workspace_id, project_id=scope.project_id, objective=row[1],

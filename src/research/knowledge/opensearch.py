@@ -8,7 +8,7 @@ from uuid import UUID
 from ..experiments.opensearch import OpenSearchError, OpenSearchOperator
 from ..kernel.fingerprint import fingerprint
 from ..kernel.scope import Scope
-from .embeddings import LiteLLMEmbedder
+from .embeddings import EmbeddingError
 from .ingestion import CHUNKER_VERSION, DEFAULT_CHUNK_OVERLAP, DEFAULT_CHUNK_SIZE, chunk_spans, normalize_text
 from .retrieval import reciprocal_rank_scores
 
@@ -17,18 +17,26 @@ SOURCE_FIELDS = ("chunk_id", "source_id", "source_version_id", "source_name", "e
 
 
 class OpenSearchKnowledgeIndex:
-    def __init__(self, operator: OpenSearchOperator, embedder: LiteLLMEmbedder):
+    def __init__(self, operator: OpenSearchOperator, embedder=None):
         self._operator = operator
         self._embedder = embedder
         self.settings = {
-            "mapping_version": MAPPING_VERSION,
-            "embedding_model": embedder.model_version,
-            "embedding_dimension": embedder.dimension,
-            "embedding_route_sha256": embedder.route_fingerprint,
+            "mapping_version": MAPPING_VERSION if embedder is not None else "knowledge-bm25-v1",
+            "embedding_model": getattr(embedder, "model_version", None),
+            "embedding_dimension": getattr(embedder, "dimension", None),
+            "embedding_route_sha256": getattr(embedder, "route_fingerprint", None),
             "chunker": CHUNKER_VERSION,
             "chunk_size": DEFAULT_CHUNK_SIZE,
             "chunk_overlap": DEFAULT_CHUNK_OVERLAP,
         }
+
+    @property
+    def retrieval_modes(self):
+        return ("bm25", "vector", "hybrid") if self._embedder is not None else ("bm25",)
+
+    @property
+    def local_embedding(self):
+        return getattr(self._embedder, "local_only", False) is True
 
     @staticmethod
     def index_path(scope: Scope, build_id: UUID) -> str:
@@ -96,18 +104,19 @@ class OpenSearchKnowledgeIndex:
     def build(self, scope: Scope, build_id: UUID, documents, *, embed_many=None) -> int:
         """Index a new generation. The caller publishes it after a complete refresh."""
         index = self.index_path(scope, build_id)
+        vector_field = {} if self._embedder is None else {"vector": {
+            "type": "knn_vector", "dimension": self._embedder.dimension,
+            "method": {"name": "hnsw", "engine": "lucene", "space_type": "cosinesimil"},
+        }}
         try:
             created = self._operator._request("PUT", index, {
-                "settings": {"index": {"knn": True, "number_of_shards": 1, "number_of_replicas": 0}},
+                "settings": {"index": {"knn": self._embedder is not None, "number_of_shards": 1, "number_of_replicas": 0}},
                 "mappings": {
                     "dynamic": "strict",
                     "properties": {
                         **{field: {"type": "keyword"} for field in SOURCE_FIELDS if field != "excerpt"},
                         "excerpt": {"type": "text"},
-                        "vector": {
-                            "type": "knn_vector", "dimension": self._embedder.dimension,
-                            "method": {"name": "hnsw", "engine": "lucene", "space_type": "cosinesimil"},
-                        },
+                        **vector_field,
                     },
                 },
             })
@@ -116,12 +125,14 @@ class OpenSearchKnowledgeIndex:
             chunks = self._chunks(documents)
             count = 0
             while batch := list(islice(chunks, 32)):
-                embed = embed_many or self._embedder.embed_many
-                vectors = embed([chunk["excerpt"] for chunk in batch])
+                vectors = [None] * len(batch)
+                if self._embedder is not None:
+                    embed = embed_many or self._embedder.embed_many
+                    vectors = embed([chunk["excerpt"] for chunk in batch])
                 lines = []
                 for chunk, vector in zip(batch, vectors, strict=True):
                     lines.append(json.dumps({"index": {"_id": chunk["chunk_id"]}}))
-                    lines.append(json.dumps({**chunk, "vector": vector}, allow_nan=False))
+                    lines.append(json.dumps(chunk if vector is None else {**chunk, "vector": vector}, allow_nan=False))
                 response = self._operator._request(
                     "POST", f"{index}/_bulk", ("\n".join(lines) + "\n").encode(),
                 )
@@ -155,12 +166,14 @@ class OpenSearchKnowledgeIndex:
                 raise
 
     def search(self, scope: Scope, build_id: UUID, query: str, limit: int, *, embed=None, mode="vector") -> list[dict]:
+        if mode not in self.retrieval_modes:
+            raise EmbeddingError("The active knowledge generation supports BM25 only.")
         index = self.index_path(scope, build_id)
         window = min(100, max(20, limit * 2)) if mode == "hybrid" else limit
         lexical = self._search(index, {"match": {"excerpt": query}}, window) if mode != "vector" else []
         if mode == "bm25":
             return lexical
-        vector = (embed or self._embedder.embed)(query)
+        vector = embed(query) if embed is not None else self._embedder.embed_many([query])[0]
         semantic = self._search(index, {"knn": {"vector": {"vector": vector, "k": window}}}, window)
         if mode == "vector":
             return semantic
@@ -183,6 +196,11 @@ class OpenSearchKnowledgeIndex:
             ]
         except (KeyError, TypeError, ValueError):
             raise OpenSearchError("OpenSearch returned an incomplete knowledge search.") from None
+
+    def search_source(self, scope, build_id, field, source_id):
+        if field not in ("source_id", "source_version_id"):
+            raise ValueError("Select a source or source version.")
+        return self._search(self.index_path(scope, build_id), {"term": {field: str(source_id)}}, 1)
 
     @staticmethod
     def _chunks(documents):

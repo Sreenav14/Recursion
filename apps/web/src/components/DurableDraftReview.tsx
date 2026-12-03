@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
+import { useIdempotentAction } from "../lib/idempotency";
 import { useSession } from "../api/session";
 import type { CampaignScope } from "../lib/types";
 import { Button } from "./ui/Button";
@@ -15,15 +16,22 @@ const stopReasons: Record<string, string> = {
   no_new_candidates: "The specialists proposed no new supported configuration.",
   model_outcome_uncertain: "An interrupted model request needs operator reconciliation.",
   model_request_failed: "The model gateway could not complete a request.",
+  campaign_resource_limit: "Research reached the campaign limit for model attempts, tokens, or tool calls.",
+  research_tool_grant_changed: "The specialist's evidence grant changed before dispatch.",
+  research_evidence_unavailable: "Project knowledge search was unavailable to this research round.",
+  cancelled: "Draft research was cancelled.",
   campaign_budget_exhausted: "The campaign has no budget for the next model request.",
   research_plan_rejected: "The proposed plan did not meet the research policy.",
   campaign_cancelled: "The campaign was cancelled.",
   quota_unconfigured: "Research is paused until an operator configures a quota window.",
   quota_exhausted: "Research is waiting for the next quota window.",
+  provider_retry_exhausted: "The provider kept rejecting requests after three attempts.",
+  round_inputs_changed: "Research inputs changed while this round was in progress.",
 };
 
 export function DurableDraftReview({ scope, writable, draft }: { scope: CampaignScope; writable: boolean; draft: boolean }) {
   const { client } = useSession();
+  const idempotency = useIdempotentAction();
   const cache = useQueryClient();
   const [roundLimit, setRoundLimit] = useState("2");
   const scopeKey = [scope.workspaceId, scope.projectId, scope.campaignId];
@@ -47,8 +55,10 @@ export function DurableDraftReview({ scope, writable, draft }: { scope: Campaign
     onSuccess: async () => { await research.refetch(); await reviews.refetch(); },
   });
   const changeResearch = useMutation({
-    mutationFn: (action: "pause" | "resume") => client.changeDraftResearch(scope, action),
-    onSuccess: async () => { await research.refetch(); },
+    mutationFn: ({ action, version }: { action: "pause" | "resume" | "cancel"; version: string }) =>
+      idempotency.run(JSON.stringify([...scopeKey, "draft-research", action, version]),
+        key => client.changeDraftResearch(scope, action, version, key)),
+    onSettled: async () => { await research.refetch(); },
   });
   const latest = reviews.data?.[0];
   const revision = latest?.revision;
@@ -79,8 +89,14 @@ export function DurableDraftReview({ scope, writable, draft }: { scope: Campaign
           onClick={() => queueResearch.mutate()}>Research candidates</Button></>}
         {(run?.status === "running" || run?.status === "paused") &&
           <Button disabled={changeResearch.isPending}
-            onClick={() => changeResearch.mutate(run.status === "running" ? "pause" : "resume")}>
+            onClick={() => changeResearch.mutate({ action: run.status === "running" ? "pause" : "resume",
+              version: run.control_version })}>
             {run.status === "running" ? "Pause research" : "Resume research"}
+          </Button>}
+        {(run?.status === "running" || run?.status === "paused") &&
+          <Button disabled={changeResearch.isPending}
+            onClick={() => changeResearch.mutate({ action: "cancel", version: run.control_version })}>
+            Cancel research
           </Button>}
       </div>}
       {latest?.status === "queued" && <p role="status" className="text-sm text-muted">Waiting for the evaluator.</p>}

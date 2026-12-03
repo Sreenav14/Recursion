@@ -92,7 +92,8 @@ def read_rankings(body, policy: RetrievalConstraints, *, backend=None):
     if policy.maximum_query_error_rate is not None:
         errors = body.get("query_errors")
         if (not isinstance(errors, dict) or not errors.keys() <= rankings.keys()
-                or any(reason != "query_unavailable" or rankings[key] != [] for key, reason in errors.items())):
+                or any(reason not in ("query_unavailable", "no_vector_signal") or rankings[key] != []
+                       for key, reason in errors.items())):
             raise ValueError("The ranking artifact lacks valid query error evidence.")
         evidence["failed_queries"] = len(errors)
     return rankings, evidence

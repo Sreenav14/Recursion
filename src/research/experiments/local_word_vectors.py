@@ -34,6 +34,8 @@ class LocalWordVectors:
         else:
             self._load_json(model_bytes)
         self.profile_id = SEMANTIC_PROTOCOL_PREFIX + fingerprint([actual, self.dimension, "mean-word-vector-v1"])
+        self.model_version = "static-token-mean-v1"
+        self.route_fingerprint = self.profile_id.removeprefix(SEMANTIC_PROTOCOL_PREFIX)
 
     def _load_json(self, model_bytes):
         model = json.loads(model_bytes)

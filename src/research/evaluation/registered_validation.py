@@ -8,6 +8,7 @@ from uuid import uuid4
 from botocore.exceptions import ClientError, ConnectionError as S3ConnectionError, HTTPClientError
 
 from ..kernel import fingerprint
+from ..kernel.runtime_build import runtime_build_sha256
 from .private_validation import evaluator_cursor, fetch_encrypted_version, score_private_validation
 from .protocol_policy import RetrievalConstraints, read_rankings
 
@@ -104,10 +105,19 @@ def _score_registered(connection, s3, scope, row, *, claim=None):
     backend = details[1] if len(details) > 1 else None
     rule = RetrievalConstraints.model_validate(policy)
     rankings, evidence = read_rankings(json.loads(obj.data), rule, backend=backend)
+    identity = (scope.workspace_id, scope.project_id, campaign)
+    if claim is not None:
+        with evaluator_cursor(connection, scope) as cursor:
+            cursor.execute("""
+                UPDATE ar.validation_claims SET available_at = clock_timestamp() + interval '5 minutes'
+                WHERE (workspace_id, project_id, campaign_id, attempt_id) = (%s, %s, %s, %s)
+                    AND status = 'leased' AND token = %s AND available_at > clock_timestamp()
+            """, (*identity, attempt, claim[0]))
+            if cursor.rowcount != 1:
+                return
     metrics = score_private_validation(connection, s3, scope=scope, protocol_id=protocol, rankings=rankings)
     constraints = rule.evaluate(metrics.question_count, **evidence)
     passed = all(result["passed"] for result in constraints.values())
-    identity = (scope.workspace_id, scope.project_id, campaign)
     with evaluator_cursor(connection, scope) as cursor:
         if claim is not None:
             cursor.execute("""
@@ -119,9 +129,9 @@ def _score_registered(connection, s3, scope, row, *, claim=None):
         cursor.execute("""
             INSERT INTO ar.evaluations (workspace_id, project_id, campaign_id, experiment_id, attempt_id,
                 split_id, stage, evaluation_key, evaluator_build, input_sha256, passed, constraint_results)
-            VALUES (%s, %s, %s, %s, %s, %s, 'validation', %s, 'private-validation-v1', %s, %s, %s::jsonb)
+            VALUES (%s, %s, %s, %s, %s, %s, 'validation', %s, %s, %s, %s, %s::jsonb)
             ON CONFLICT (workspace_id, project_id, campaign_id, attempt_id, stage) DO NOTHING RETURNING id
-        """, (*identity, experiment, attempt, split, f"validation:{attempt}",
+        """, (*identity, experiment, attempt, split, f"validation:{attempt}", f"private-validation-v1:{runtime_build_sha256()}",
               fingerprint([split_digest, digest, policy] if constraints else [split_digest, digest]),
               passed, json.dumps(constraints)))
         evaluation = cursor.fetchone()

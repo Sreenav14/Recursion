@@ -7,6 +7,7 @@ from decimal import Decimal
 from uuid import UUID
 
 from ..kernel import Scope, fingerprint
+from ..kernel.runtime_build import runtime_build_sha256
 from .metrics import score_rankings
 from .private_validation import evaluator_cursor, fetch_encrypted_version, frozen_inputs, read_frozen_inputs
 from .protocol_policy import RetrievalConstraints, read_rankings
@@ -16,7 +17,7 @@ MAX_RANKINGS_BYTES = 8 * 1024 * 1024
 
 
 def confirm_private_campaign(connection, s3, *, scope: Scope, campaign_id: UUID,
-                             check_lease=None) -> UUID:
+                             check_lease=None, keep_lease=None, staging=None) -> UUID:
     """Persist a sealed pair's private scores and return its finalization ID."""
     scoped_campaign = (scope.workspace_id, scope.project_id, campaign_id)
     with evaluator_cursor(connection, scope) as cursor:
@@ -68,9 +69,13 @@ def confirm_private_campaign(connection, s3, *, scope: Scope, campaign_id: UUID,
     input_digest = fingerprint([digest, str(minimum_gain), by_experiment[baseline][:5], by_experiment[candidate][:5],
                                 *(policy if eligibility.model_dump(exclude_none=True) else ())],
                                default=str)
+    if keep_lease is not None:
+        keep_lease()
     benchmark = read_frozen_inputs(s3, ref, document_ids, digest, count)
 
     with evaluator_cursor(connection, scope) as cursor:
+        if check_lease is not None:
+            check_lease(cursor)
         cursor.execute("""
             INSERT INTO vault.holdout_consumptions
               (workspace_id, project_id, campaign_id, finalization_id, holdout_sha256, input_sha256)
@@ -93,6 +98,8 @@ def confirm_private_campaign(connection, s3, *, scope: Scope, campaign_id: UUID,
     scores = {}
     results = {}
     for experiment in (baseline, candidate):
+        if keep_lease is not None:
+            keep_lease()
         _, key, version, expected_hash, size, *backend = by_experiment[experiment]
         if not 0 < size <= MAX_RANKINGS_BYTES:
             raise ValueError("Invalid confirmation ranking artifact size.")
@@ -104,24 +111,31 @@ def confirm_private_campaign(connection, s3, *, scope: Scope, campaign_id: UUID,
                                                backend=backend[0] if backend else None)
         scores[experiment] = score_rankings(benchmark.labels, rankings, document_ids=document_ids)
         results[experiment] = eligibility.evaluate(scores[experiment].question_count, **measurements)
-        if not all(result["passed"] for result in results[experiment].values()):
-            raise ValueError("A confirmation ranking did not meet the frozen evaluation constraints.")
 
-    improved = (Decimal(str(scores[candidate].recall_at_10)) >
+    eligible = {experiment: all(result["passed"] for result in details.values())
+                for experiment, details in results.items()}
+    improved = (all(eligible.values()) and Decimal(str(scores[candidate].recall_at_10)) >
                 Decimal(str(scores[baseline].recall_at_10)) + Decimal(str(minimum_gain)))
     rows = []
     for side, experiment in (("baseline", baseline), ("candidate", candidate)):
         attempt = by_experiment[experiment][0]
-        metrics = asdict(scores[experiment])
+        metrics = {**asdict(scores[experiment]), "runtime_build_sha256": runtime_build_sha256()}
         constraints = results[experiment]
         evidence = json.dumps({"inputs_sha256": input_digest, "attempt_id": str(attempt),
                                "metrics": metrics, **({"constraints": constraints} if constraints else {})},
                               sort_keys=True).encode()
         evidence_digest = hashlib.sha256(evidence).hexdigest()
         key = f"w/{scope.workspace_id}/p/{scope.project_id}/final/{finalization_id}/{side}/{evidence_digest}"
+        if keep_lease is not None:
+            keep_lease()
+        if staging is not None:
+            staging.begin(EVIDENCE_BUCKET, key)
         object_version = _store_evidence(s3, key, evidence)
+        if staging is not None:
+            staging.written(EVIDENCE_BUCKET, key, object_version)
         rows.append((*identity, experiment, attempt, side, json.dumps(metrics),
-                     side == "baseline" or improved, evidence_digest, key, object_version, json.dumps(constraints)))
+                     eligible[experiment] if side == "baseline" else improved,
+                     evidence_digest, key, object_version, json.dumps(constraints)))
     with evaluator_cursor(connection, scope) as cursor:
         cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (str(finalization_id),))
         if check_lease is not None:
@@ -133,6 +147,9 @@ def confirm_private_campaign(connection, s3, *, scope: Scope, campaign_id: UUID,
                    side, metrics, passed, evidence_sha256, private_object_key, private_object_version, constraints)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s::jsonb)
             """, rows)
+            if staging is not None:
+                for row in rows:
+                    staging.registered(cursor, EVIDENCE_BUCKET, row[10], row[11])
     return finalization_id
 
 

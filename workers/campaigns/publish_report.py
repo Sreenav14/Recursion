@@ -4,7 +4,6 @@ import argparse
 import json
 import logging
 import os
-import time
 from uuid import UUID
 
 import boto3
@@ -13,6 +12,9 @@ from botocore.config import Config
 
 from research.kernel import Scope
 from research.persistence.report_publication import publish_confirmed_report, ready_report_campaigns
+from research.persistence.jobs import PostgresJobs
+from research.persistence.staged_assets import StagedAssets
+from research.persistence.worker_health import WorkerHealth, worker_stop_event
 
 
 def main():
@@ -48,15 +50,23 @@ def main():
                           connect_timeout=5, read_timeout=20),
         )
         scope = Scope.parse(args.workspace_id, args.project_id)
+        transaction = PostgresJobs(connect, scope)._transaction
+        staging = StagedAssets(transaction, scope)
         if args.worker:
-            while True:
+            health = WorkerHealth(transaction, scope, "reports")
+            stop = worker_stop_event()
+            while not stop.is_set():
+                degraded = False
                 for campaign_id in ready_report_campaigns(connect, scope):
                     try:
-                        publish_confirmed_report(connect, s3, scope=scope, campaign_id=campaign_id)
+                        publish_confirmed_report(connect, s3, scope=scope, campaign_id=campaign_id, staging=staging)
                     except Exception as error:
+                        degraded = True
                         logging.warning("Report publication for %s deferred (%s).", campaign_id, type(error).__name__)
-                time.sleep(5)
-        report = publish_confirmed_report(connect, s3, scope=scope, campaign_id=args.campaign_id)
+                health.record("degraded" if degraded else "ready")
+                stop.wait(5)
+            return
+        report = publish_confirmed_report(connect, s3, scope=scope, campaign_id=args.campaign_id, staging=staging)
     except KeyboardInterrupt:
         return
     except Exception as error:

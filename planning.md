@@ -2,13 +2,13 @@
 
 ## Pre-live code gate
 
-The December 2 remediation work order applies to the current V1 checkout. The gate is **NOT_READY_FOR_LIVE_VALIDATION**. The [ticket ledger](docs/audit/pre-live/04_remediation_matrix.tsv) records implemented and pending work. Continue in dependency order.
+The single-project V1 code gate is **READY_FOR_LIVE_VALIDATION**, subject to the reserved acceptance sequence. The [ticket ledger](docs/audit/pre-live/04_remediation_matrix.tsv) records static and offline evidence. The [ordered live sequence](docs/audit/pre-live/10_live_pending.md) requires separate authorization.
 
-1. Resolve the locked frontend build, finish durable startup/worker assignments, and close the draft and operation-replay contracts in `workers/api/main.py`, `compose.durable-ranking.yaml` and `src/research/api/durable_reports.py`.
-2. Verify the holdout release policy against dedicated MinIO identities and exercise official sample-count, p95, error-rate and query provider-fee constraints under recorded conditions. Complete recovery and lease coverage for other workers.
-3. Exercise shared chat and hosted embedding receipts through each crash boundary and reconciliation case. Keep hosted embeddings disabled until route eligibility, project data approval and real accounting are authorized and checked.
-4. Use the prepared digest-pinned local model artifact to verify the registered vector/hybrid path end to end. Finish durable evidence tools, replay limits and the frontend issue list.
-5. Close the exhaustive source, schema and API review and re-run the offline suites. The [live sequence](docs/audit/pre-live/10_live_pending.md) is reserved for separately authorized execution after the code gate passes.
+1. Build the locked local stack and apply the disposable database upgrade fixtures through `0053_import_claims`. Verify scoped PostgreSQL, MinIO and OpenSearch roles and actual dependency readiness.
+2. Exercise project worker availability, scoped evidence, all receipt transitions, pause/resume/cancel, stale leases, interrupted import and stage cleanup. Validate simultaneous quota admission and registered window rollover with deterministic fixtures before any authorized hosted call.
+3. Verify exact-version holdout access, restricted role denials, ineligible confirmation and reproducible report artifacts. Finish the browser UI issue list and local vector/hybrid measurements with public or synthetic inputs.
+
+The pilot uses one explicitly configured project per worker deployment, local HS256 sign-in, and the pinned static token-mean semantic profile as a baseline. Production OIDC and multi-project orchestration remain outside the pilot.
 
 The [integration and orchestration remediation plan](docs/architecture/Integration_and_Orchestration_Remediation_Plan.md) governs the current local V1 work. Earlier entries below describe implementation history.
 
@@ -162,3 +162,15 @@ M3–M6 were built in parallel at the user's direction and integrated into this 
 - Use migration `0009_private_importer` to grant the trusted importer the four corpus reference columns it needs under workspace RLS.
 - Validate the three splits against a frozen corpus, write six versioned and encrypted benchmark objects, and freeze the dataset only after exact-version verification. Use the same version UUID for an interrupted import retry.
 - Verify the live PostgreSQL and MinIO path with a scoped importer, version-only evaluator, unrelated artifact credentials and anonymous requests. Preserve prior provider volumes and inspect their object versions before any cutover.
+
+## Initial second-audit remediation plan
+
+This section records the plan before the December 3 follow-up. See the current code gate above for its outcome.
+
+The remaining code gate is **NOT_READY_FOR_LIVE_VALIDATION**. Close the following in order. The full per-ticket file, test and acceptance references are in the [remediation matrix](docs/audit/pre-live/04_remediation_matrix.tsv).
+
+1. Resolve N01 in `apps/web/package.json`, `apps/web/Dockerfile` and `.github/workflows/offline-verification.yaml`. Generate the lock with reachable approved npm metadata, fetch from the lock, and run the standard frontend TypeScript, Vitest and Vite checks. The managed proxy refused the approved registry request.
+2. Fix N07 exact release-version authorization in `infrastructure/storage/ranking_policy.py`, `src/research/evaluation/holdout_reservation.py` and `src/research/persistence/validation_ranking.py`. Complete N08 confirmation lease and staging recovery through `src/research/evaluation/confirmation_worker.py` and `src/research/evaluation/private_confirmation.py`.
+3. Complete N03 quota-window and hosted embedding retry parity across `src/research/intelligence/postgres_quota.py`, `src/research/persistence/research_calls.py` and `src/research/knowledge/embedding_usage.py`. Cover N10 cumulative round, task and resource limits and remaining interruption boundaries in `src/research/orchestration/durable_draft.py` and `src/research/persistence/tasks.py`.
+4. Complete N04 and C19 typed development evidence tools through `src/research/agents/contracts.py`, `src/research/orchestration/research.py` and the scoped knowledge and experiment readers. Finalize N05 no-signal coverage and asset provisioning evidence in `src/research/experiments/local_word_vectors.py` and `src/research/experiments/opensearch.py`.
+5. Complete N09 manifest provenance in `src/research/campaigns/reporting.py` and `src/research/persistence/report_publication.py`. Close N11 and N12 worker capability health, remaining command and pagination parity, role checks, and artifact/index reconciliation. Run the offline gates again before the user-authorized [live sequence](docs/audit/pre-live/10_live_pending.md).

@@ -65,7 +65,8 @@ class ApprovedRetrievalProfilesTests(unittest.TestCase):
         self.assertEqual(deny["Effect"], "Deny")
         self.assertIn("arn:aws:s3:::ar-benchmarks/private/*/*/*/holdout/*", deny["Resource"])
         self.assertIn("arn:aws:s3:::ar-benchmarks/private/*/*/*/*/qrels-*", deny["Resource"])
-        self.assertIn(f"arn:aws:s3:::ar-holdout-queries/{project.workspace_id}/{project.project_id}/*", reads["Resource"])
+        self.assertIn("arn:aws:s3:::ar-holdout-queries/*", deny["Resource"])
+        self.assertFalse(any("ar-holdout-queries" in resource for resource in reads["Resource"]))
         self.assertEqual(reads["Action"], ["s3:GetObjectVersion"])
         self.assertTrue(all(resource.startswith("arn:aws:s3:::ar-artifacts/") for resource in writes["Resource"]))
 
@@ -128,6 +129,39 @@ class ApprovedRetrievalProfilesTests(unittest.TestCase):
             embedder.embed_with_usage(["public fixture"])
         self.assertEqual(transport.call_args.kwargs["num_retries"], 0)
 
+    def test_embedding_429_settles_known_decline_and_blocks_replay_until_due(self):
+        from research.kernel import fingerprint
+        from research.knowledge.embeddings import EmbeddingRateLimit
+        from research.intelligence.gateway_errors import ProviderRateLimit
+
+        scope = Scope(workspace_id=uuid4(), project_id=uuid4())
+        connect = MagicMock()
+        cursor = connect.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+        texts = ["public fixture"]
+        key = fingerprint(["build", texts])
+        embedder = MagicMock(dimension=2, route_fingerprint="a" * 64)
+        embedder.embed_with_usage.side_effect = EmbeddingRateLimit(ProviderRateLimit(retry_after_seconds=60))
+        meter = PostgresEmbeddingMeter(connect, embedder, EmbeddingLimits(10, 1000, 0, 0))
+        cursor.fetchone.side_effect = [None, (True,), (True,)]
+        with self.assertRaises(EmbeddingAdmissionError) as waiting:
+            meter.embed(scope, texts, build="build")
+        self.assertEqual(waiting.exception.code, "embedding_quota_exhausted")
+        due = waiting.exception.retry_at
+        self.assertEqual(cursor.execute.call_args.args[1], (due, scope.workspace_id, scope.project_id, key))
+        self.assertIn("declined_retry_at", cursor.execute.call_args.args[0])
+        self.assertTrue(any("settle_embedding" in call.args[0] and ", 0, 0," in call.args[0]
+                            for call in cursor.execute.call_args_list))
+        cursor.fetchone.side_effect = [(0, None, "a" * 64, 1, due, True)]
+        with self.assertRaises(EmbeddingAdmissionError) as replay:
+            meter.embed(scope, texts, build="build")
+        self.assertEqual(replay.exception.retry_at, due)
+        embedder.embed_with_usage.assert_called_once()
+        cursor.fetchone.side_effect = [(0, None, "a" * 64, 1, due, False), (True,), (True,)]
+        embedder.embed_with_usage.side_effect = None
+        embedder.embed_with_usage.return_value = ([(1.0, 0.0)], 1)
+        self.assertEqual(meter.embed(scope, texts, build="build"), [(1.0, 0.0)])
+        self.assertEqual(cursor.execute.call_args.args[1][2], fingerprint([key, 2]))
+
     def test_approved_meter_reserves_account_and_project_before_transport(self):
         scope = Scope(workspace_id=uuid4(), project_id=uuid4())
         now = datetime(2026, 12, 2, tzinfo=timezone.utc)
@@ -138,8 +172,12 @@ class ApprovedRetrievalProfilesTests(unittest.TestCase):
         cursor = connection.cursor.return_value.__enter__.return_value
         req, tok, card = uuid4(), uuid4(), uuid4()
         cursor.fetchone.side_effect = [None, None, (card,), (True,), ("account", "route", req, tok, 7, None), (True,)]
-        cursor.fetchall.side_effect = [[(req, 10, 0, 0, now + timedelta(hours=1), None, now)],
-                                       [(tok, 100, 0, 0, now + timedelta(hours=1), None, now)]]
+        minute = uuid4()
+        cursor.fetchall.side_effect = [[("requests_minute",)],
+                                       [(req, 10, 0, 0, now + timedelta(hours=1), None, now)],
+                                       [(tok, 100, 0, 0, now + timedelta(hours=1), None, now)],
+                                       [(minute, 5, 0, 0, now + timedelta(minutes=1), None, now)],
+                                       [("requests_minute", minute, 1)]]
         cursor.rowcount = 1
 
         def dispatch(**kwargs):
@@ -147,6 +185,7 @@ class ApprovedRetrievalProfilesTests(unittest.TestCase):
             statements = [call.args[0] for call in cursor.execute.call_args_list]
             self.assertTrue(any("INSERT INTO ar.embedding_account_receipts" in sql for sql in statements))
             self.assertTrue(any("ar.reserve_embedding" in sql for sql in statements))
+            self.assertTrue(any("INSERT INTO ar.embedding_quota_windows" in sql for sql in statements))
             return SimpleNamespace(model="verified", data=[{"index": 0, "embedding": [1, *([0] * 1535)]}],
                                    usage={"prompt_tokens": 4})
 
@@ -154,3 +193,5 @@ class ApprovedRetrievalProfilesTests(unittest.TestCase):
                                        EmbeddingLimits(10, 1000, 0, 0), approval=approval)
         self.assertEqual(meter.embed(scope, ["fixture"])[0][0], 1)
         self.assertTrue(any(call.args[1] == (7, 4, tok, 7) for call in cursor.execute.call_args_list if len(call.args) > 1))
+        self.assertTrue(any(call.args[1] == (1, 1, minute, 1)
+                            for call in cursor.execute.call_args_list if len(call.args) > 1))

@@ -236,6 +236,8 @@ def _map_completion_error(error: Exception) -> Exception:
 class LiteLLMResearchModels:
     """Adapt one LiteLLM route to the research contracts."""
 
+    supports_output_override = True
+
     def __init__(self, config: LiteLLMModelConfig, *, ledger: UsageLedger | None = None,
                  completion_fn: Callable[..., object] | None = None,
                  supports_schema_fn: Callable[[str], bool] | None = None,
@@ -429,21 +431,31 @@ class LiteLLMResearchModels:
 
     # --- the adapter seam ---------------------------------------------------
 
-    def plan_with_usage(self, objective: str, baseline: BaselineEvidence) -> ModelResult:
+    def transport_identity(self):
+        from ..kernel import fingerprint
+
+        return {
+            "adapter": "litellm-research-v1", "endpoint_sha256": fingerprint(self.config.resolve_api_base(self._environ)),
+            "temperature": self.config.temperature, "model": self.config.model,
+            "accepted_models": sorted(self.config.accepted_models()), "timeout_seconds": self.config.timeout_seconds,
+        }
+
+    def plan_with_usage(self, objective: str, baseline: BaselineEvidence, *, max_output_tokens=None) -> ModelResult:
         return self._complete("plan", plan_messages(objective, baseline),
-                              ResearchPlan, PLAN_MAX_TOKENS)
+                              ResearchPlan, PLAN_MAX_TOKENS if max_output_tokens is None else max_output_tokens)
 
     def plan(self, objective: str, baseline: BaselineEvidence) -> ResearchPlan:
         return self.plan_with_usage(objective, baseline).result
 
     def run_specialist_with_usage(self, task: TaskSpec,
-                                  baseline: BaselineEvidence | None) -> ModelResult:
+                                  baseline: BaselineEvidence | None, *, max_output_tokens=None) -> ModelResult:
         if task.model_id != self.config.logical_model_id:
             raise LiteLLMConfigurationError(
                 f"task model {task.model_id!r} does not match this route's "
                 f"logical model {self.config.logical_model_id!r}; refusing to dispatch")
         return self._complete("specialist", specialist_messages(task, baseline),
-                              SpecialistFinding, task.spec.max_output_tokens)
+                              SpecialistFinding,
+                              task.spec.max_output_tokens if max_output_tokens is None else max_output_tokens)
 
     def run_specialist(self, task: TaskSpec, baseline: BaselineEvidence | None) -> SpecialistFinding:
         return self.run_specialist_with_usage(task, baseline).result

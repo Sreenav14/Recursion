@@ -117,6 +117,8 @@ def _counts(handler: UsageCallbackHandler, prompt_text: str, result) -> tuple[in
 class LangChainResearchModels:
     """Adapt explicitly approved LangChain chat models to research contracts."""
 
+    supports_output_override = True
+
     def __init__(self, principal: BaseChatModel, specialists: Mapping[str, BaseChatModel], *,
                  ledger: UsageLedger | None = None, principal_model_id: str = "principal"):
         self._principal = principal.with_structured_output(ResearchPlan)
@@ -160,10 +162,11 @@ class LangChainResearchModels:
         with tracing_context(enabled=tracing_enabled()):
             return runnable.invoke(messages, config={"callbacks": [handler]}, max_tokens=max_tokens)
 
-    def plan_with_usage(self, objective: str, baseline: BaselineEvidence) -> ModelResult:
+    def plan_with_usage(self, objective: str, baseline: BaselineEvidence, *, max_output_tokens=None) -> ModelResult:
         messages = _plan_messages(objective, baseline)
         handler = UsageCallbackHandler()
-        raw = self._invoke(self._principal, messages, PLAN_MAX_TOKENS, handler)
+        raw = self._invoke(self._principal, messages, PLAN_MAX_TOKENS if max_output_tokens is None else max_output_tokens,
+                           handler)
         result = ResearchPlan.model_validate(raw)
         usage = self.ledger.record("plan", self._principal_model_id,
                                    *_counts(handler, "".join(m.content for m in messages), result))
@@ -173,10 +176,11 @@ class LangChainResearchModels:
         return self.plan_with_usage(objective, baseline).result
 
     def run_specialist_with_usage(self, task: TaskSpec,
-                                  baseline: BaselineEvidence | None) -> ModelResult:
+                                  baseline: BaselineEvidence | None, *, max_output_tokens=None) -> ModelResult:
         messages = _specialist_messages(task, baseline)
         handler = UsageCallbackHandler()
-        raw = self._invoke(self._specialists[task.model_id], messages, task.spec.max_output_tokens, handler)
+        cap = task.spec.max_output_tokens if max_output_tokens is None else max_output_tokens
+        raw = self._invoke(self._specialists[task.model_id], messages, cap, handler)
         result = SpecialistFinding.model_validate(raw)
         usage = self.ledger.record("specialist", task.model_id,
                                    *_counts(handler, "".join(m.content for m in messages), result))

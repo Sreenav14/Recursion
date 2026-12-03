@@ -15,6 +15,7 @@ def ranking_policy(workspace: UUID, project: UUID) -> dict:
                 "arn:aws:s3:::ar-benchmarks/private/*/*/*/holdout/*",
                 "arn:aws:s3:::ar-benchmarks/private/*/*/*/*/qrels-*",
                 "arn:aws:s3:::ar-final-evidence/*",
+                "arn:aws:s3:::ar-holdout-queries/*",
             ],
         },
         {
@@ -23,7 +24,6 @@ def ranking_policy(workspace: UUID, project: UUID) -> dict:
             "Resource": [
                 f"arn:aws:s3:::ar-sources/{project_prefix}/*",
                 f"arn:aws:s3:::ar-benchmarks/private/{project_prefix}/*/validation/queries-*",
-                f"arn:aws:s3:::ar-holdout-queries/{project_prefix}/*",
             ],
         },
         {

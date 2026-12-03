@@ -60,7 +60,7 @@ BM25_CONFIGS = (BM25Config(b=0.0), BM25Config(b=0.75))
 class OpenSearchOperator:
     def __init__(
         self, url: str, username: str, password: str, *, ca_file: str | None = None,
-        development_review: bool = False,
+        development_review: bool = False, track_temporary_index=None, temporary_index_scope=None,
     ):
         endpoint = urlsplit(url)
         if (
@@ -75,6 +75,9 @@ class OpenSearchOperator:
         self._tls = ssl.create_default_context(cafile=ca_file)
         self._authorization = "Basic " + b64encode(f"{username}:{password}".encode()).decode("ascii")
         self._chunk_index_prefix = DEVELOPMENT_INDEX_PREFIX if development_review else CAMPAIGN_INDEX_PREFIX
+        if temporary_index_scope is not None:
+            self._chunk_index_prefix += f"{temporary_index_scope.workspace_id.hex}-{temporary_index_scope.project_id.hex}-"
+        self._track_temporary_index = track_temporary_index
 
     def _request(self, method: str, path: str, payload: dict | bytes | None = None) -> dict:
         headers = {"Authorization": self._authorization, "Accept": "application/json"}
@@ -141,6 +144,9 @@ class OpenSearchOperator:
         from itertools import islice
 
         index = prefix + uuid4().hex
+        tracker = getattr(self, "_track_temporary_index", None)
+        if tracker is not None:
+            tracker(index.removeprefix("/"), "opening")
         created = self._request("PUT", index, {
             "settings": {
                 "number_of_shards": 1,
@@ -178,10 +184,10 @@ class OpenSearchOperator:
                 started = perf_counter() if query_times is not None else 0
                 try:
                     rankings[qid] = self._rank_query(index, query, limit, collapse, embedding, rrf_k)
-                except (SearchQueryUnavailable, NoVectorSignal):
+                except (SearchQueryUnavailable, NoVectorSignal) as error:
                     if query_errors is None:
                         raise
-                    query_errors[qid] = "query_unavailable"
+                    query_errors[qid] = "no_vector_signal" if isinstance(error, NoVectorSignal) else "query_unavailable"
                     rankings[qid] = []
                 if query_times is not None:
                     query_times[qid] = (perf_counter() - started) * 1000
@@ -193,6 +199,8 @@ class OpenSearchOperator:
             try:
                 if self._request("DELETE", index).get("acknowledged") is not True:
                     raise OpenSearchError(f"deletion of {index} was not acknowledged")
+                if tracker is not None:
+                    tracker(index.removeprefix("/"), "removed")
             except OpenSearchError as cleanup_error:
                 if operation_error is None:
                     raise

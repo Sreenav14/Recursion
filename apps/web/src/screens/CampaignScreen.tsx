@@ -116,6 +116,22 @@ function ReportView({ report, scope }: { report: CampaignReportView; scope: Camp
           <dd className="break-all font-mono text-xs">{report.campaign_id}</dd>
         </div>
       </dl>
+      {report.outcome_reason === "confirmed_gain" && <p>The candidate met the gain requirement on confirmation.</p>}
+      {report.outcome_reason === "confirmation_gain_below_threshold" && <p>Retain the baseline. Confirmation did not exceed the gain threshold.</p>}
+      {report.outcome_reason === "confirmation_constraints_failed" && <p>Retain the baseline. The comparison failed a frozen confirmation constraint.</p>}
+      {report.outcome_reason === "validation_did_not_select_candidate" && <p>Retain the baseline. Validation produced no eligible candidate above the gain threshold.</p>}
+      {report.outcome_reason === "evaluation_inconclusive" && <p>Retain the baseline. Evaluation was inconclusive.</p>}
+      {report.confirmation_sample_counts && (
+        <p>Confirmation queries evaluated: {report.confirmation_sample_counts.baseline} for the baseline and {report.confirmation_sample_counts.candidate} for the candidate.</p>
+      )}
+      {report.recommended_config && (
+        <details className="text-sm">
+          <summary>Recommended configuration</summary>
+          <pre className="overflow-x-auto rounded-md border border-line bg-raised p-3 font-mono text-xs">
+            {JSON.stringify(report.recommended_config, null, 2)}
+          </pre>
+        </details>
+      )}
       {report.winner_config ? (
         <div>
           <h4 className="pb-1.5 text-[13px] font-semibold">Selected candidate configuration</h4>

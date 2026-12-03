@@ -66,7 +66,72 @@ def main(argv: list[str] | None = None) -> None:
     study.add_argument("--workspace-id")
     study.add_argument("--project-id")
     study.add_argument("--output", type=Path, help="Write the JSON report to this file")
+    staging = commands.add_parser("staging-inventory", help="Review expired staging receipts and optionally clean them")
+    staging.add_argument("--workspace-id", required=True)
+    staging.add_argument("--project-id", required=True)
+    staging.add_argument("--limit", type=int, default=100)
+    staging.add_argument("--role", choices=("control", "evaluator", "importer"), default="control")
+    staging.add_argument("--apply", action="store_true", help="Remove eligible exact versions and temporary indexes")
     args = parser.parse_args(argv)
+
+    if args.command == "staging-inventory":
+        try:
+            import psycopg
+            from .kernel import Scope
+            from .persistence.jobs import PostgresJobs
+            from .persistence.staged_assets import StagedAssets
+
+            def connect_staging():
+                connection = psycopg.connect(os.environ["RECURSION_STAGING_DSN"], autocommit=True, connect_timeout=5)
+                try:
+                    if connection.execute("""
+                        SELECT rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole OR rolreplication
+                        FROM pg_roles WHERE rolname = session_user
+                    """).fetchone() != (False,):
+                        raise PermissionError("Use a scoped staging inventory login.")
+                    connection.execute({
+                        "control": "SET ROLE ar_control", "evaluator": "SET ROLE ar_evaluator",
+                        "importer": "SET ROLE ar_benchmark_importer",
+                    }[args.role])
+                except BaseException:
+                    connection.close()
+                    raise
+                return connection
+
+            scope = Scope.parse(args.workspace_id, args.project_id)
+            inventory = StagedAssets(PostgresJobs(connect_staging, scope)._transaction, scope)
+
+            def remove(bucket, key, object_version):
+                if bucket == "opensearch":
+                    from .experiments.opensearch import OpenSearchError, OpenSearchOperator
+
+                    operator = OpenSearchOperator(
+                        os.environ["RECURSION_STAGING_OPENSEARCH_URL"], os.environ["RECURSION_STAGING_OPENSEARCH_USER"],
+                        os.environ["RECURSION_STAGING_OPENSEARCH_PASSWORD"],
+                        ca_file=os.environ.get("RECURSION_STAGING_OPENSEARCH_CA_FILE"),
+                    )
+                    try:
+                        if operator._request("DELETE", f"/{key}").get("acknowledged") is not True:
+                            raise ValueError("OpenSearch did not acknowledge cleanup.")
+                    except OpenSearchError as error:
+                        if error.status != 404:
+                            raise
+                else:
+                    from boto3 import client
+                    from botocore.config import Config
+
+                    s3 = client("s3", endpoint_url=os.environ["RECURSION_STAGING_S3_ENDPOINT"], region_name="us-east-1",
+                                aws_access_key_id=os.environ["RECURSION_STAGING_S3_ACCESS_KEY"],
+                                aws_secret_access_key=os.environ["RECURSION_STAGING_S3_SECRET_KEY"],
+                                config=Config(signature_version="s3v4", s3={"addressing_style": "path"},
+                                              connect_timeout=5, read_timeout=15))
+                    s3.delete_object(Bucket=bucket, Key=key, VersionId=object_version)
+
+            items = inventory.cleanup(remove, args.limit) if args.apply else inventory.inventory(args.limit)
+            print(json.dumps({"dry_run": not args.apply, "items": items}, indent=2))
+        except Exception as error:
+            staging.error(f"Cannot inventory staging ({type(error).__name__}). Check scoped configuration.")
+        return
 
     command = {"smoke": smoke, "evaluate-smoke": evaluate, "research-smoke": research,
                "model-check": model_check, "research-live": research_live, "retrieval-study": study}[args.command]

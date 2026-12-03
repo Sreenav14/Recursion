@@ -106,6 +106,11 @@ class ConfigTests(unittest.TestCase):
 
 
 class SuccessTests(unittest.TestCase):
+    def test_explicit_output_cap_reaches_provider(self):
+        completion = FakeCompletion(object_response(PLAN_JSON))
+        make_models(completion).plan_with_usage("Improve retrieval", BASELINE, max_output_tokens=300)
+        self.assertEqual(completion.calls[0]["max_tokens"], 300)
+
     def test_plan_object_response_records_full_usage_and_cost(self):
         completion = FakeCompletion(object_response(PLAN_JSON))
         models = make_models(completion)

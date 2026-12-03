@@ -1,7 +1,23 @@
 """Share provider admission windows across durable gateway processes."""
 
+from datetime import timedelta
+
 from .gateway import QuotaReservation, QuotaWindow
 from .gateway_errors import GatewayError, QuotaExhausted, UnknownQuotaLimit
+
+REQUEST_DIMENSIONS = ("requests", "requests_minute", "requests_day")
+TOKEN_DIMENSIONS = ("tokens", "tokens_minute", "tokens_day")
+SUPPLEMENTAL_DIMENSIONS = ("requests_minute", "requests_day", "tokens_minute", "tokens_day", "concurrency")
+
+
+def settled_units(dimension, tokens):
+    if dimension in REQUEST_DIMENSIONS:
+        return 1
+    if dimension in TOKEN_DIMENSIONS:
+        return tokens
+    if dimension == "concurrency":
+        return 0
+    raise ValueError("The quota receipt uses an unsupported dimension.")
 
 
 class PostgresQuotaWindows:
@@ -11,7 +27,7 @@ class PostgresQuotaWindows:
     def open_window(self, scope_key, dimension, start, end, limit):
         with self._connect() as connection, connection.transaction(), connection.cursor() as cursor:
             cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                           (f"provider-quota:{scope_key}:{dimension}",))
+                           (f"research-quota:{scope_key}",))
             cursor.execute("""
                 SELECT window_start, window_end, limit_units FROM ar.provider_quota_windows
                 WHERE scope_key = %s AND dimension = %s AND window_start < %s AND window_end > %s
@@ -86,17 +102,31 @@ class PostgresQuotaWindows:
 
     def cooldown(self, scope_key, dimension, until, now):
         with self._connect() as connection, connection.transaction(), connection.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"research-quota:{scope_key}",))
             cursor.execute("""
                 UPDATE ar.provider_quota_windows SET cooldown_until = %s,
                     version = version + 1, updated_at = clock_timestamp()
-                WHERE scope_key = %s AND dimension = %s AND window_end > %s AND window_start < %s
+                WHERE scope_key = %s AND dimension = ANY(%s) AND window_end > %s AND window_start < %s
                     AND (cooldown_until IS NULL OR cooldown_until < %s)
-            """, (until, scope_key, dimension, now, until, until))
+            """, (until, scope_key, list(REQUEST_DIMENSIONS if dimension == "requests" else (dimension,)),
+                  now, until, until))
+
+    def requires_durable_admission(self, account):
+        with self._connect() as connection, connection.cursor() as cursor:
+            cursor.execute("SELECT EXISTS (SELECT FROM ar.provider_quota_windows WHERE scope_key = %s "
+                           "AND dimension = ANY(%s))", (account, list(SUPPLEMENTAL_DIMENSIONS)))
+            return cursor.fetchone() == (True,)
 
 
 def lock_request_token_windows(cursor, account, estimated_tokens):
+    cursor.execute("""
+        SELECT DISTINCT dimension FROM ar.provider_quota_windows
+        WHERE scope_key = %s AND dimension = ANY(%s) ORDER BY dimension
+    """, (account, list(SUPPLEMENTAL_DIMENSIONS)))
+    configured = [row[0] for row in cursor.fetchall()]
     windows = []
-    for dimension, units in (("requests", 1), ("tokens", estimated_tokens)):
+    for dimension in ("requests", "tokens", *configured):
+        units = 1 if dimension == "concurrency" else settled_units(dimension, estimated_tokens)
         cursor.execute("""
             SELECT id, limit_units, reserved_units, used_units, window_end, cooldown_until, clock_timestamp()
             FROM ar.provider_quota_windows WHERE scope_key = %s AND dimension = %s
@@ -116,7 +146,19 @@ def lock_request_token_windows(cursor, account, estimated_tokens):
         if len(current) != 1 or current[0][1] is None:
             raise UnknownQuotaLimit("A unique configured provider quota window is required.")
         ident, limit, reserved, used, end, cooldown, now = current[0]
+        if dimension == "concurrency":
+            cursor.execute("""
+                SELECT EXISTS (SELECT FROM ar.provider_quota_windows
+                    WHERE scope_key = %s AND dimension = 'concurrency' AND id <> %s
+                        AND reserved_units > 0 AND window_end <= %s)
+            """, (account, ident, now))
+            if cursor.fetchone() == (True,):
+                raise QuotaExhausted("An earlier concurrency window requires reconciliation.",
+                                     scope_key=account, dimension=dimension, next_eligible_at=None)
         blocked = [end] if used + reserved + units > limit else []
+        if blocked and dimension == "concurrency":
+            # A full concurrency window may free a slot before its end.
+            blocked = [min(end, now + timedelta(seconds=15))]
         if cooldown is not None and cooldown > now:
             blocked.append(cooldown)
         if blocked:

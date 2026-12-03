@@ -1,5 +1,26 @@
 # Implementation progress
 
+## December 3 final code pass
+
+**READY_FOR_LIVE_VALIDATION** for the single-project local V1 workflow.
+
+- Scoped project knowledge and findings search is available to authorized draft tools. Model admission persists the tool evidence digest and references, enforces campaign-wide token, attempt, time and tool limits, and preserves cancellation and stale-result fences.
+- Added worker capability status, observable queue counts, backpressure and graceful stop. Catalog workspaces, projects, campaigns and the knowledge selector use bounded PostgreSQL pagination.
+- Benchmark import claims commit before MinIO transport and publish with a fenced acknowledgement. Staged object and index intents support safe dry-run inventory and explicit fenced cleanup. Evaluation and ranking workers renew or defer bounded work and classify terminal failures.
+- Reports include frozen input and output digests, runtime source/dependency fingerprints, validation aggregates, confirmation constraint failures, and sanitized provider rate and usage receipts.
+- Passed 528 offline Python tests and 20 frontend tests, TypeScript, Vite, OpenAPI snapshot checks, Compose configuration rendering and Alembic SQL rendering through `0053_import_claims`. PostgreSQL/MinIO/OpenSearch integration, crash and lease races, browser accessibility and provider acceptance remain in the [ordered live sequence](docs/audit/pre-live/10_live_pending.md).
+
+## December 3 remediation follow-up
+
+**NOT_READY_FOR_LIVE_VALIDATION**
+
+- Generated `apps/web/package-lock.json` using the authorized registry and installed 228 locked packages. The standard TypeScript check, 19 Vitest cases, production Vite build, and isolated Docker-mode Vite bundle passed.
+- Added migration `0044_holdout_download` and denied direct release-bucket reads by ranking credentials. The evaluator issues a short-lived signed capability for the exact version and PostgreSQL releases it to a fenced job for the sealed pair. Added tests for origin, object, version, encryption metadata and payload integrity without reaching MinIO.
+- Added migrations `0045_embedding_retry` and `0046_embedding_quota_windows`. Known embedding declines persist through retries. Unknown transport outcomes still require reconciliation. Chat and embedding attempts reserve all registered minute, day and concurrency windows.
+- Scoped the draft tools to active revisions in the frozen development corpus, development experiment history and previous completed rounds. Confirmation checks its fence before external phases. Report manifests record frozen input, source and ranking artifact digests, operator and evaluator identities, and ranking attempts and engine versions when available.
+- Passed 522 distinct offline Python tests, OpenAPI snapshot equality, Compose configuration parsing and Alembic SQL rendering through `0046_embedding_quota_windows`. No live Docker, migration, browser or provider checks were performed.
+- Still open are project-wide knowledge/findings access and per-tool audit for C19, cumulative resource limits, complete execution-build and provider provenance, and worker and artifact lifecycle work. Verified real quota limits and concurrency acceptance also remain pending. See the [ticket matrix](docs/audit/pre-live/04_remediation_matrix.tsv) and [reserved verification](docs/audit/pre-live/10_live_pending.md).
+
 ## December 2 pre-live remediation
 
 The audit pinned to `a0b1855a5178bfd8dcf375b3299e27217b6b3837` supersedes the earlier local acceptance assessment. **NOT_READY_FOR_LIVE_VALIDATION**.
@@ -467,3 +488,14 @@ both regenerable). G4 live Docker gates still never run (owner shell).
 - The screen-reader harness verified keyboard focus on the bearer-token field and the sample trajectory table. Orca's Chromium diagnostics identified the token field and its accessible label. The isolated desktop did not emit speech for the three UI targets, so spoken screen-reader verification remains open. [Orca workflow](tests/e2e/orca_workflow.cjs)
 - The pinned MinIO October security release built and started as a non-root container. The disposable PostgreSQL and MinIO suite passed again on the final image. All six encrypted benchmark object versions had identical keys, version IDs and SHA-256 values after restart.
 - Replaced the running validation stack's empty SeaweedFS endpoint with that MinIO image. The live initializer verified all five private versioned buckets. The old volume mounted read-only after cutover. The API at port 8001 returned ready, and the API, PostgreSQL, OpenSearch and MinIO containers all reported healthy.
+
+## Second audit pre-live remediation · December 3, 2026
+
+**NOT_READY_FOR_LIVE_VALIDATION**
+
+- Added enforced model output caps, versioned transport receipts and persisted known-429 retries. Added frozen eligibility to development candidate selection and stored active-round inputs for deterministic research replay.
+- Added BM25 knowledge search without hosted credentials, explicit no-signal handling for local semantic requests, and scoped knowledge and draft worker launch settings.
+- Added bounded holdout release claims and protected paired confirmation evidence on constraint failure. Reports state outcome reason, evaluation stage, available sample counts and baseline or candidate recommendation. Draft pause/resume uses scoped idempotency receipts and a control version.
+- Wired the source-built web overlay, kept cached assets opt-in and bounded local proxy requests. npm registry access was authorized and attempted. The configured proxy refused the connection, so the frontend lockfile and stock frontend checks remain blocked.
+- Passed 517 offline Python cases and OpenAPI snapshot equality, strict cached TypeScript over 52 source files, proxy syntax, Compose parse checks and Alembic rendering through `0043_draft_control_receipts`. No live services, database migrations, LLM/embedding requests, browser checks, commits or pushes were performed.
+- Remaining code includes exact storage release authorization, scoped agent evidence tools, quota period and hosted retry parity, cumulative research limits, full report provenance and certification of worker and artifact recovery. See the [changed files](docs/audit/pre-live/09_changed_files.md), [ticket matrix](docs/audit/pre-live/04_remediation_matrix.tsv) and [reserved live steps](docs/audit/pre-live/10_live_pending.md).

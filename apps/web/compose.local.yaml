@@ -1,6 +1,8 @@
 services:
   web:
-    image: node:22-bookworm-slim
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile
     init: true
     user: node
     read_only: true
@@ -13,11 +15,6 @@ services:
       RECURSION_API_JWT_SECRET: ${RECURSION_API_JWT_SECRET:-}
       RECURSION_API_JWT_ISSUER: ${RECURSION_API_JWT_ISSUER:-https://idp.local/realms/recursion}
       RECURSION_API_JWT_AUDIENCE: ${RECURSION_API_JWT_AUDIENCE:-recursion-api}
-    volumes:
-      - ./apps/web/serve-local.cjs:/run/web.cjs:ro
-      - ./.local/web-local-build/app.js:/assets/app.js:ro
-      - ./.local/web-local-build/app.css:/assets/app.css:ro
-    command: [node, /run/web.cjs]
     healthcheck:
       test: [CMD, node, -e, "fetch('http://127.0.0.1:5174/health/ready').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
       interval: 5s
