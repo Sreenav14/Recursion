@@ -1157,9 +1157,49 @@
             "title": "Metrics",
             "type": "array"
           },
+          "minimum_query_result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueryCountResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "p95_query_result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueryLatencyResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "passed": {
             "title": "Passed",
             "type": "boolean"
+          },
+          "query_error_result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueryErrorResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "query_provider_cost_result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/QueryProviderCostResult"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "stage": {
             "enum": [
@@ -1940,6 +1980,9 @@
       "ProtocolCreate": {
         "additionalProperties": false,
         "properties": {
+          "constraints": {
+            "$ref": "#/components/schemas/RetrievalConstraints"
+          },
           "dataset_version_id": {
             "format": "uuid",
             "title": "Dataset Version Id",
@@ -1962,6 +2005,15 @@
             "minLength": 1,
             "title": "Name",
             "type": "string"
+          },
+          "retrieval_operator": {
+            "default": "bm25",
+            "enum": [
+              "bm25",
+              "semantic"
+            ],
+            "title": "Retrieval Operator",
+            "type": "string"
           }
         },
         "required": [
@@ -1975,6 +2027,9 @@
       "ProtocolView": {
         "additionalProperties": false,
         "properties": {
+          "constraints": {
+            "$ref": "#/components/schemas/RetrievalConstraints"
+          },
           "corpus_version_id": {
             "format": "uuid",
             "title": "Corpus Version Id",
@@ -2020,6 +2075,15 @@
             "title": "Primary Metric",
             "type": "string"
           },
+          "retrieval_operator": {
+            "default": "bm25",
+            "enum": [
+              "bm25",
+              "semantic"
+            ],
+            "title": "Retrieval Operator",
+            "type": "string"
+          },
           "splits": {
             "items": {
               "$ref": "#/components/schemas/SplitSummary"
@@ -2046,6 +2110,112 @@
           "splits"
         ],
         "title": "ProtocolView",
+        "type": "object"
+      },
+      "QueryCountResult": {
+        "additionalProperties": false,
+        "properties": {
+          "observed": {
+            "title": "Observed",
+            "type": "integer"
+          },
+          "passed": {
+            "title": "Passed",
+            "type": "boolean"
+          },
+          "required": {
+            "title": "Required",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "required",
+          "observed",
+          "passed"
+        ],
+        "title": "QueryCountResult",
+        "type": "object"
+      },
+      "QueryErrorResult": {
+        "additionalProperties": false,
+        "properties": {
+          "failed_queries": {
+            "title": "Failed Queries",
+            "type": "integer"
+          },
+          "maximum_rate": {
+            "title": "Maximum Rate",
+            "type": "number"
+          },
+          "observed_rate": {
+            "title": "Observed Rate",
+            "type": "number"
+          },
+          "passed": {
+            "title": "Passed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "maximum_rate",
+          "observed_rate",
+          "failed_queries",
+          "passed"
+        ],
+        "title": "QueryErrorResult",
+        "type": "object"
+      },
+      "QueryLatencyResult": {
+        "additionalProperties": false,
+        "properties": {
+          "maximum_ms": {
+            "title": "Maximum Ms",
+            "type": "number"
+          },
+          "observed_ms": {
+            "title": "Observed Ms",
+            "type": "number"
+          },
+          "passed": {
+            "title": "Passed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "maximum_ms",
+          "observed_ms",
+          "passed"
+        ],
+        "title": "QueryLatencyResult",
+        "type": "object"
+      },
+      "QueryProviderCostResult": {
+        "additionalProperties": false,
+        "properties": {
+          "basis": {
+            "title": "Basis",
+            "type": "string"
+          },
+          "maximum_micros": {
+            "title": "Maximum Micros",
+            "type": "integer"
+          },
+          "observed_micros": {
+            "title": "Observed Micros",
+            "type": "integer"
+          },
+          "passed": {
+            "title": "Passed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "maximum_micros",
+          "observed_micros",
+          "basis",
+          "passed"
+        ],
+        "title": "QueryProviderCostResult",
         "type": "object"
       },
       "ReproducibilityManifest": {
@@ -2113,6 +2283,65 @@
           "evaluator_build"
         ],
         "title": "ReproducibilityManifest",
+        "type": "object"
+      },
+      "RetrievalConstraints": {
+        "additionalProperties": false,
+        "properties": {
+          "maximum_p95_query_ms": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "maximum": 120000.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Maximum P95 Query Ms"
+          },
+          "maximum_query_error_rate": {
+            "anyOf": [
+              {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Maximum Query Error Rate"
+          },
+          "maximum_query_provider_cost_micros": {
+            "anyOf": [
+              {
+                "maximum": 1000000000000.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Maximum Query Provider Cost Micros"
+          },
+          "minimum_queries": {
+            "anyOf": [
+              {
+                "maximum": 10000.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Minimum Queries"
+          }
+        },
+        "title": "RetrievalConstraints",
         "type": "object"
       },
       "RoleAssignment": {
@@ -3268,21 +3497,21 @@
           },
           {
             "in": "path",
-            "name": "project_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Project Id",
-              "type": "string"
-            }
-          },
-          {
-            "in": "path",
             "name": "workspace_id",
             "required": true,
             "schema": {
               "format": "uuid",
               "title": "Workspace Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Project Id",
               "type": "string"
             }
           }
@@ -4683,21 +4912,21 @@
           },
           {
             "in": "path",
-            "name": "project_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "Project Id",
-              "type": "string"
-            }
-          },
-          {
-            "in": "path",
             "name": "workspace_id",
             "required": true,
             "schema": {
               "format": "uuid",
               "title": "Workspace Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Project Id",
               "type": "string"
             }
           }

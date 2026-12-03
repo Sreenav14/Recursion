@@ -70,6 +70,7 @@ from .contracts import (
 )
 from .object_storage import MemoryObjectStorage, ObjectRef, ObjectStorageError, sha256_hex
 from .durable_reports import PostgresReportCatalog
+from .runtime_mode import ApiMode
 from .store import CorpusRecord, MembershipRecord, ProjectRecord, Store, report_bytes
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # spec 4.3 suggested per-document cap
@@ -106,7 +107,14 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                *, service: CampaignService | None = None,
                run_in_background: bool = False, model_runtime=None,
                report_catalog: PostgresReportCatalog | None = None,
-               knowledge_index: OpenSearchKnowledgeIndex | None = None, embedding_meter=None) -> FastAPI:
+               knowledge_index: OpenSearchKnowledgeIndex | None = None, embedding_meter=None,
+               runtime_mode: ApiMode | None = None) -> FastAPI:
+    if runtime_mode is ApiMode.DURABLE and report_catalog is None:
+        raise ValueError("Durable mode requires a PostgreSQL catalog.")
+    if runtime_mode is ApiMode.DEMO and any(
+        dependency is not None for dependency in (report_catalog, model_runtime, knowledge_index, embedding_meter)
+    ):
+        raise ValueError("Demo mode cannot use durable or model dependencies.")
     if knowledge_index is not None and report_catalog is None:
         raise ValueError("Durable knowledge requires a PostgreSQL catalog.")
     store = store or Store()
@@ -120,6 +128,8 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         request.state.request_id = f"req-{uuid4().hex}"
         response = await call_next(request)
         response.headers["X-Request-ID"] = request.state.request_id
+        if runtime_mode is not None:
+            response.headers["X-Recursion-Mode"] = runtime_mode.value
         return response
 
     @app.exception_handler(Problem)
@@ -176,6 +186,8 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
             raise Problem(409, "PROJECT_ARCHIVED", "Conflict", "The project is archived.")
 
     def workspace(request: Request, workspace_id: UUID, who: Principal = Depends(principal)):
+        if runtime_mode is ApiMode.DURABLE:
+            raise _not_found("Workspace")
         record = store.workspaces.get(workspace_id)
         if record is None:
             raise _not_found("Workspace")
@@ -891,6 +903,12 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
             if result is None:
                 raise _not_found("Writable project")
             return result
+        if body.retrieval_operator != "bm25":
+            raise Problem(422, "DURABLE_PROTOCOL_REQUIRED", "Validation Failed",
+                          "A semantic operator requires a durable protocol.")
+        if body.constraints.model_dump(exclude_none=True):
+            raise Problem(422, "DURABLE_PROTOCOL_REQUIRED", "Validation Failed",
+                          "Evaluation constraints require a durable protocol.")
         scope = (proj.workspace_id, proj.id)
 
         def produce():
@@ -928,6 +946,9 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
     @app.post(P + "/campaigns", status_code=201)
     async def create_campaign(request: Request, body: CampaignCreate, workspace_id: UUID, project_id: UUID,
                               who: Principal = Depends(principal)):
+        if runtime_mode is ApiMode.DURABLE and body.durable is None:
+            raise Problem(422, "REGISTERED_PROTOCOL_REQUIRED", "Validation Failed",
+                          "Durable campaigns require a saved evaluation protocol.")
         if body.durable is not None:
             if report_catalog is None:
                 raise Problem(503, "DURABLE_CATALOG_UNAVAILABLE", "Service Unavailable",
@@ -1010,8 +1031,14 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         return response
 
     @app.patch(P + "/campaigns/{campaign_id}")
-    def patch_campaign(request: Request, body: CampaignPatch, record=Depends(campaign),
-                       proj=Depends(project), who: Principal = Depends(principal)):
+    def patch_campaign(campaign_id: UUID, request: Request, body: CampaignPatch,
+                       proj=Depends(content_project), who: Principal = Depends(principal)):
+        if isinstance(proj, ProjectView):
+            if not report_catalog.campaigns(content_scope(proj), who, campaign_id):
+                raise _not_found("Campaign")
+            raise Problem(409, "DURABLE_DRAFT_INPUTS_PINNED", "Conflict",
+                          "Create a new durable draft to change the registered inputs.")
+        record = campaign(campaign_id, proj)
         with store.mutation_lock:
             require_role(proj.workspace_id, who, "owner", "developer")
             require_active_project(proj)
@@ -1224,8 +1251,15 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                                  evidence_query_ids=[item.query_id for item in preview.examples])
 
     @app.post(P + "/campaigns/{campaign_id}/freeze", status_code=202)
-    async def freeze_campaign(request: Request, body: FreezeRequest,
-                              record=Depends(campaign), who: Principal = Depends(principal)):
+    async def freeze_campaign(campaign_id: UUID, request: Request, body: FreezeRequest,
+                              proj=Depends(content_project), who: Principal = Depends(principal)):
+        if isinstance(proj, ProjectView):
+            records = await run_in_threadpool(report_catalog.campaigns, content_scope(proj), who, campaign_id)
+            if not records:
+                raise _not_found("Campaign")
+            raise Problem(409, "DURABLE_PROTOCOL_ALREADY_PINNED", "Conflict",
+                          "The durable draft already has a frozen protocol. Use Start to admit its candidates.")
+        record = campaign(campaign_id, proj)
         def prepare():
             documents = dict(body.documents)
             source_versions = dict(body.source_versions)
@@ -1363,11 +1397,12 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                          status: Literal["planned", "succeeded", "failed"] | None = None,
                          kind: Literal["baseline", "candidate"] | None = None, who: Principal = Depends(principal)):
         if isinstance(proj, ProjectView):
-            rows = report_catalog.inspection.experiments(content_scope(proj), who, campaign_id)
+            rows = report_catalog.inspection.experiments(content_scope(proj), who, campaign_id,
+                                                         **catalog_page(limit, cursor), status=status, kind=kind)
             if rows is None:
                 raise _not_found("Campaign")
-        else:
-            rows = experiment_views(campaign(campaign_id, proj))
+            return model_page(rows, limit, cursor)
+        rows = experiment_views(campaign(campaign_id, proj))
         return model_page([item for item in rows
                            if (status is None or item.status == status) and (kind is None or item.kind == kind)],
                           limit, cursor)
@@ -1388,7 +1423,8 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                       who: Principal = Depends(principal)):
         if isinstance(proj, ProjectView):
             rows = report_catalog.inspection.experiment_history(content_scope(proj), who, campaign_id,
-                                                                 experiment_id, attempts=True)
+                                                                 experiment_id, attempts=True,
+                                                                 **catalog_page(limit, cursor))
             if rows is None:
                 raise _not_found("Experiment")
             return model_page(rows, limit, cursor)
@@ -1401,7 +1437,8 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                          limit: int = Query(default=50, ge=1, le=100), cursor: str | None = Query(default=None),
                          who: Principal = Depends(principal)):
         if isinstance(proj, ProjectView):
-            rows = report_catalog.inspection.experiment_history(content_scope(proj), who, campaign_id, experiment_id)
+            rows = report_catalog.inspection.experiment_history(content_scope(proj), who, campaign_id, experiment_id,
+                                                                 **catalog_page(limit, cursor))
             if rows is None:
                 raise _not_found("Experiment")
             return model_page(rows, limit, cursor)

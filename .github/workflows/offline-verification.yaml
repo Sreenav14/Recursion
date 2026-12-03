@@ -1,0 +1,36 @@
+name: Offline verification
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    container: python:3.13.18-slim
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install locked verification dependencies
+        run: |
+          python -m pip install uv==0.9.26
+          uv sync --locked --all-extras --group dev
+      - name: Verify deterministic contracts
+        run: |
+          uv run --offline --locked --no-sync python tests/run_offline.py
+          uv run --offline --locked --no-sync alembic heads
+          uv run --offline --locked --no-sync alembic upgrade head --sql > /tmp/recursion-upgrade.sql
+          uv run --offline --locked --no-sync alembic downgrade head:base --sql > /tmp/recursion-downgrade.sql
+  web:
+    runs-on: ubuntu-24.04
+    container: node:22-bookworm-slim
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      - run: npm run build

@@ -33,13 +33,17 @@ def main() -> None:
     worker_mode = knowledge_mode or research_mode
     if worker_mode and not (args.workspace_id and args.project_id):
         parser.error("Supply the workspace and project IDs for a knowledge worker or reconciliation.")
-    settings = {name.lower(): value for name, value in os.environ.items()}
-    verifier_key = settings.get("recursion_api_jwt_secret", "")
-    if not worker_mode and not verifier_key:
-        raise SystemExit(
-            "RECURSION_API_JWT_SECRET is not set; refusing to start the API "
-            "without a token-verifier secret."
-        )
+    from research.api.runtime_mode import ApiMode, validate_api_environment
+
+    if worker_mode:
+        environment = os.environ
+    else:
+        try:
+            api_mode = validate_api_environment(os.environ)
+        except ValueError as error:
+            parser.error(str(error))
+        environment = os.environ if api_mode is ApiMode.DURABLE else {}
+    verifier_key = os.environ.get("RECURSION_API_JWT_SECRET", "")
     issuer = os.environ.get("RECURSION_API_JWT_ISSUER", "https://idp.local/realms/recursion")
     audience = os.environ.get("RECURSION_API_JWT_AUDIENCE", "recursion-api")
 
@@ -48,10 +52,11 @@ def main() -> None:
     from research.api import Hs256Verifier, Store, create_app
     from research.campaigns import CampaignService
     from research.experiments.candidate import OpenSearchCandidateRanker
+    from research.experiments.local_word_vectors import load_local_word_vectors
     from research.experiments.opensearch import OpenSearchOperator
 
     store = Store()
-    if endpoint := os.environ.get("RECURSION_API_S3_ENDPOINT"):
+    if endpoint := environment.get("RECURSION_API_S3_ENDPOINT"):
         from boto3 import client
         from botocore.config import Config
 
@@ -69,16 +74,17 @@ def main() -> None:
         )
         store = Store(objects=MinioObjectStorage(s3))
     ranker = None
-    if search_url := os.environ.get("RECURSION_API_OPENSEARCH_URL"):
+    if search_url := environment.get("RECURSION_API_OPENSEARCH_URL"):
         ranker = OpenSearchCandidateRanker(OpenSearchOperator(
             search_url, os.environ.get("RECURSION_API_OPENSEARCH_USERNAME", ""),
             os.environ.get("RECURSION_API_OPENSEARCH_PASSWORD", ""),
             ca_file=os.environ.get("RECURSION_API_OPENSEARCH_CA_FILE") or None))
     model_runtime = None
     report_catalog = None
+    local_vectors = load_local_word_vectors(environment) if not worker_mode else None
     dsn_name = ("RECURSION_RESEARCH_DSN" if research_mode else
                 "RECURSION_KNOWLEDGE_DSN" if knowledge_mode else "RECURSION_API_REPORT_CATALOG_DSN")
-    if report_dsn := os.environ.get(dsn_name, "").strip():
+    if report_dsn := environment.get(dsn_name, "").strip():
         if not endpoint and not research_mode:
             raise SystemExit("Configure the API MinIO endpoint to serve persisted report downloads.")
         import psycopg
@@ -98,7 +104,8 @@ def main() -> None:
                 raise
             return connection
 
-        report_catalog = PostgresReportCatalog(connect_reports)
+        report_catalog = PostgresReportCatalog(connect_reports,
+                                                semantic_profile=local_vectors.profile_id if local_vectors else None)
 
     def connect_as(role):
         connection = connect_reports()
@@ -115,13 +122,16 @@ def main() -> None:
     def connect_tasks():
         return connect_as("research")
 
-    runtime_config = os.environ.get("RECURSION_API_MODEL_RUNTIME_CONFIG", "").strip()
+    runtime_config = environment.get("RECURSION_API_MODEL_RUNTIME_CONFIG", "").strip()
     if runtime_config and args.reconcile_research is None and not knowledge_mode:
         from research.intelligence.model_runtime import build_model_runtime, load_model_runtime_config
         from research.intelligence.postgres_quota import PostgresQuotaWindows
 
         quota = PostgresQuotaWindows(connect_control) if report_catalog is not None else None
-        model_runtime = build_model_runtime(load_model_runtime_config(runtime_config), quota_windows=quota)
+        model_config = load_model_runtime_config(runtime_config)
+        if model_config.spend_mode != "free_only":
+            parser.error("Local campaign model routes require free_only spend mode.")
+        model_runtime = build_model_runtime(model_config, quota_windows=quota)
     if research_mode:
         from uuid import UUID
 
@@ -134,11 +144,13 @@ def main() -> None:
 
         if args.reconcile_research is not None:
             if (not args.campaign_id or not args.reconcile_research.startswith("research:")
-                    or args.confirmed_cost_micros is None or not 0 <= args.confirmed_cost_micros <= 10**12):
+                    or args.confirmed_cost_micros is None or not 0 <= args.confirmed_cost_micros <= 10**12
+                    or args.confirmed_tokens is not None and not 0 <= args.confirmed_tokens <= 10**12):
                 parser.error("Supply the campaign ID and the confirmed cost in USD micros.")
             calls = PostgresResearchCalls(connect_control, scope, UUID(args.campaign_id), model_runtime)
-            if not calls.settle(args.reconcile_research, args.confirmed_cost_micros, verified=True, uncertain_only=True):
-                parser.error("The selected research operation needs an uncertain reservation.")
+            if not calls.settle(args.reconcile_research, args.confirmed_cost_micros, verified=True, uncertain_only=True,
+                                confirmed_tokens=args.confirmed_tokens):
+                parser.error("Select an uncertain reservation and provide confirmed tokens for durable operations.")
             print("Research reservation reconciled.")
             return
         if model_runtime is None:
@@ -157,17 +169,26 @@ def main() -> None:
             return
     knowledge_index = None
     embedding_meter = None
-    knowledge_url = os.environ.get("RECURSION_KNOWLEDGE_OPENSEARCH_URL", "").strip()
-    embedding_model = os.environ.get("RECURSION_EMBEDDING_MODEL", "").strip()
+    knowledge_url = environment.get("RECURSION_KNOWLEDGE_OPENSEARCH_URL", "").strip()
+    embedding_model = environment.get("RECURSION_EMBEDDING_MODEL", "").strip()
     if knowledge_url or embedding_model:
         if not knowledge_url or not embedding_model or report_catalog is None:
             raise SystemExit("Configure the knowledge OpenSearch URL, embedding model and PostgreSQL catalog together.")
         from research.knowledge.embeddings import LiteLLMEmbedder
-        from research.knowledge.embedding_usage import EmbeddingLimits, PostgresEmbeddingMeter
+        from research.knowledge.embedding_usage import ApprovedEmbeddingRoute, EmbeddingLimits, PostgresEmbeddingMeter
         from research.knowledge.opensearch import OpenSearchKnowledgeIndex
 
+        approval = None
+        if args.reconcile_embedding is None:
+            if environment.get("RECURSION_ENABLE_HOSTED_EMBEDDINGS") != "1":
+                parser.error("Hosted embeddings require explicit enablement and a verified scoped route.")
+            try:
+                approval = ApprovedEmbeddingRoute.from_environment(environment)
+            except (KeyError, ValueError):
+                parser.error("Set a complete hosted embedding approval for one workspace and project.")
         embedder = LiteLLMEmbedder(embedding_model, api_base=os.environ.get("RECURSION_EMBEDDING_API_BASE") or None,
-                                  api_key=os.environ.get("RECURSION_EMBEDDING_API_KEY") or None)
+                                  api_key=os.environ.get("RECURSION_EMBEDDING_API_KEY") or None,
+                                  response_model=approval.response_model if approval else None)
         knowledge_index = OpenSearchKnowledgeIndex(
             OpenSearchOperator(
                 knowledge_url, os.environ.get("RECURSION_KNOWLEDGE_OPENSEARCH_USERNAME", ""),
@@ -180,7 +201,7 @@ def main() -> None:
             limits = EmbeddingLimits.from_environment(os.environ)
         except (KeyError, ValueError):
             parser.error("Configure the embedding route's request, token, budget and input price settings.")
-        embedding_meter = PostgresEmbeddingMeter(connect_control, embedder, limits)
+        embedding_meter = PostgresEmbeddingMeter(connect_control, embedder, limits, approval=approval)
     if knowledge_mode:
         if knowledge_index is None or embedding_meter is None:
             parser.error("Configure the durable embedding route, OpenSearch and knowledge database login.")
@@ -221,8 +242,8 @@ def main() -> None:
     app = create_app(Hs256Verifier(verifier_key, issuer, audience), store=store,
                      service=CampaignService(candidate_ranker=ranker, publish_report=store.publish_report),
                      run_in_background=True, model_runtime=model_runtime, report_catalog=report_catalog,
-                     knowledge_index=knowledge_index, embedding_meter=embedding_meter)
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+                     knowledge_index=knowledge_index, embedding_meter=embedding_meter, runtime_mode=api_mode)
+    uvicorn.run(app, host="0.0.0.0" if api_mode is ApiMode.DURABLE else "127.0.0.1", port=8000)
 
 
 if __name__ == "__main__":

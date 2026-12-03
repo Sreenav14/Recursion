@@ -10,6 +10,7 @@ from ..agents.contracts import (
 from ..agents.factory import BudgetExceeded, create_tasks
 from ..agents.store import TaskUnavailable
 from ..experiments.config import CandidateConfig
+from ..experiments.local_word_vectors import SEMANTIC_PROTOCOL_PREFIX
 from ..intelligence.gateway import GatewayRequest
 from ..persistence.jobs import PostgresJobs
 from ..persistence.research_calls import DraftResearchStopped, PostgresResearchCalls
@@ -40,6 +41,7 @@ def work_draft_research(connect, connect_tasks, scope, runtime):
                     (c.workspace_id, c.project_id, c.id, c.row_version)
                 WHERE (r.workspace_id, r.project_id) = (%s, %s)
                     AND r.status = 'running' AND c.status = 'draft'
+                    AND (r.next_eligible_at IS NULL OR r.next_eligible_at <= clock_timestamp())
                     AND v.status IS DISTINCT FROM 'queued'
                 ORDER BY r.created_at, c.id LIMIT 1
             """, ids)
@@ -84,11 +86,13 @@ def _advance(jobs, connect, connect_tasks, scope, runtime, row):
                       missed_document_ids=[item["document_id"] for item in example["missed"]])
         for example in review["examples"]
     ]) if review["examples"] else None
+    semantic = operator.startswith(SEMANTIC_PROTOCOL_PREFIX)
+    modes = "BM25, vector, or hybrid" if semantic else "BM25"
     feedback = (
         f"Round {number + 1}. Development Recall@10 {best['recall_at_10']:.4f}, "
         f"MRR@10 {best['mrr_at_10']:.4f}. Best measured settings: "
         f"b={best['config']['bm25_b']}, chunk size={best['config']['chunk_size']}, "
-        f"overlap={best['config']['chunk_overlap']}. Propose a distinct BM25 configuration. "
+        f"overlap={best['config']['chunk_overlap']}. Propose a distinct {modes} configuration. "
     )
     prompt = feedback + objective[:1000 - len(feedback)]
 
@@ -111,6 +115,15 @@ def _advance(jobs, connect, connect_tasks, scope, runtime, row):
         computed = graph.invoke({"results": {}}, {**thread_config(round_id), "max_concurrency": 3})["results"]
         followup = _followup(tasks, research_scope, round_id, computed, runtime.model_profiles, specialist, evidence)
     except DraftResearchStopped as error:
+        if str(error) == "research_paused":
+            return
+        if error.retry_at is not None or str(error) in ("quota_exhausted", "quota_unconfigured"):
+            with jobs._transaction() as cursor:
+                cursor.execute("""
+                    UPDATE ar.draft_research SET status = %s, wait_reason = %s, next_eligible_at = %s
+                    WHERE (workspace_id, project_id, campaign_id) = (%s, %s, %s) AND status = 'running'
+                """, ("running" if error.retry_at else "paused", str(error), error.retry_at, *identity))
+            return
         _stop(jobs, identity, str(error), failed=True)
         return
     except (BudgetExceeded, TaskUnavailable, ValueError):
@@ -132,7 +145,9 @@ def _advance(jobs, connect, connect_tasks, scope, runtime, row):
             if not isinstance(proposal, dict) or inserted >= remaining:
                 continue
             config = CandidateConfig.model_validate(proposal)
-            if config.retrieval_mode != "bm25":
+            if config.retrieval_mode != "bm25" and not semantic:
+                continue
+            if config.retrieval_mode == "vector" and config.bm25_b != 0.75:
                 continue
             cursor.execute("""
                 INSERT INTO ar.experiments (workspace_id, project_id, campaign_id, parent_experiment_id,
@@ -146,7 +161,8 @@ def _advance(jobs, connect, connect_tasks, scope, runtime, row):
                 inserted += 1
         cursor.execute("""
             UPDATE ar.draft_research SET rounds_completed = rounds_completed + 1,
-                results = results || %s::jsonb, status = %s, stop_reason = %s
+                results = results || %s::jsonb, status = %s, stop_reason = %s,
+                wait_reason = NULL, next_eligible_at = NULL
             WHERE (workspace_id, project_id, campaign_id) = (%s, %s, %s) AND status = 'running'
         """, (json.dumps([{"round": number + 1, "added_candidates": inserted, "findings": computed,
                           "followup": followup}]),
@@ -206,6 +222,6 @@ def queue_review(cursor, identity, revision):
 def _stop(jobs, identity, reason, *, failed=False):
     with jobs._transaction() as cursor:
         cursor.execute("""
-            UPDATE ar.draft_research SET status = %s, stop_reason = %s
+            UPDATE ar.draft_research SET status = %s, stop_reason = %s, wait_reason = NULL, next_eligible_at = NULL
             WHERE (workspace_id, project_id, campaign_id) = (%s, %s, %s) AND status = 'running'
         """, ("failed" if failed else "completed", reason, *identity))

@@ -429,6 +429,44 @@ quota windows, `model-check`, and live reconciliation.
       until the later campaign phase.
 ## Campaign candidate proposals
 
+### Hosted knowledge embeddings
+
+The Compose knowledge overlay and the retrieval study require explicit
+`RECURSION_ENABLE_HOSTED_EMBEDDINGS=1` before using a hosted adapter. Set one
+approved workspace and project, a provider account alias shared with chat
+when the provider shares quota, a route ID, pricing version, UTC expiry,
+data-policy and eligibility evidence references, and the expected response
+model. The application checks these values against the DB rate catalog and
+requires zero price and zero monetary budget.
+
+Register the embedding route with feature `embedding`. The rate-card
+`billable_units` must include `embedding_workspace` and `embedding_project`
+for the approved scope and `embedding_profile`, the Recursion canonical
+JSON SHA-256 of `[model, api_base_or_null, expected_response_model, 1536, "raw-vector-v1"]`.
+Register request and token windows for its provider account alias. Project
+embedding admission and shared account receipts commit before dispatch.
+Unexpected positive cost evidence suspends the route and preserves the pending
+receipt until an operator reconciles it. Keep this route disabled until
+separately authorized provider validation.
+
+Durable draft research requires an immutable operator-registered USD row in
+`ar.model_rate_cards` for the exact provider account alias, model, feature and
+pricing version. Register the row through the trusted migration operator.
+Use approved evidence, explicit zero rates, the configured data-policy
+reference, and the route's capability evidence reference as
+`eligibility_evidence_ref`. Leave extras empty for a verified-zero route.
+The research worker requires one active window per configured request and
+token dimension. It records its dispatch marker and both receipts in the
+same transaction as the campaign's zero-cost reservation.
+
+If a worker exits after dispatch authorization and before receipt settlement,
+reconcile the uncertain reservation with provider evidence before proceeding.
+For a durable operation, supply both `--confirmed-tokens` and
+`--confirmed-cost-micros` to the existing scoped `--reconcile-research`
+command. A positive confirmed charge suspends the route for that provider
+account. Existing aggregate-window reservations from older releases must be
+reviewed by the operator; the new code leaves their counters intact.
+
 The draft campaign's Limits step can request a candidate from the configured research specialist after a saved protocol's baseline preview finds a development miss. The request sends the campaign objective, baseline configuration, sampled development query text and document IDs. Confirm that the route's data-handling policy covers this evidence before using it with a sensitive project.
 
 For Compose, set `RECURSION_MODEL_RUNTIME_CONFIG` to the approved JSON file and configure the existing provider-only environment file with the credential variables referenced by that config. Use the same Compose override each time you manage this API instance.

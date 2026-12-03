@@ -9,6 +9,7 @@ import type { CampaignScope } from "../lib/types";
 import { ApiError } from "../lib/problem";
 
 export type StreamState = "connecting" | "live" | "disconnected";
+const REPLAY_BATCH_SIZE = 100;
 
 interface UseCampaignEventsResult {
   events: CampaignEvent[];
@@ -44,8 +45,10 @@ export function useCampaignEvents(
 
   const { workspaceId, projectId, campaignId } = scope;
   const token = client.bearerToken;
+  const activeScope = useRef<{ workspaceId: string; projectId: string; campaignId: string; token: string | null } | null>(null);
 
   useEffect(() => {
+    activeScope.current = { workspaceId, projectId, campaignId, token };
     const log = new EventLog();
     setEvents([]);
     setState("connecting");
@@ -72,6 +75,7 @@ export function useCampaignEvents(
       let needsReconcile = true; // first connect reconciles the snapshot
       while (!cancelled && !controller.signal.aborted) {
         let addedAny = false;
+        let received = 0;
         try {
           await streamCampaignEvents({
             url,
@@ -83,6 +87,7 @@ export function useCampaignEvents(
               setState("live");
             },
             onEvent: (event) => {
+              received += 1;
               if (log.add(event)) {
                 addedAny = true;
                 setEvents(log.list());
@@ -104,6 +109,12 @@ export function useCampaignEvents(
             expire(token);
             return;
           }
+          if (error instanceof ApiError && (error.status === 403 || error.status === 404)) {
+            setEvents([]);
+            setState("disconnected");
+            setStale(true);
+            return;
+          }
           failures += 1;
           setState("disconnected");
           setStale(true);
@@ -112,12 +123,19 @@ export function useCampaignEvents(
           continue;
         }
         if (cancelled || controller.signal.aborted) return;
+        if (received >= REPLAY_BATCH_SIZE && !log.hasGap && addedAny) {
+          setStale(true);
+          needsReconcile = true;
+          continue;
+        }
+        if (log.hasGap) setStale(true);
         // Server closed after replay. Reconcile when anything changed,
         // a gap remains, or we are recovering from a disconnect/reset.
         if (needsReconcile || addedAny || log.hasGap) {
           try {
             await reconcileRef.current();
-            setStale(false);
+            if (cancelled || controller.signal.aborted) return;
+            setStale(log.hasGap);
             needsReconcile = false;
           } catch {
             // Snapshot failed too; stay stale and retry next cycle.
@@ -136,6 +154,10 @@ export function useCampaignEvents(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workspaceId, projectId, campaignId, token, expire, enabled]);
 
+  if (!enabled || activeScope.current?.token !== token || activeScope.current?.workspaceId !== workspaceId ||
+      activeScope.current?.projectId !== projectId || activeScope.current?.campaignId !== campaignId) {
+    return { events: [], state: "connecting", stale: true, lastConfirmedStatus: null };
+  }
   const lastStatus = [...events].reverse().find((e) => e.status !== null)?.status ?? null;
   return { events, state, stale, lastConfirmedStatus: lastStatus };
 }

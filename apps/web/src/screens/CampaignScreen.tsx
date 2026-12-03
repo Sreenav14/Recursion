@@ -81,7 +81,7 @@ function ReportView({ report, scope }: { report: CampaignReportView; scope: Camp
             <tr className="border-b border-line text-left text-xs text-subtle">
               <th scope="col" className="py-1.5 pr-3 font-medium">Split</th>
               <th scope="col" className="py-1.5 pr-3 font-medium">Baseline</th>
-              <th scope="col" className="py-1.5 font-medium">Winner</th>
+              <th scope="col" className="py-1.5 font-medium">Selected candidate</th>
             </tr>
           </thead>
           <tbody>

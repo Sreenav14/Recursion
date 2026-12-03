@@ -2,10 +2,11 @@
 
 import json
 from hashlib import sha256
-from itertools import islice
+from uuid import uuid4
 
-from ..experiments.candidate import CandidateRanker
+from ..experiments.candidate import CandidateRanker, require_protocol_ranker
 from ..experiments.config import CandidateConfig
+from ..kernel import fingerprint
 from .metrics import score_rankings
 from .private_validation import evaluator_cursor, fetch_encrypted_version, frozen_inputs, read_frozen_inputs
 
@@ -14,9 +15,10 @@ MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
 MAX_CORPUS_BYTES = 100 * 1024 * 1024
 
 
-def review_candidates(benchmark, documents, references, candidates, ranker=None):
+def review_candidates(benchmark, documents, references, candidates, ranker=None, *, sample_seed="development-v1"):
     ranker = ranker or CandidateRanker()
-    queries = dict(islice(sorted(benchmark.queries.items()), SAMPLE_SIZE))
+    sampled_ids = sorted(benchmark.queries, key=lambda key: (fingerprint([sample_seed, key]), key))[:SAMPLE_SIZE]
+    queries = {key: benchmark.queries[key] for key in sampled_ids}
     labels = {key: benchmark.labels[key] for key in queries}
     summaries, examples = [], []
     misses = 0
@@ -36,51 +38,83 @@ def review_candidates(benchmark, documents, references, candidates, ranker=None)
                         examples.append({"query_id": query_id, "query": text,
                                          "retrieved": [references[ident] for ident in retrieved],
                                          "missed": [references[ident] for ident in missing[:10]]})
-    return {"questions_checked": len(queries), "development_questions": len(benchmark.queries),
+    return {"sample_policy": "frozen-hash-sample-v1", "sample_seed": sample_seed,
+            "questions_checked": len(queries), "development_questions": len(benchmark.queries),
             "questions_with_misses": misses, "examples": examples, "experiments": summaries}
 
 
-def work_development_review(connection, benchmark_s3, source_s3, scope):
+def work_development_review(connection, benchmark_s3, source_s3, scope, *, ranker):
     ids = scope.workspace_id, scope.project_id
+    token = uuid4()
     with evaluator_cursor(connection, scope) as cursor:
         cursor.execute("""
             SELECT campaign_id, revision FROM ar.development_reviews
             WHERE (workspace_id, project_id) = (%s, %s) AND status = 'queued'
+                AND (lease_until IS NULL OR lease_until <= clock_timestamp())
             ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
         """, ids)
         job = cursor.fetchone()
         if job is None:
             return False
         campaign, revision = job
+        identity = (*ids, campaign, revision)
         cursor.execute("""
-            SELECT s.id, d.corpus_version_id, s.split_sha256, s.query_count
-            FROM ar.campaigns c
-            JOIN ar.evaluation_protocols p ON (p.workspace_id, p.project_id, p.id) =
-                (c.workspace_id, c.project_id, c.protocol_id)
-            JOIN ar.dataset_versions d ON (d.workspace_id, d.project_id, d.id) =
-                (p.workspace_id, p.project_id, p.dataset_version_id)
-            JOIN ar.benchmark_splits s ON (s.workspace_id, s.project_id, s.dataset_version_id) =
-                (d.workspace_id, d.project_id, d.id)
-            WHERE (c.workspace_id, c.project_id, c.id) = (%s, %s, %s)
-                AND c.status = 'draft' AND c.row_version = %s AND d.status = 'frozen' AND s.split = 'development'
-        """, (*ids, campaign, revision))
-        inputs = cursor.fetchone()
-        result = None
-        if inputs:
-            try:
-                result = _evaluate(cursor, scope, benchmark_s3, source_s3, campaign, inputs)
-            except ValueError:
-                pass
-        cursor.execute("""
-            UPDATE ar.development_reviews SET status = %s, result = %s::jsonb
+            UPDATE ar.development_reviews SET
+                status = CASE WHEN attempt_count >= 3 THEN 'failed' ELSE status END,
+                claim_token = CASE WHEN attempt_count >= 3 THEN NULL ELSE %s END,
+                lease_until = CASE WHEN attempt_count >= 3 THEN NULL ELSE clock_timestamp() + interval '15 minutes' END,
+                attempt_count = LEAST(attempt_count + 1, 3)
             WHERE (workspace_id, project_id, campaign_id, revision) = (%s, %s, %s, %s)
+            RETURNING status
+        """, (token, *identity))
+        if cursor.fetchone() == ("failed",):
+            return True
+    result = None
+    try:
+        with evaluator_cursor(connection, scope) as cursor:
+            snapshot = _snapshot(cursor, scope, identity, ranker)
+        if snapshot is not None:
+            result = _evaluate(benchmark_s3, source_s3, snapshot, ranker)
+    except ValueError:
+        result = None
+
+    with evaluator_cursor(connection, scope) as cursor:
+        cursor.execute("""
+            UPDATE ar.development_reviews r
+            SET status = CASE WHEN c.status = 'draft' AND c.row_version = r.revision THEN %s ELSE 'failed' END,
+                result = CASE WHEN c.status = 'draft' AND c.row_version = r.revision THEN %s::jsonb END,
+                claim_token = NULL, lease_until = NULL
+            FROM ar.campaigns c
+            WHERE (r.workspace_id, r.project_id, r.campaign_id, r.revision) = (%s, %s, %s, %s)
+                AND (c.workspace_id, c.project_id, c.id) = (r.workspace_id, r.project_id, r.campaign_id)
+                AND r.status = 'queued' AND r.claim_token = %s AND r.lease_until > clock_timestamp()
         """, ("ready" if result is not None else "failed", json.dumps(result) if result is not None else None,
-              *ids, campaign, revision))
-        return True
+              *identity, token))
+    return True
 
 
-def _evaluate(cursor, scope, benchmark_s3, source_s3, campaign, inputs):
-    split, corpus, digest, count = inputs
+def _snapshot(cursor, scope, identity, ranker):
+    cursor.execute("""
+        SELECT s.id, d.corpus_version_id, s.split_sha256, s.query_count, p.operator_version
+        FROM ar.campaigns c
+        JOIN ar.evaluation_protocols p ON (p.workspace_id, p.project_id, p.id) =
+            (c.workspace_id, c.project_id, c.protocol_id)
+        JOIN ar.dataset_versions d ON (d.workspace_id, d.project_id, d.id) =
+            (p.workspace_id, p.project_id, p.dataset_version_id)
+        JOIN ar.benchmark_splits s ON (s.workspace_id, s.project_id, s.dataset_version_id) =
+            (d.workspace_id, d.project_id, d.id)
+        WHERE (c.workspace_id, c.project_id, c.id) = (%s, %s, %s)
+            AND c.status = 'draft' AND c.row_version = %s AND d.status = 'frozen' AND s.split = 'development'
+    """, identity)
+    inputs = cursor.fetchone()
+    if inputs is None:
+        return None
+    return _read_metadata(cursor, scope, identity[2], inputs, ranker)
+
+
+def _read_metadata(cursor, scope, campaign, inputs, ranker):
+    split, corpus, digest, count, protocol = inputs
+    require_protocol_ranker(protocol, ranker.backend, getattr(ranker, "semantic_profile", None))
     ref, document_ids = frozen_inputs(cursor, scope, split, corpus, "development")
     cursor.execute("""
         SELECT d.source_id, d.source_version_id, s.name, a.bucket, a.object_key,
@@ -106,7 +140,11 @@ def _evaluate(cursor, scope, benchmark_s3, source_s3, campaign, inputs):
         WHERE (workspace_id, project_id, campaign_id) = (%s, %s, %s) AND status = 'validated'
         ORDER BY kind, id
     """, (scope.workspace_id, scope.project_id, campaign))
-    candidates = cursor.fetchall()
+    return ref, document_ids, digest, count, refs, cursor.fetchall(), protocol
+
+
+def _evaluate(benchmark_s3, source_s3, snapshot, ranker):
+    ref, document_ids, digest, count, refs, candidates, protocol = snapshot
     benchmark = read_frozen_inputs(benchmark_s3, ref, document_ids, digest, count)
     documents, references = {}, {}
     for source, version_id, name, bucket, key, version, checksum, size in refs:
@@ -116,4 +154,6 @@ def _evaluate(cursor, scope, benchmark_s3, source_s3, campaign, inputs):
         documents[str(source)] = obj.data.decode("utf-8")
         references[str(source)] = {"document_id": str(source), "source_version_id": str(version_id),
                                    "name": name, "content_sha256": checksum}
-    return review_candidates(benchmark, documents, references, candidates)
+    return {**review_candidates(benchmark, documents, references, candidates, ranker, sample_seed=digest),
+            "operator_version": protocol,
+            "retrieval_backend": require_protocol_ranker(protocol, ranker.backend, getattr(ranker, "semantic_profile", None))}

@@ -231,6 +231,8 @@ services:
       context: .
       dockerfile: infrastructure/docker/Dockerfile
       target: api
+      args:
+        INSTALL_API_DATABASE: "1"
     ports:
       - "127.0.0.1:8000:8000"
     networks: [app, data, storage]
@@ -239,9 +241,13 @@ services:
     cpus: 1
     mem_limit: 512m
     depends_on:
+      postgres:
+        condition: service_healthy
       storage-init:
         condition: service_completed_successfully
     environment:
+      RECURSION_API_MODE: durable
+      RECURSION_API_REPORT_CATALOG_DSN: ${RECURSION_API_REPORT_CATALOG_DSN:-}
       RECURSION_API_JWT_SECRET: ${RECURSION_API_JWT_SECRET:-}
       RECURSION_API_JWT_ISSUER: ${RECURSION_API_JWT_ISSUER:-https://idp.local/realms/recursion}
       RECURSION_API_JWT_AUDIENCE: ${RECURSION_API_JWT_AUDIENCE:-recursion-api}

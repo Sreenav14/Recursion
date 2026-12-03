@@ -1,0 +1,18 @@
+services:
+  api:
+    environment: &local_retrieval_env
+      RECURSION_LOCAL_RETRIEVAL_MODEL: /run/recursion/retrieval-model
+      RECURSION_LOCAL_RETRIEVAL_SHA256: ${RECURSION_LOCAL_RETRIEVAL_SHA256:?Set the verified local model digest}
+    volumes: &local_retrieval_volumes
+      - type: bind
+        source: ${RECURSION_LOCAL_RETRIEVAL_MODEL:?Set the path to the local retrieval model file}
+        target: /run/recursion/retrieval-model
+        read_only: true
+        bind:
+          create_host_path: false
+  campaigns:
+    environment: *local_retrieval_env
+    volumes: *local_retrieval_volumes
+  private-evaluator:
+    environment: *local_retrieval_env
+    volumes: *local_retrieval_volumes

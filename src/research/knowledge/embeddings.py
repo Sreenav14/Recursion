@@ -44,11 +44,16 @@ class EmbeddingError(RuntimeError):
     """The configured provider could not supply usable vectors."""
 
 
+class UnexpectedEmbeddingCharge(EmbeddingError):
+    """A zero-cost embedding route returned positive charge evidence."""
+
+
 class LiteLLMEmbedder:
     dimension = SEMANTIC_EMBEDDING_DIMENSION
     test_double = False
 
-    def __init__(self, model: str, *, api_base: str | None = None, api_key: str | None = None, request=None):
+    def __init__(self, model: str, *, api_base: str | None = None, api_key: str | None = None,
+                 response_model: str | None = None, request=None):
         if not model or "/" not in model or any(character.isspace() for character in model):
             raise ValueError("Set an explicit LiteLLM provider/model for semantic embeddings.")
         if api_base:
@@ -57,7 +62,9 @@ class LiteLLMEmbedder:
                     or url.query or url.fragment):
                 raise ValueError("Use an HTTPS embedding endpoint without credentials or query parameters.")
         self.model_version = model
-        self.route_fingerprint = fingerprint([model, api_base])
+        self.response_model = response_model
+        self.route_fingerprint = (fingerprint([model, api_base, response_model, self.dimension, "raw-vector-v1"])
+                                  if response_model else fingerprint([model, api_base]))
         self._options = {"api_base": api_base} if api_base else {}
         if api_key:
             self._options["api_key"] = api_key
@@ -78,8 +85,14 @@ class LiteLLMEmbedder:
                 request = embedding
             response = request(
                 model=self.model_version, input=texts, dimensions=self.dimension,
-                drop_params=True, timeout=20, **self._options,
+                drop_params=True, timeout=20, num_retries=0, caching=False, **self._options,
             )
+            if self.response_model is not None:
+                sdk_cost = (getattr(response, "_hidden_params", None) or {}).get("response_cost")
+                if isinstance(sdk_cost, (int, float)) and sdk_cost > 0:
+                    raise UnexpectedEmbeddingCharge("The embedding response reported a positive cost.")
+                if getattr(response, "model", None) != self.response_model:
+                    raise ValueError("The embedding response used another model.")
             vectors = {}
             for item in response.data:
                 index = item["index"]
@@ -96,6 +109,8 @@ class LiteLLMEmbedder:
             return [vectors[index] for index in range(len(texts))], (
                 tokens if type(tokens) is int and 0 <= tokens <= 10**12 else None
             )
+        except UnexpectedEmbeddingCharge:
+            raise
         except Exception:
             raise EmbeddingError("The configured provider did not supply valid 1536-dimensional embeddings.") from None
 

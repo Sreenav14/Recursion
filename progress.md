@@ -1,5 +1,23 @@
 # Implementation progress
 
+## December 2 pre-live remediation
+
+The audit pinned to `a0b1855a5178bfd8dcf375b3299e27217b6b3837` supersedes the earlier local acceptance assessment. **NOT_READY_FOR_LIVE_VALIDATION**.
+
+Implemented query error-rate and query provider-fee eligibility through both evaluators, the API and benchmark UI. Migration `0037_query_eligibility` is the linear head. Exported and verified a digest-pinned 384-dimensional local model from cached MiniLM learned token vectors. Standard npm verification is still blocked by the missing declared cache entries. Live acceptance has not started.
+
+Added the separate versioned holdout release bucket and ranking access policy, minimum-query and p95 eligibility constraints, shared account admission and settlement for verified-zero hosted knowledge embeddings, and durable local vector/hybrid protocols through the API, web form, ranking, and evaluator workers. Updated the migration head to `0036_embedding_shared_quota`. The final suite passed 501 unique offline cases, cached TypeScript and bundling, static Compose parsing, and offline SQL rendering in both directions. Required live services were not started. A pinned local model asset and the locked frontend dependency set are still needed for full acceptance.
+
+The follow-up implemented bounded scoring claims, inconclusive reports, ranking lease renewal, idempotent concurrent holdout reservation replay, and atomic accounting for verified-zero durable chat. It also fixed draft quota waits that violated the original stop-reason constraint. SSE now drains full replay batches before marking a snapshot current and stops reconnecting after access is denied. The updated offline suite passed 490 distinct tests. Alembic renders through `0033_research_receipts`. The locked frontend suite and live checks remain pending.
+
+- Added explicit durable launch requirements and a one-project BM25 worker profile. Pinned campaign gain to the registered protocol and checked the registered backend before ranking and confirmation evidence reads.
+- Moved development review and finding projection out of long claim transactions. Added the linear migrations `0028_review_leases`, `0029_research_retry` and `0030_outbox_leases`, and fixed the outbox insert's missing required attempt counter.
+- Handled all-rejected candidates, preserved known quota waits, improved scoped pagination and updated the UI's activity, quota and report states.
+- Passed 482 distinct offline Python tests, cached application TypeScript checks, cached JS/CSS bundling, Compose configuration parsing and offline SQL rendering both directions. The standard frontend install and tests remain blocked by missing npm cache entries. No live work was run.
+- Remaining work includes broader research evidence tools and recovery, exhaustive source/schema review, and UI and runtime acceptance. Hosted embeddings remain opt-in.
+
+See the [changed files](docs/audit/pre-live/09_changed_files.md), [offline test results](docs/audit/pre-live/08_test_evidence.md) and [reserved live sequence](docs/audit/pre-live/10_live_pending.md).
+
 ## V1 durable workflow and UI issue list
 
 - Durable projects now have draft creation, evaluator-owned development reviews, bounded research rounds and one supervised follow-up per round. Replay uses persisted tasks and model results. Budget approvals, project and membership administration, campaign commands, public evidence artifacts, and sanitized experiment and research activity run through PostgreSQL-backed routes.

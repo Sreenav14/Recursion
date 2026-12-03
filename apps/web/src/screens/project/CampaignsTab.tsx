@@ -47,10 +47,15 @@ export function CampaignsTab({ scope, durable = false, archived = false }: {
     enabled: durable,
   });
   const selectedProtocol = protocols.data?.items.find((item) => item.id === protocolId);
+  const semantic = selectedProtocol?.retrieval_operator === "semantic";
   const weights = candidateWeights.split(",").map((value) => value.trim());
   const bm25 = (weight: string): CandidateConfigInput => ({
     chunk_size: 512, chunk_overlap: 64, bm25_b: Number(weight), retrieval_mode: "bm25",
   });
+  const semanticCandidates: CandidateConfigInput[] = semantic ? [
+    { ...bm25("0.75"), retrieval_mode: "vector" },
+    { ...bm25(baselineWeight), retrieval_mode: "hybrid", rrf_k: 60 },
+  ] : [];
   const [localErrors, setLocalErrors] = useState<Record<string, string>>({});
   const [createError, setCreateError] = useState<unknown>(null);
 
@@ -67,7 +72,7 @@ export function CampaignsTab({ scope, durable = false, archived = false }: {
           budget_limit_micros: budgetMicros ?? 0,
           minimum_gain: selectedProtocol?.minimum_gain ?? gain,
           ...(durable ? { durable: { protocol_id: protocolId, baseline_config: bm25(baselineWeight),
-            candidates: weights.map(bm25), start_immediately: false } } : {}),
+            candidates: [...weights.map(bm25), ...semanticCandidates], start_immediately: false } } : {}),
       };
       const digest = await sha256Hex(new Blob([JSON.stringify(input)]));
       return action.run(`${actionKey}:${digest}`, (key) => client.createCampaign(scope, input, key));
@@ -95,9 +100,10 @@ export function CampaignsTab({ scope, durable = false, archived = false }: {
     if (durable) {
       const validWeight = (value: string) => !!value.trim() && Number(value) >= 0 && Number(value) <= 1;
       if (!selectedProtocol) errors.protocol = "Select a saved evaluation protocol.";
+      else if (selectedProtocol.available === false) errors.protocol = "The frozen local model is unavailable.";
       if (!validWeight(baselineWeight)) errors.baseline = "Enter a BM25 b between 0 and 1.";
       const candidates = weights.map(Number);
-      if (weights.length > candidateLimit || weights.some((weight) => !validWeight(weight))
+      if (weights.length + semanticCandidates.length > candidateLimit || weights.some((weight) => !validWeight(weight))
           || new Set(candidates).size !== weights.length || candidates.includes(Number(baselineWeight))) {
         errors.weights = "Enter distinct BM25 b values between 0 and 1, different from the baseline.";
       }
@@ -232,9 +238,11 @@ export function CampaignsTab({ scope, durable = false, archived = false }: {
             <Field label="Evaluation protocol" htmlFor="durable-protocol" error={errors.protocol}>
               <Select id="durable-protocol" value={protocolId} onChange={(event) => setProtocolId(event.target.value)}>
                 <option value="">Select a frozen protocol</option>
-                {protocols.data?.items.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+                {protocols.data?.items.map((item) => <option key={item.id} value={item.id}
+                  disabled={item.available === false}>{item.name}</option>)}
               </Select>
             </Field>
+            {semantic && <p className="text-sm text-muted">This protocol also tests a vector candidate and a hybrid candidate.</p>}
             <Field label="Baseline BM25 b" htmlFor="durable-baseline" error={errors.baseline}>
               <Input id="durable-baseline" inputMode="decimal" value={baselineWeight}
                 onChange={(event) => setBaselineWeight(event.target.value)} />

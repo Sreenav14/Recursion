@@ -58,11 +58,18 @@ class OpenSearchKnowledgeIndex:
                     raise
                 self._operator._request("GET", index)
         try:
-            self._operator._request("PUT", f"{index}/_doc/{finding}?version={revision}&version_type=external_gte"
+            self._operator._request("PUT", f"{index}/_doc/{finding}?version={revision}&version_type=external"
                                     "&refresh=wait_for", document)
         except OpenSearchError as error:
             if error.status != 409:
                 raise
+            current = self._operator._request("GET", f"{index}/_doc/{finding}")
+            version = current.get("_version")
+            if type(version) is int and (
+                version > revision or (version == revision and current.get("_source") == document)
+            ):
+                return
+            raise OpenSearchError("Finding projection revision conflicts with stored content.", status=409) from None
 
     def search_findings(self, scope, query, limit):
         index = self._findings_path(scope)

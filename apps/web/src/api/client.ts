@@ -11,6 +11,7 @@ import type {
   CampaignScope,
   CampaignView,
   CandidateConfigInput,
+  RetrievalConstraintInput,
   CandidateProposal,
   CorpusView,
   DatasetImportView,
@@ -40,6 +41,14 @@ import type {
 export type CampaignCommand = "freeze" | "start" | "pause" | "resume" | "cancel";
 
 const REQUEST_TIMEOUT_MS = 30_000;
+
+interface DurableProtocolChoice {
+  id: string;
+  name: string;
+  minimum_gain: number;
+  retrieval_operator?: "bm25" | "semantic";
+  available?: boolean;
+}
 
 function projectBase(scope: ProjectScope): string {
   return `/api/v1/workspaces/${encodeURIComponent(scope.workspaceId)}/projects/${encodeURIComponent(scope.projectId)}`;
@@ -76,7 +85,9 @@ export class ApiClient {
       response = await fetch(path, {
         ...init,
         headers,
-        signal: init.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: init.signal
+          ? AbortSignal.any([init.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
+          : AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
     } catch {
       throw networkProblem("Could not reach the API server. Check that it is running, then retry.");
@@ -184,8 +195,12 @@ export class ApiClient {
     });
   }
 
-  async campaignActivity<T>(scope: CampaignScope, kind: "agents" | "tasks" | "findings") {
-    return (await this.request<Page<T>>(`${campaignBase(scope)}/${kind}?limit=100`)).body.items;
+  async campaignActivity<T>(
+    scope: CampaignScope, kind: "agents" | "tasks" | "findings", cursor?: string, signal?: AbortSignal,
+  ): Promise<Page<T>> {
+    const search = new URLSearchParams({ limit: "100" });
+    if (cursor) search.set("cursor", cursor);
+    return (await this.request<Page<T>>(`${campaignBase(scope)}/${kind}?${search}`, { signal })).body;
   }
 
   async createCampaign(
@@ -202,8 +217,8 @@ export class ApiClient {
     ).body;
   }
 
-  async listDurableProtocols(scope: ProjectScope): Promise<{ items: { id: string; name: string; minimum_gain: number }[] }> {
-    return (await this.request<{ items: { id: string; name: string; minimum_gain: number }[] }>(
+  async listDurableProtocols(scope: ProjectScope): Promise<{ items: DurableProtocolChoice[] }> {
+    return (await this.request<{ items: DurableProtocolChoice[] }>(
       `${projectBase(scope)}/durable-protocols`)).body;
   }
 
@@ -310,11 +325,15 @@ export class ApiClient {
     return (await this.request<Page<ProtocolView>>(`${projectBase(scope)}/protocols?${query}`)).body;
   }
 
-  async createProtocol(scope: ProjectScope, name: string, datasetId: string, gain: number, key: string): Promise<ProtocolView> {
+  async createProtocol(
+    scope: ProjectScope, name: string, datasetId: string, gain: number, key: string,
+    options?: { operator: "bm25" | "semantic"; constraints: RetrievalConstraintInput },
+  ): Promise<ProtocolView> {
     return (await this.request<ProtocolView>(`${projectBase(scope)}/protocols`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "Idempotency-Key": key },
-      body: JSON.stringify({ name, dataset_version_id: datasetId, minimum_gain: gain }),
+      body: JSON.stringify({ name, dataset_version_id: datasetId, minimum_gain: gain,
+        ...(options ? { retrieval_operator: options.operator, constraints: options.constraints } : {}) }),
     })).body;
   }
 

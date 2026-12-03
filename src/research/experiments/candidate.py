@@ -6,12 +6,25 @@ from time import perf_counter
 from ..knowledge.embeddings import Embedder, cosine, require_semantic_dimension
 from ..knowledge.ingestion import chunk_spans, normalize_text
 from .config import CandidateConfig
+from .local_word_vectors import SEMANTIC_PROTOCOL_PREFIX
 from .opensearch import OpenSearchOperator
 from .retrieval import BM25Index
 
 
 class UnsupportedCandidate(ValueError):
     pass
+
+
+OPENSEARCH_BM25_PROTOCOL = "opensearch-bm25-v1"
+
+
+def require_protocol_ranker(protocol: str, backend: str, semantic_profile: str | None = None) -> str:
+    if protocol.startswith(SEMANTIC_PROTOCOL_PREFIX) and protocol == semantic_profile:
+        return protocol
+    expected = {OPENSEARCH_BM25_PROTOCOL: "opensearch-bm25", "bm25-v1": "local-bm25"}
+    if expected.get(protocol) != backend:
+        raise ValueError("The worker ranker does not match the frozen protocol.")
+    return backend
 
 
 class CandidateRanker:
@@ -83,18 +96,25 @@ class OpenSearchCandidateRanker:
 
     backend = "opensearch-bm25"
 
-    def __init__(self, operator: OpenSearchOperator):
+    def __init__(self, operator: OpenSearchOperator, *, embedding=None):
         self.operator = operator
+        self._embedding = embedding
+        if embedding is not None:
+            if getattr(embedding, "test_double", False) or not getattr(embedding, "local_only", False):
+                raise UnsupportedCandidate("Campaign vectors require a local-only embedding profile.")
+        self.semantic_profile = embedding.profile_id if embedding is not None else None
 
     def check_ready(self) -> None:
         self.operator.version()
 
     def validate(self, config: CandidateConfig) -> None:
-        if config.retrieval_mode != "bm25":
-            raise UnsupportedCandidate("OpenSearch campaign retrieval currently supports BM25.")
+        if config.retrieval_mode != "bm25" and self._embedding is None:
+            raise UnsupportedCandidate("Configure a local-only embedding profile for semantic campaigns.")
+        if config.retrieval_mode == "vector" and config.bm25_b != CandidateConfig().bm25_b:
+            raise UnsupportedCandidate("BM25 b is unused for vector retrieval.")
 
     def __call__(self, documents: Mapping[str, str], queries: Mapping[str, str],
-                 config: CandidateConfig) -> dict[str, list[str]]:
+                 config: CandidateConfig, *, query_times=None, query_errors=None) -> dict[str, list[str]]:
         self.validate(config)
 
         def chunks():
@@ -104,4 +124,10 @@ class OpenSearchCandidateRanker:
                                               chunk_overlap=config.chunk_overlap):
                     yield f"{document_index}-{start}", document_id, text[start:end]
 
-        return self.operator.rank_chunks(chunks(), queries, b=config.bm25_b, limit=config.top_k)
+        if config.retrieval_mode == "bm25":
+            return self.operator.rank_chunks(chunks(), queries, b=config.bm25_b, limit=config.top_k,
+                                             **({"query_times": query_times} if query_times is not None else {}),
+                                             **({"query_errors": query_errors} if query_errors is not None else {}))
+        return self.operator.rank_semantic_chunks(chunks(), queries, b=config.bm25_b, limit=config.top_k,
+                                                  embedding=self._embedding, rrf_k=config.rrf_k, query_times=query_times,
+                                                  query_errors=query_errors)

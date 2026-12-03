@@ -12,7 +12,9 @@ const files = {
 };
 const localAccess = process.env.RECURSION_LOCAL_SIGN_IN === "1";
 const secret = process.env.RECURSION_API_JWT_SECRET;
-if (localAccess && !secret) throw new Error("Configure the local API signing key.");
+if (localAccess && (!secret || Buffer.byteLength(secret.trim()) < 32)) {
+  throw new Error("Configure a local API signing key of at least 32 bytes.");
+}
 const localHosts = new Set(["127.0.0.1:5174", "localhost:5174"]);
 const localSessionTag = localAccess ? '<meta name="recursion-local-session" content="enabled">' : "";
 const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${localSessionTag}<title>Recursion</title><link rel="stylesheet" href="/app.css"></head><body><div id="root"></div><script type="module" src="/app.js"></script></body></html>`;
@@ -21,11 +23,17 @@ for (const [filename] of Object.values(files)) {
 }
 
 http.createServer((request, response) => {
+  response.setHeader("X-Content-Type-Options", "nosniff");
+  response.setHeader("Referrer-Policy", "no-referrer");
+  response.setHeader("X-Frame-Options", "DENY");
+  const host = request.headers.host;
+  if (!localHosts.has(host) || (request.headers.origin && request.headers.origin !== `http://${host}`)) {
+    return response.writeHead(403).end();
+  }
   const pathname = new URL(request.url, "http://localhost").pathname;
   if (pathname === "/_local/session") {
-    const host = request.headers.host;
     if (!localAccess || request.method !== "POST") return response.writeHead(404).end();
-    if (!localHosts.has(host) || request.headers.origin !== `http://${host}` ||
+    if (request.headers.origin !== `http://${host}` ||
         request.headers["x-recursion-local-session"] !== "1") {
       return response.writeHead(403).end();
     }

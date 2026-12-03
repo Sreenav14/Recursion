@@ -14,7 +14,7 @@ from botocore.exceptions import ClientError
 # ar-reports (campaign reports; migration 0001's bucket CHECK names it)
 # and ar-final-evidence (evaluator writes, trusted finalizer reads)
 # join the original M1/M2 three.
-BUCKETS = ("ar-sources", "ar-artifacts", "ar-benchmarks", "ar-reports", "ar-final-evidence")
+BUCKETS = ("ar-sources", "ar-artifacts", "ar-benchmarks", "ar-reports", "ar-final-evidence", "ar-holdout-queries")
 API_BUCKETS = ("ar-sources", "ar-artifacts", "ar-reports")
 API_POLICY = "recursion-api-objects"
 

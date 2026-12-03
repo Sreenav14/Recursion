@@ -54,12 +54,20 @@ export function ValidationNotebook({ experiments }: { experiments: ExperimentVie
 }
 
 function ExperimentDetails({ row }: { row: ExperimentView }) {
+  const sample = row.validation?.minimum_query_result;
+  const latency = row.validation?.p95_query_result;
+  const errors = row.validation?.query_error_result;
+  const cost = row.validation?.query_provider_cost_result;
   return (
     <dl className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-3">
       {[
         ["Recall@10", number(metric(row, "recall_at_10"))],
         ["MRR@10", number(metric(row, "mrr_at_10"))],
         ["Validation attempt", row.latest_validation_attempt?.status ?? "Pending"],
+        ...(sample ? [["Minimum queries", `${sample.observed} / ${sample.required} · ${sample.passed ? "Met" : "Ineligible"}`]] : []),
+        ...(latency ? [["p95 query latency", `${latency.observed_ms.toFixed(2)} / ${latency.maximum_ms} ms · ${latency.passed ? "Met" : "Ineligible"}`]] : []),
+        ...(errors ? [["Query errors", `${errors.failed_queries} failed · ${(errors.observed_rate * 100).toFixed(1)}% / ${(errors.maximum_rate * 100).toFixed(1)}%`]] : []),
+        ...(cost ? [["Query provider cost", `${cost.observed_micros} / ${cost.maximum_micros} USD micros`]] : []),
         ["Chunk size", row.config.chunk_size],
         ["Overlap", row.config.chunk_overlap],
         ["BM25 b", row.config.bm25_b],

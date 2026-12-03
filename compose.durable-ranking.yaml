@@ -1,5 +1,7 @@
 services:
   campaigns:
+    profiles: [durable]
+    command: [--durable, --workspace-id, "${RECURSION_WORKER_WORKSPACE_ID:-}", --project-id, "${RECURSION_WORKER_PROJECT_ID:-}"]
     build:
       args:
         INSTALL_DURABLE_RANKING: "1"
@@ -8,8 +10,45 @@ services:
         condition: service_healthy
       object-store:
         condition: service_healthy
+      storage-init:
+        condition: service_completed_successfully
     mem_limit: 512m
     environment:
       RECURSION_RANKING_DSN: ${RECURSION_RANKING_DSN:?Set the scoped ranking database login}
       RECURSION_RANKING_S3_ACCESS_KEY: ${RECURSION_RANKING_S3_ACCESS_KEY:?Set the scoped ranking storage identity}
       RECURSION_RANKING_S3_SECRET_KEY: ${RECURSION_RANKING_S3_SECRET_KEY:?Set the ranking storage secret}
+      RECURSION_RANKING_OPENSEARCH_URL: https://node-0.example.com:9200
+      RECURSION_RANKING_OPENSEARCH_USERNAME: recursion_campaign
+      RECURSION_RANKING_OPENSEARCH_PASSWORD: ${RECURSION_API_OPENSEARCH_PASSWORD:?Set the campaign search password}
+      RECURSION_RANKING_OPENSEARCH_CA_FILE: /run/recursion/opensearch-ca.pem
+    volumes:
+      - type: bind
+        source: ./.local/opensearch-ca.pem
+        target: /run/recursion/opensearch-ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
+  private-evaluator:
+    profiles: [durable]
+    command: [--worker, --workspace-id, "${RECURSION_WORKER_WORKSPACE_ID:-}", --project-id, "${RECURSION_WORKER_PROJECT_ID:-}"]
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
+    environment:
+      RECURSION_EVALUATOR_OPENSEARCH_URL: https://node-0.example.com:9200
+      RECURSION_EVALUATOR_OPENSEARCH_USERNAME: recursion_development_review
+      RECURSION_EVALUATOR_OPENSEARCH_PASSWORD: ${RECURSION_EVALUATOR_OPENSEARCH_PASSWORD:-}
+      RECURSION_EVALUATOR_OPENSEARCH_CA_FILE: /run/recursion/opensearch-ca.pem
+    volumes:
+      - type: bind
+        source: ./.local/opensearch-ca.pem
+        target: /run/recursion/opensearch-ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
+  private-import:
+    profiles: [durable]
+    command: [--serve, --workspace-id, "${RECURSION_WORKER_WORKSPACE_ID:-}", --project-id, "${RECURSION_WORKER_PROJECT_ID:-}"]
+  report-publisher:
+    profiles: [durable]
+    command: [--worker, --workspace-id, "${RECURSION_WORKER_WORKSPACE_ID:-}", --project-id, "${RECURSION_WORKER_PROJECT_ID:-}"]

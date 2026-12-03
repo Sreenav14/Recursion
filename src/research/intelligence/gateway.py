@@ -347,6 +347,20 @@ class GatewayRequest:
                 specialist_messages(self.task, self.baseline), SpecialistFinding, structured_output)
         return "".join(part["content"] for part in messages)
 
+    def operation_digest(self, route_id: str) -> str:
+        contract = ResearchPlan if self.kind == "plan" else SpecialistFinding
+        return fingerprint({
+            "version": 2,
+            "route": route_id,
+            "kind": self.kind,
+            "objective": self.objective,
+            "baseline": self.baseline.model_dump(mode="json") if self.baseline else None,
+            "task": self.task.model_dump(mode="json") if self.task else None,
+            "output_allowance": self.output_allowance,
+            "prompt": self.prompt_text(),
+            "schema": contract.model_json_schema(),
+        })
+
 
 @dataclass(frozen=True)
 class GatewayResult:
@@ -398,17 +412,13 @@ class ModelGateway:
 
     def invoke(self, route_id: str, request: GatewayRequest, *, scope: Scope,
                operation_key: str,
-               reserve_spend: Callable[[int, RateCard, datetime], None] | None = None) -> GatewayResult:
+               reserve_spend: Callable[[int, RateCard, datetime], None] | None = None,
+               admit_operation: Callable[[ModelRoute, RateCard, datetime, int, int], None] | None = None) -> GatewayResult:
+        if admit_operation is not None and reserve_spend is not None:
+            raise ValueError("Select one model admission path.")
         route = self._registry.get(route_id)
         op_key = (scope.workspace_id, scope.project_id, operation_key)
-        request_digest = fingerprint({
-            "route": route_id,
-            "kind": request.kind,
-            "objective": request.objective,
-            "baseline": request.baseline.model_dump(mode="json") if request.baseline else None,
-            "task": request.task.model_dump(mode="json") if request.task else None,
-            "max_output_tokens": request.max_output_tokens,
-        })
+        request_digest = request.operation_digest(route_id)
         with self._lock:
             existing = self._operations.get(op_key)
             if existing is not None and existing.request_digest != request_digest:
@@ -449,22 +459,26 @@ class ModelGateway:
 
             prompt = request.prompt_text(getattr(adapter, "structured_output", "schema"))
             estimated_tokens = estimate_tokens(prompt) + request.output_allowance
-            request_reservation = self._quota.reserve(route.provider, "requests", 1, now)
-            try:
-                token_reservation = self._quota.reserve(
-                    route.provider, "tokens", estimated_tokens, now)
-            except GatewayError:
-                self._quota.release(request_reservation)
-                raise
-            if reserve_spend is not None:
+            if admit_operation is not None:
+                estimate = UsageRecord(request.kind, route.model, estimate_tokens(prompt),
+                                       request.output_allowance, "estimate")
+                admit_operation(route, card, now, estimated_tokens, price_quote(card, route_id, estimate, at=now))
+            else:
+                request_reservation = self._quota.reserve(route.provider, "requests", 1, now)
                 try:
-                    estimate = UsageRecord(request.kind, route.model, estimate_tokens(prompt),
-                                           request.output_allowance, "estimate")
-                    reserve_spend(price_quote(card, route_id, estimate, at=now), card, now)
-                except BaseException:
-                    self._quota.release(token_reservation)
+                    token_reservation = self._quota.reserve(route.provider, "tokens", estimated_tokens, now)
+                except GatewayError:
                     self._quota.release(request_reservation)
                     raise
+                if reserve_spend is not None:
+                    try:
+                        estimate = UsageRecord(request.kind, route.model, estimate_tokens(prompt),
+                                               request.output_allowance, "estimate")
+                        reserve_spend(price_quote(card, route_id, estimate, at=now), card, now)
+                    except BaseException:
+                        self._quota.release(token_reservation)
+                        self._quota.release(request_reservation)
+                        raise
             operation = _Operation(status="dispatching", attempt_no=1, request_digest=request_digest)
             self._operations[op_key] = operation
 
@@ -485,8 +499,9 @@ class ModelGateway:
                 actual_tokens = usage.total_tokens
 
         with self._lock:
-            self._quota.settle(request_reservation, 1)
-            self._quota.settle(token_reservation, actual_tokens)
+            if admit_operation is None:
+                self._quota.settle(request_reservation, 1)
+                self._quota.settle(token_reservation, actual_tokens)
             operation.status = "uncertain"
 
             if route.charge_class == "verified_zero":

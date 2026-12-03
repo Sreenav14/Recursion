@@ -2,18 +2,38 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
+from math import isfinite
 from struct import pack, unpack
 from uuid import uuid4
-from zlib import compress, decompress
+from zlib import compress, decompressobj, error as CompressionError
 
-from ..kernel import fingerprint
-from .embeddings import EmbeddingError
+from ..intelligence.gateway_errors import GatewayError, QuotaExhausted
+from ..intelligence.postgres_quota import lock_request_token_windows
+from ..intelligence.provider_approval import require_verified_zero_rate
+from ..kernel import Scope, fingerprint
+from .embeddings import EmbeddingError, LiteLLMEmbedder, UnexpectedEmbeddingCharge
 
 
 class EmbeddingAdmissionError(EmbeddingError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
+
+
+def _cached_vectors(blob, count, dimension):
+    expected = count * dimension * 4
+    decoder = decompressobj()
+    try:
+        data = decoder.decompress(blob, expected + 1)
+    except CompressionError as error:
+        raise EmbeddingAdmissionError("embedding_cache_invalid", "Saved embedding data is invalid.") from error
+    if len(data) != expected or not decoder.eof or decoder.unused_data:
+        raise EmbeddingAdmissionError("embedding_cache_invalid", "Saved embedding data has the wrong shape.")
+    values = unpack(f"!{count * dimension}f", data)
+    if not all(isfinite(value) for value in values):
+        raise EmbeddingAdmissionError("embedding_cache_invalid", "Saved embedding data contains a non-finite value.")
+    return [values[offset:offset + dimension] for offset in range(0, len(values), dimension)]
 
 
 @dataclass(frozen=True)
@@ -42,11 +62,43 @@ class EmbeddingLimits:
         )))
 
 
+@dataclass(frozen=True)
+class ApprovedEmbeddingRoute:
+    scope: Scope
+    account: str
+    route_id: str
+    pricing_version: str
+    expires_at: datetime
+    data_policy_ref: str
+    eligibility_ref: str
+    response_model: str
+
+    @classmethod
+    def from_environment(cls, env):
+        def setting(name):
+            value = env[f"RECURSION_EMBEDDING_{name}"].strip()
+            if not value:
+                raise ValueError("Embedding approval settings must be nonempty.")
+            return value
+
+        expires = datetime.fromisoformat(setting("APPROVAL_EXPIRES_AT"))
+        if expires.utcoffset() is None:
+            raise ValueError("Embedding approval expiry must use an explicit timezone.")
+        return cls(Scope.parse(setting("APPROVED_WORKSPACE_ID"), setting("APPROVED_PROJECT_ID")),
+                   setting("ACCOUNT_ALIAS"), setting("ROUTE_ID"), setting("PRICING_VERSION"), expires,
+                   setting("DATA_POLICY_REF"), setting("ELIGIBILITY_REF"), setting("RESPONSE_MODEL"))
+
+
 class PostgresEmbeddingMeter:
-    def __init__(self, connect, embedder, limits: EmbeddingLimits):
+    def __init__(self, connect, embedder, limits: EmbeddingLimits, *, approval: ApprovedEmbeddingRoute | None = None):
         self._connect = connect
         self._embedder = embedder
         self._limits = limits
+        self._approval = approval
+        if approval is not None and (limits.input_micros_per_million != 0 or limits.budget_micros_per_day != 0):
+            raise ValueError("Hosted embeddings require zero price and a zero monetary budget.")
+        if approval is not None and embedder.response_model != approval.response_model:
+            raise ValueError("The embedding adapter must verify the approved response model.")
 
     @contextmanager
     def _operation(self, scope, key):
@@ -65,6 +117,11 @@ class PostgresEmbeddingMeter:
     def embed(self, scope, texts: list[str], *, build: str | None = None, record=None):
         if not texts:
             return []
+        approval = self._approval
+        if (approval is not None and approval.scope != scope) or (
+            approval is None and isinstance(self._embedder, LiteLLMEmbedder)
+        ):
+            raise EmbeddingAdmissionError("embedding_route_unapproved", "No hosted embedding approval covers this project.")
         ids = scope.workspace_id, scope.project_id
         key = fingerprint([build, texts]) if build else fingerprint(str(uuid4()))
         dimension = self._embedder.dimension
@@ -73,16 +130,19 @@ class PostgresEmbeddingMeter:
         with self._operation(scope, key) as connection:
             with connection.transaction(), self._cursor(connection, scope) as cursor:
                 cursor.execute("""
-                    SELECT settled_tokens, vectors FROM ar.embedding_operations
+                    SELECT settled_tokens, vectors, route FROM ar.embedding_operations
                     WHERE (workspace_id, project_id, operation_key) = (%s, %s, %s)
                 """, (*ids, key))
                 if row := cursor.fetchone():
+                    if len(row) > 2 and row[2] != self._embedder.route_fingerprint:
+                        raise EmbeddingAdmissionError("embedding_route_unapproved", "Saved embeddings use another profile.")
                     if row[0] is None or row[1] is None:
                         raise EmbeddingAdmissionError("embedding_outcome_uncertain",
                                                       "A previous embedding request needs reconciliation.")
-                    values = unpack(vector_format, decompress(row[1]))
-                    return [values[offset:offset + dimension] for offset in range(0, len(values), dimension)]
+                    return _cached_vectors(row[1], len(texts), dimension)
                 limits = self._limits
+                if approval is not None:
+                    rate, windows = self._admit(cursor, tokens_reserved)
                 cursor.execute("SELECT ar.reserve_embedding(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)", (
                     *ids, key, build, self._embedder.route_fingerprint, tokens_reserved, limits.charge(tokens_reserved),
                     limits.input_micros_per_million, limits.requests_per_day, limits.tokens_per_day,
@@ -91,8 +151,18 @@ class PostgresEmbeddingMeter:
                 if cursor.fetchone() != (True,):
                     raise EmbeddingAdmissionError("embedding_quota_exhausted",
                                                   "The configured embedding route reached a daily limit.")
+                if approval is not None:
+                    self._reserve_account(cursor, (*ids, key), rate, windows, tokens_reserved)
             try:
                 vectors, provider_tokens = self._embedder.embed_with_usage(texts)
+            except UnexpectedEmbeddingCharge:
+                if approval is not None:
+                    with connection.transaction(), self._cursor(connection, scope) as cursor:
+                        cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                                       (f"research-quota:{approval.account}",))
+                        self._suspend(cursor, approval.account, approval.route_id)
+                raise EmbeddingAdmissionError("embedding_outcome_uncertain",
+                                              "A charged embedding request needs reconciliation.") from None
             except EmbeddingError:
                 raise EmbeddingAdmissionError("embedding_outcome_uncertain",
                                               "The embedding request needs reconciliation.") from None
@@ -100,6 +170,8 @@ class PostgresEmbeddingMeter:
             source = "provider" if provider_tokens is not None else "reservation"
             cached = compress(pack(vector_format, *(value for vector in vectors for value in vector))) if build else None
             with connection.transaction(), self._cursor(connection, scope) as cursor:
+                if approval is not None:
+                    self._settle_account(cursor, (*ids, key), actual, require=True)
                 cursor.execute("SELECT ar.settle_embedding(%s, %s, %s, %s, %s, %s, %s, NULL)",
                                (*ids, key, actual, limits.charge(actual), source, cached))
                 if cursor.fetchone() != (True,):
@@ -114,8 +186,81 @@ class PostgresEmbeddingMeter:
             raise ValueError("Use confirmed nonnegative tokens and cost within the supported range.")
         with self._operation(scope, key) as connection:
             with connection.transaction(), self._cursor(connection, scope) as cursor:
+                receipt = self._settle_account(cursor, (scope.workspace_id, scope.project_id, key), tokens)
+                if receipt is not None and cost_micros:
+                    self._suspend(cursor, *receipt)
                 cursor.execute("SELECT ar.settle_embedding(%s, %s, %s, %s, %s, 'operator', NULL, %s)", (
                     scope.workspace_id, scope.project_id, key, tokens, cost_micros,
                     fingerprint([key, str(uuid4())]),
                 ))
-                return cursor.fetchone() == (True,)
+                settled = cursor.fetchone() == (True,)
+                if receipt is not None and not settled:
+                    raise EmbeddingAdmissionError("embedding_outcome_uncertain",
+                                                  "The project settlement could not be confirmed.")
+                return settled
+
+    def _admit(self, cursor, estimated_tokens):
+        approval = self._approval
+        try:
+            rate = require_verified_zero_rate(
+                cursor, account=approval.account, route=approval.route_id, model=self._embedder.model_version,
+                feature="embedding", pricing_version=approval.pricing_version, expires_at=approval.expires_at,
+                data_policy_ref=approval.data_policy_ref, eligibility_ref=approval.eligibility_ref,
+                approved_contract={"embedding_profile": self._embedder.route_fingerprint,
+                                   "embedding_workspace": str(approval.scope.workspace_id),
+                                   "embedding_project": str(approval.scope.project_id)},
+            )
+            return rate, lock_request_token_windows(cursor, approval.account, estimated_tokens)
+        except QuotaExhausted:
+            raise EmbeddingAdmissionError("embedding_quota_exhausted", "The provider account quota is exhausted.") from None
+        except GatewayError:
+            raise EmbeddingAdmissionError("embedding_route_unapproved",
+                                          "The embedding route or its quota has no active approval.") from None
+
+    def _reserve_account(self, cursor, identity, rate, windows, tokens):
+        approval = self._approval
+        cursor.execute("""
+            INSERT INTO ar.embedding_account_receipts (workspace_id, project_id, operation_key, account_alias,
+                route_id, rate_card_id, request_window, token_window, reserved_tokens)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """, (*identity, approval.account, approval.route_id, rate, windows[0][1], windows[1][1], tokens))
+        for _, window, units in windows:
+            cursor.execute("""
+                UPDATE ar.provider_quota_windows SET reserved_units = reserved_units + %s,
+                    version = version + 1, updated_at = clock_timestamp() WHERE id = %s
+            """, (units, window))
+
+    @staticmethod
+    def _settle_account(cursor, identity, tokens, *, require=False):
+        cursor.execute("""
+            SELECT account_alias, route_id, request_window, token_window, reserved_tokens, used_tokens
+            FROM ar.embedding_account_receipts WHERE (workspace_id, project_id, operation_key) = (%s, %s, %s)
+            FOR UPDATE
+        """, identity)
+        row = cursor.fetchone()
+        if row is None and not require:
+            return None
+        if row is None or row[5] is not None:
+            raise EmbeddingAdmissionError("embedding_outcome_uncertain", "The provider quota receipt is unavailable.")
+        account, route, request_window, token_window, reserved, _ = row
+        cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"research-quota:{account}",))
+        for window, previous, actual in ((request_window, 1, 1), (token_window, reserved, tokens)):
+            cursor.execute("""
+                UPDATE ar.provider_quota_windows SET reserved_units = reserved_units - %s,
+                    used_units = used_units + %s, version = version + 1, updated_at = clock_timestamp()
+                WHERE id = %s AND reserved_units >= %s
+            """, (previous, actual, window, previous))
+            if cursor.rowcount != 1:
+                raise EmbeddingAdmissionError("embedding_outcome_uncertain", "The provider quota counters changed.")
+        cursor.execute("""
+            UPDATE ar.embedding_account_receipts SET used_tokens = %s
+            WHERE (workspace_id, project_id, operation_key) = (%s, %s, %s)
+        """, (tokens, *identity))
+        return account, route
+
+    @staticmethod
+    def _suspend(cursor, account, route):
+        cursor.execute("""
+            INSERT INTO ar.provider_route_suspensions (provider_account_alias, route_id)
+            VALUES (%s, %s) ON CONFLICT DO NOTHING
+        """, (account, route))

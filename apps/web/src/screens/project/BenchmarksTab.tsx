@@ -29,6 +29,11 @@ export function BenchmarksTab({ scope, archived, durable = false }: { scope: Pro
   const [version, setVersion] = useState("");
   const [protocolName, setProtocolName] = useState("");
   const [gain, setGain] = useState("0.05");
+  const [minimumQueries, setMinimumQueries] = useState("");
+  const [maximumP95, setMaximumP95] = useState("");
+  const [maximumQueryErrors, setMaximumQueryErrors] = useState("");
+  const [maximumProviderCost, setMaximumProviderCost] = useState("");
+  const [operator, setOperator] = useState<"bm25" | "semantic">("bm25");
   const versions = useDatasetVersions(scope, dataset);
   const role = me.data?.workspace_roles?.[scope.workspaceId];
   const writable = !archived && (role === "owner" || role === "developer");
@@ -48,6 +53,10 @@ export function BenchmarksTab({ scope, archived, durable = false }: { scope: Pro
   }, [queryClient, readyImports, scope.workspaceId, scope.projectId]);
   const datasetName = existing ? datasets.data?.items.find((item) => item.id === existing)?.name ?? "" : name.trim();
   const minimumGain = Number(gain);
+  const queryFloor = durable && minimumQueries.trim() ? Number(minimumQueries) : undefined;
+  const p95Limit = durable && maximumP95.trim() ? Number(maximumP95) : undefined;
+  const errorLimit = durable && maximumQueryErrors.trim() ? Number(maximumQueryErrors) : undefined;
+  const costLimit = durable && maximumProviderCost.trim() ? Number(maximumProviderCost) : undefined;
   const selectedVersion = versions.data?.items.find((item) => item.id === version);
   const selectedCorpus = corpora.data?.items.find((item) => item.id === corpus);
 
@@ -75,8 +84,14 @@ export function BenchmarksTab({ scope, archived, durable = false }: { scope: Pro
   });
 
   const create = useMutation({
-    mutationFn: () => action.run(JSON.stringify(["protocol", ...scopeKey, protocolName.trim(), version, minimumGain]),
-      (key) => client.createProtocol(scope, protocolName.trim(), version, minimumGain, key)),
+    mutationFn: () => {
+      const options = durable ? { operator, constraints: {
+        minimum_queries: queryFloor, maximum_p95_query_ms: p95Limit,
+        maximum_query_error_rate: errorLimit, maximum_query_provider_cost_micros: costLimit,
+      } } : undefined;
+      return action.run(JSON.stringify(["protocol", ...scopeKey, protocolName.trim(), version, minimumGain, options]),
+        (key) => client.createProtocol(scope, protocolName.trim(), version, minimumGain, key, options));
+    },
     onSuccess: () => {
       setProtocolName("");
       return refreshAfterMutation(queryClient, ["protocols", ...scopeKey]);
@@ -85,6 +100,10 @@ export function BenchmarksTab({ scope, archived, durable = false }: { scope: Pro
   const error = corpora.error ?? datasets.error ?? protocols.error ?? versions.error ?? imports.error;
   const canImport = !!(file && corpus && classification && datasetName) && !upload.isPending;
   const canCreate = !!(selectedVersion && protocolName.trim() && gain.trim()) &&
+    (queryFloor === undefined || (Number.isInteger(queryFloor) && queryFloor >= 1 && queryFloor <= 10000)) &&
+    (p95Limit === undefined || (Number.isFinite(p95Limit) && p95Limit > 0 && p95Limit <= 120000)) &&
+    (errorLimit === undefined || (Number.isFinite(errorLimit) && errorLimit >= 0 && errorLimit <= 1)) &&
+    (costLimit === undefined || (Number.isInteger(costLimit) && costLimit >= 0 && costLimit <= 1e12)) &&
     Number.isFinite(minimumGain) && minimumGain >= 0 && minimumGain <= 1 && !create.isPending;
 
   return (
@@ -183,13 +202,43 @@ export function BenchmarksTab({ scope, archived, durable = false }: { scope: Pro
           <Field label="Minimum gain (0–1)" htmlFor="protocol-gain">
             <Input id="protocol-gain" inputMode="decimal" value={gain} onChange={(event) => setGain(event.target.value)} />
           </Field>
+          {durable && <Field label="Minimum queries per evaluation (optional)" htmlFor="protocol-minimum-queries">
+            <Input id="protocol-minimum-queries" type="number" min={1} max={10000} step={1}
+              value={minimumQueries} onChange={(event) => setMinimumQueries(event.target.value)} />
+          </Field>}
+          {durable && <Field label="Retrieval operator" htmlFor="protocol-retrieval"
+            hint="Semantic evaluation requires a verified local model on the ranking and evaluator workers.">
+            <Select id="protocol-retrieval" value={operator}
+              onChange={(event) => setOperator(event.target.value === "semantic" ? "semantic" : "bm25")}>
+              <option value="bm25">BM25</option><option value="semantic">Local vector and hybrid</option>
+            </Select>
+          </Field>}
+          {durable && <Field label="Maximum p95 query latency in ms (optional)" htmlFor="protocol-p95">
+            <Input id="protocol-p95" type="number" min={0.001} max={120000} step="any"
+              value={maximumP95} onChange={(event) => setMaximumP95(event.target.value)} />
+          </Field>}
+          {durable && <Field label="Maximum query error rate (optional)" htmlFor="protocol-error-rate"
+            hint="Enter a fraction between 0 and 1. A value of 0 requires every query to succeed.">
+            <Input id="protocol-error-rate" type="number" min={0} max={1} step="any"
+              value={maximumQueryErrors} onChange={(event) => setMaximumQueryErrors(event.target.value)} />
+          </Field>}
+          {durable && <Field label="Maximum query provider cost in USD micros (optional)" htmlFor="protocol-query-cost"
+            hint="Applies to provider fees for query serving. Local ranking has zero provider fees.">
+            <Input id="protocol-query-cost" type="number" min={0} max={1e12} step={1}
+              value={maximumProviderCost} onChange={(event) => setMaximumProviderCost(event.target.value)} />
+          </Field>}
           <div><Button type="submit" variant="primary" disabled={!canCreate}>{create.isPending ? "Saving…" : "Save protocol"}</Button></div>
           {create.isError && <ProblemNotice error={create.error} />}
           {create.isSuccess && <p role="status" className="text-sm text-positive">Protocol saved and available in campaign setup.</p>}
         </form>}
         {writable && !selectedVersion && <p className="text-sm text-muted">Choose a dataset version to create a protocol.</p>}
         <ul className="grid gap-1 text-sm">
-          {protocols.data?.items.map((row) => <li key={row.id}>{row.name} · Recall@10 · minimum gain {row.minimum_gain}</li>)}
+          {protocols.data?.items.map((row) => <li key={row.id}>{row.name} · Recall@10 · minimum gain {row.minimum_gain}
+            {row.constraints?.minimum_queries != null && ` · minimum ${row.constraints.minimum_queries} queries`}
+            {row.constraints?.maximum_p95_query_ms != null && ` · p95 ≤ ${row.constraints.maximum_p95_query_ms} ms`}
+            {row.constraints?.maximum_query_error_rate != null && ` · max error rate ${row.constraints.maximum_query_error_rate}`}
+            {row.constraints?.maximum_query_provider_cost_micros != null &&
+              ` · max provider cost ${row.constraints.maximum_query_provider_cost_micros} micros`}</li>)}
         </ul>
       </section>
     </div>

@@ -18,6 +18,8 @@ const stopReasons: Record<string, string> = {
   campaign_budget_exhausted: "The campaign has no budget for the next model request.",
   research_plan_rejected: "The proposed plan did not meet the research policy.",
   campaign_cancelled: "The campaign was cancelled.",
+  quota_unconfigured: "Research is paused until an operator configures a quota window.",
+  quota_exhausted: "Research is waiting for the next quota window.",
 };
 
 export function DurableDraftReview({ scope, writable, draft }: { scope: CampaignScope; writable: boolean; draft: boolean }) {
@@ -84,10 +86,14 @@ export function DurableDraftReview({ scope, writable, draft }: { scope: Campaign
       {latest?.status === "queued" && <p role="status" className="text-sm text-muted">Waiting for the evaluator.</p>}
       {latest?.status === "failed" && <p role="status" className="text-sm text-muted">The development review failed.</p>}
       {run && <div className="grid gap-1 text-sm">
-        <p role="status">{run.status === "running"
-          ? `Research in progress. ${run.rounds_completed} of ${run.max_rounds} rounds completed.`
+        <p role="status">{run.next_eligible_at && run.status === "running"
+          ? `Research can retry after ${new Date(run.next_eligible_at).toLocaleString()}.`
+          : run.status === "running"
+            ? `Research in progress. ${run.rounds_completed} of ${run.max_rounds} rounds completed.`
           : run.status === "paused" ? "Research paused."
             : stopReasons[run.stop_reason ?? ""] ?? "The research run ended."}</p>
+        {run.status === "paused" && run.stop_reason && stopReasons[run.stop_reason] &&
+          <p>{stopReasons[run.stop_reason]}</p>}
         {run.results.map(round => <details key={round.round}>
           <summary>Round {round.round} · {round.added_candidates} candidates added</summary>
           <ul className="mt-1 list-disc pl-5">

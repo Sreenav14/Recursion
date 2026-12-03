@@ -92,3 +92,35 @@ class PostgresQuotaWindows:
                 WHERE scope_key = %s AND dimension = %s AND window_end > %s AND window_start < %s
                     AND (cooldown_until IS NULL OR cooldown_until < %s)
             """, (until, scope_key, dimension, now, until, until))
+
+
+def lock_request_token_windows(cursor, account, estimated_tokens):
+    windows = []
+    for dimension, units in (("requests", 1), ("tokens", estimated_tokens)):
+        cursor.execute("""
+            SELECT id, limit_units, reserved_units, used_units, window_end, cooldown_until, clock_timestamp()
+            FROM ar.provider_quota_windows WHERE scope_key = %s AND dimension = %s
+                AND window_start <= clock_timestamp() AND window_end > clock_timestamp()
+            ORDER BY window_start, id LIMIT 2 FOR UPDATE
+        """, (account, dimension))
+        current = cursor.fetchall()
+        if not current:
+            cursor.execute("""
+                SELECT min(window_start) FROM ar.provider_quota_windows WHERE scope_key = %s AND dimension = %s
+                    AND window_start > clock_timestamp() AND limit_units IS NOT NULL
+            """, (account, dimension))
+            next_window = cursor.fetchone()[0]
+            if next_window is not None:
+                raise QuotaExhausted("Wait for the next configured quota window.",
+                                     scope_key=account, dimension=dimension, next_eligible_at=next_window)
+        if len(current) != 1 or current[0][1] is None:
+            raise UnknownQuotaLimit("A unique configured provider quota window is required.")
+        ident, limit, reserved, used, end, cooldown, now = current[0]
+        blocked = [end] if used + reserved + units > limit else []
+        if cooldown is not None and cooldown > now:
+            blocked.append(cooldown)
+        if blocked:
+            raise QuotaExhausted("The provider quota is exhausted.", scope_key=account, dimension=dimension,
+                                 next_eligible_at=max(blocked))
+        windows.append((dimension, ident, units))
+    return windows

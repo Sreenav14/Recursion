@@ -3,6 +3,8 @@
 import json
 from uuid import uuid4
 
+from ..experiments.candidate import OPENSEARCH_BM25_PROTOCOL
+from ..experiments.local_word_vectors import SEMANTIC_PROTOCOL_PREFIX
 from ..kernel import Problem, fingerprint
 from .contracts import (
     ArtifactView, CorpusDocumentView, CorpusView, DatasetImportView, DatasetVersionView,
@@ -26,8 +28,9 @@ _SOURCE_VERSIONS = """
 
 
 class PostgresContentCatalog:
-    def __init__(self, authorize):
+    def __init__(self, authorize, *, semantic_profile=None):
         self._authorize = authorize
+        self.semantic_profile = semantic_profile
 
     @staticmethod
     def _scope(scope):
@@ -187,31 +190,46 @@ class PostgresContentCatalog:
             cursor.execute("""
                 WITH selected AS (
                     SELECT p.workspace_id, p.project_id, p.id, p.name, p.dataset_version_id,
-                        v.corpus_version_id, p.minimum_gain
+                        v.corpus_version_id, p.minimum_gain, p.constraints, p.operator_version
                     FROM ar.evaluation_protocols p
                     JOIN ar.dataset_versions v ON (v.workspace_id, v.project_id, v.id) =
                         (p.workspace_id, p.project_id, p.dataset_version_id)
                     WHERE (p.workspace_id, p.project_id) = (%s, %s) AND v.status = 'frozen'
                         AND p.primary_metric = 'recall_at_10' AND p.direction = 'maximize'
-                        AND p.reporting_cutoff = 10 AND p.constraints = '{}'::jsonb
+                        AND p.reporting_cutoff = 10 AND ar.supports_retrieval_constraints(p.constraints)
                         AND (%s::uuid IS NULL OR p.id = %s) AND (%s::uuid IS NULL OR p.id >= %s)
                     ORDER BY p.id LIMIT %s
                 )
-                SELECT p.id, p.name, p.dataset_version_id, p.corpus_version_id, p.minimum_gain,
+                SELECT p.id, p.name, p.dataset_version_id, p.corpus_version_id, p.minimum_gain, p.constraints,
+                       p.operator_version,
                        jsonb_agg(jsonb_build_array(s.split, s.query_count, s.split_sha256) ORDER BY s.split)
                 FROM selected p
                 JOIN ar.benchmark_splits s ON (s.workspace_id, s.project_id, s.dataset_version_id) =
                     (p.workspace_id, p.project_id, p.dataset_version_id)
-                GROUP BY p.id, p.name, p.dataset_version_id, p.corpus_version_id, p.minimum_gain
+                GROUP BY p.id, p.name, p.dataset_version_id, p.corpus_version_id, p.minimum_gain, p.constraints,
+                         p.operator_version
                 ORDER BY p.id
             """, (*self._scope(scope), protocol_id, protocol_id, after, after, limit))
             return [ProtocolView(id=ident, name=name, dataset_version_id=dataset, corpus_version_id=corpus,
-                                 minimum_gain=gain, splits=self._splits(splits), verification_status="frozen")
-                    for ident, name, dataset, corpus, gain, splits in cursor.fetchall()]
+                                 minimum_gain=gain, constraints=constraints, splits=self._splits(splits),
+                                 retrieval_operator="semantic" if operator.startswith(SEMANTIC_PROTOCOL_PREFIX) else "bm25",
+                                 verification_status="frozen")
+                    for ident, name, dataset, corpus, gain, constraints, operator, splits in cursor.fetchall()]
 
     def create_protocol(self, scope, who, body, key):
-        request_digest = fingerprint(body.model_dump(mode="json"))
-        operator = "opensearch-bm25-v1"
+        constraints = body.constraints.model_dump(mode="json", exclude_none=True)
+        effective = body.model_dump(mode="json", exclude={"constraints", "retrieval_operator"})
+        if constraints:
+            effective["constraints"] = constraints
+        request_digest = fingerprint(effective)
+        operator = OPENSEARCH_BM25_PROTOCOL
+        if body.retrieval_operator == "semantic":
+            if self.semantic_profile is None:
+                raise Problem(422, "SEMANTIC_OPERATOR_UNAVAILABLE", "Validation Failed",
+                              "Configure a verified local retrieval model before pinning a semantic protocol.")
+            operator = self.semantic_profile
+            effective["retrieval_operator"] = operator
+            request_digest = fingerprint(effective)
         evaluator = "eval-v1"
         digest = fingerprint([request_digest, operator, evaluator, "recall_at_10", 10])
 
@@ -227,11 +245,11 @@ class PostgresContentCatalog:
             cursor.execute("""
                 INSERT INTO ar.evaluation_protocols
                     (workspace_id, project_id, dataset_version_id, name, operator_version, evaluator_version,
-                     primary_metric, direction, reporting_cutoff, minimum_gain, measurement_policy, protocol_sha256)
-                VALUES (%s, %s, %s, %s, %s, %s, 'recall_at_10', 'maximize', 10, %s, %s::jsonb, %s)
+                     primary_metric, direction, reporting_cutoff, minimum_gain, measurement_policy, protocol_sha256, constraints)
+                VALUES (%s, %s, %s, %s, %s, %s, 'recall_at_10', 'maximize', 10, %s, %s::jsonb, %s, %s::jsonb)
                 ON CONFLICT (workspace_id, project_id, protocol_sha256) DO NOTHING
             """, (*self._scope(scope), body.dataset_version_id, body.name, operator, evaluator, body.minimum_gain,
-                  json.dumps({"name": body.measurement_policy}), digest))
+                  json.dumps({"name": body.measurement_policy}), digest, json.dumps(constraints)))
             cursor.execute("""
                 SELECT id FROM ar.evaluation_protocols
                 WHERE (workspace_id, project_id, protocol_sha256) = (%s, %s, %s)

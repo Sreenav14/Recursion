@@ -287,6 +287,33 @@ class InvocationTests(unittest.TestCase):
         self.assertEqual(outcome.cost_micros, 0)  # verified-zero route, zero card
         self.assertEqual(outcome.attempt_no, 1)
 
+    def test_operation_admission_replaces_aggregate_reservation_and_precedes_dispatch(self):
+        route = make_route()
+        adapter = CountingAdapter()
+        gateway = self._gateway(route, adapter)
+        calls = []
+
+        def admit(actual_route, card, now, tokens, quote):
+            self.assertEqual(adapter.calls, 0)
+            self.assertIs(actual_route, route)
+            self.assertEqual((card.version, quote), (CARD_VERSION, 0))
+            self.assertGreater(tokens, PLAN.output_allowance)
+            calls.append(tokens)
+            if len(calls) == 1:
+                raise UnknownQuotaLimit("missing durable token window")
+
+        for method in ("reserve", "settle"):
+            def unexpected(*args, **kwargs):
+                self.fail("Durable gateway called aggregate quota accounting.")
+            setattr(gateway._quota, method, unexpected)
+
+        with self.assertRaises(UnknownQuotaLimit):
+            gateway.invoke(route.route_id, PLAN, scope=SCOPE, operation_key="operation", admit_operation=admit)
+        self.assertEqual(adapter.calls, 0)
+        result = gateway.invoke(route.route_id, PLAN, scope=SCOPE, operation_key="operation", admit_operation=admit)
+        self.assertEqual(result.cost_micros, 0)
+        self.assertEqual(adapter.calls, 1)
+
     def test_specialist_invocation_through_gateway(self):
         route = make_route("fake-specialist", feature="specialist")
         adapter = CountingAdapter()

@@ -154,14 +154,20 @@ def _study_embedder(args):
     import psycopg
 
     from .kernel import Scope
-    from .knowledge.embedding_usage import EmbeddingLimits, PostgresEmbeddingMeter
+    from .knowledge.embedding_usage import ApprovedEmbeddingRoute, EmbeddingLimits, PostgresEmbeddingMeter
     from .knowledge.embeddings import LiteLLMEmbedder
 
     scope = Scope.parse(args.workspace_id, args.project_id)
+    if os.environ.get("RECURSION_ENABLE_HOSTED_EMBEDDINGS") != "1":
+        raise ValueError("Hosted embeddings require explicit enablement and a verified scoped route.")
     try:
+        approval = ApprovedEmbeddingRoute.from_environment(os.environ)
+        if approval.scope != scope:
+            raise ValueError("The embedding approval is for a different project.")
         embedder = LiteLLMEmbedder(os.environ["RECURSION_EMBEDDING_MODEL"],
                                   api_key=os.environ.get("RECURSION_EMBEDDING_API_KEY") or None,
-                                  api_base=os.environ.get("RECURSION_EMBEDDING_API_BASE") or None)
+                                  api_base=os.environ.get("RECURSION_EMBEDDING_API_BASE") or None,
+                                  response_model=approval.response_model)
         limits = EmbeddingLimits.from_environment(os.environ)
         dsn = os.environ["RECURSION_KNOWLEDGE_DSN"]
     except KeyError:
@@ -181,7 +187,7 @@ def _study_embedder(args):
             raise
         return connection
 
-    meter = PostgresEmbeddingMeter(connect, embedder, limits)
+    meter = PostgresEmbeddingMeter(connect, embedder, limits, approval=approval)
 
     class StudyEmbedder:
         model_version = embedder.model_version

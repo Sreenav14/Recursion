@@ -50,7 +50,7 @@ def _projection(cursor, identity):
         LEFT JOIN ar.finalizations f ON (f.workspace_id, f.project_id, f.campaign_id) =
                                         (c.workspace_id, c.project_id, c.id)
         WHERE (c.workspace_id, c.project_id, c.id) = (%s, %s, %s)
-          AND c.status IN ('running', 'finalizing') AND p.constraints = '{}'::jsonb
+          AND c.status IN ('running', 'finalizing') AND ar.supports_retrieval_constraints(p.constraints)
     """, identity)
     row = cursor.fetchone()
     if row is None:
@@ -63,17 +63,17 @@ def _projection(cursor, identity):
         return None
     cursor.execute("""
         SELECT base.configuration, candidate.configuration
-        FROM ar.experiments base JOIN ar.experiments candidate
+        FROM ar.experiments base LEFT JOIN ar.experiments candidate
           ON (candidate.workspace_id, candidate.project_id, candidate.campaign_id) =
              (base.workspace_id, base.project_id, base.campaign_id)
-        WHERE (base.workspace_id, base.project_id, base.campaign_id, base.id, candidate.id) =
-              (%s, %s, %s, %s, %s)
-    """, (*identity, decision.baseline, decision.candidate))
+          AND candidate.id = %s
+        WHERE (base.workspace_id, base.project_id, base.campaign_id, base.id) = (%s, %s, %s, %s)
+    """, (decision.candidate, *identity, decision.baseline))
     configs = cursor.fetchone()
     return (
         (finalization, revision, protocol, dataset, float(gain), spent,
          decision.baseline_recall, decision.candidate_recall, *configs),
-        "inconclusive" if status == "finalizing" else "validation", status,
+        "inconclusive" if status == "finalizing" or decision.inconclusive else "validation", status,
     )
 
 
@@ -99,10 +99,20 @@ def publish_confirmed_report(connect, s3, *, scope, campaign_id: UUID):
             WHERE (dataset.workspace_id, dataset.project_id, dataset.id) = (%s, %s, %s)
         """, (*identity[:2], dataset))
         source_versions = dict((str(source), version) for source, version in cursor.fetchall())
-    if not source_versions or any(value is None or not 0 <= value <= 1 for value in (base_recall, candidate_recall)):
+        cursor.execute("""
+            SELECT DISTINCT provider FROM ar.experiment_attempts
+            WHERE (workspace_id, project_id, campaign_id) = (%s, %s, %s)
+              AND purpose = %s AND status = 'succeeded' ORDER BY provider LIMIT 2
+        """, (*identity, "confirmation" if stage == "confirmation" else "validation"))
+        providers = cursor.fetchall()
+        retrieval_backend = providers[0][0] if len(providers) == 1 else None
+    if (not source_versions or (base_recall is None and stage != "inconclusive")
+            or (base_recall is not None and not 0 <= base_recall <= 1)
+            or candidate_recall is None and (stage == "confirmation" or candidate is not None)
+            or candidate_recall is not None and (candidate is None or not 0 <= candidate_recall <= 1)):
         raise ValueError("The confirmation summary has invalid scores or corpus references.")
     baseline_config = CandidateConfig.model_validate(baseline)
-    candidate_config = CandidateConfig.model_validate(candidate)
+    candidate_config = CandidateConfig.model_validate(candidate) if candidate is not None else None
     confirmed = stage == "confirmation"
     improved = confirmed and Decimal(str(candidate_recall)) > Decimal(str(base_recall)) + Decimal(str(gain))
     outcome = ("verified_improvement" if improved else
@@ -118,8 +128,9 @@ def publish_confirmed_report(connect, s3, *, scope, campaign_id: UUID):
         winner_holdout_recall_at_10=candidate_recall if confirmed else None,
         baseline_validation_recall_at_10=base_recall if not confirmed else None,
         winner_validation_recall_at_10=candidate_recall if not confirmed else None,
-        winner_config=candidate_config.model_dump(mode="json"), verification_status="independently_evaluated",
-        revision=revision + 1, reproducibility=manifest)
+        winner_config=candidate_config.model_dump(mode="json") if candidate_config else None,
+        verification_status="independently_evaluated",
+        revision=revision + 1, reproducibility=manifest, retrieval_backend=retrieval_backend)
     staged = []
     for kind, body in (("report", report.model_dump_json()), ("report_manifest", manifest.model_dump_json())):
         content = body.encode()

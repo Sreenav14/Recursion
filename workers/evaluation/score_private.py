@@ -20,6 +20,9 @@ from research.evaluation.holdout_reservation import reserve_pending_holdouts
 from research.evaluation.private_confirmation import confirm_private_campaign
 from research.evaluation.private_validation import score_private_validation
 from research.evaluation.registered_validation import score_pending_validation
+from research.experiments.candidate import OpenSearchCandidateRanker
+from research.experiments.local_word_vectors import load_local_word_vectors
+from research.experiments.opensearch import OpenSearchOperator
 from research.kernel import Scope
 
 MAX_RANKINGS_BYTES = 8 * 1024 * 1024
@@ -76,6 +79,15 @@ def main() -> None:
                     config=Config(signature_version="s3v4", s3={"addressing_style": "path"},
                                   connect_timeout=5, read_timeout=20),
                 ) if source_key else None
+                development_ranker = None
+                if source_s3 is not None:
+                    development_ranker = OpenSearchCandidateRanker(OpenSearchOperator(
+                        os.environ["RECURSION_EVALUATOR_OPENSEARCH_URL"],
+                        os.environ["RECURSION_EVALUATOR_OPENSEARCH_USERNAME"],
+                        os.environ["RECURSION_EVALUATOR_OPENSEARCH_PASSWORD"],
+                        ca_file=os.environ.get("RECURSION_EVALUATOR_OPENSEARCH_CA_FILE") or None,
+                        development_review=True,
+                    ), embedding=load_local_word_vectors(os.environ))
                 while True:
                     reserved = reserve_pending_holdouts(connection, s3, scope=scope)
                     confirmed = work_confirmation(connection, s3, scope=scope, worker_id=worker_id)
@@ -83,7 +95,8 @@ def main() -> None:
                     reviewed = False
                     if source_s3 is not None:
                         try:
-                            reviewed = work_development_review(connection, s3, source_s3, scope)
+                            reviewed = work_development_review(connection, s3, source_s3, scope,
+                                                               ranker=development_ranker)
                         except psycopg.OperationalError:
                             raise
                         except Exception as error:

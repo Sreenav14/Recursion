@@ -1,5 +1,15 @@
 # Recursion implementation plan
 
+## Pre-live code gate
+
+The December 2 remediation work order applies to the current V1 checkout. The gate is **NOT_READY_FOR_LIVE_VALIDATION**. The [ticket ledger](docs/audit/pre-live/04_remediation_matrix.tsv) records implemented and pending work. Continue in dependency order.
+
+1. Resolve the locked frontend build, finish durable startup/worker assignments, and close the draft and operation-replay contracts in `workers/api/main.py`, `compose.durable-ranking.yaml` and `src/research/api/durable_reports.py`.
+2. Verify the holdout release policy against dedicated MinIO identities and exercise official sample-count, p95, error-rate and query provider-fee constraints under recorded conditions. Complete recovery and lease coverage for other workers.
+3. Exercise shared chat and hosted embedding receipts through each crash boundary and reconciliation case. Keep hosted embeddings disabled until route eligibility, project data approval and real accounting are authorized and checked.
+4. Use the prepared digest-pinned local model artifact to verify the registered vector/hybrid path end to end. Finish durable evidence tools, replay limits and the frontend issue list.
+5. Close the exhaustive source, schema and API review and re-run the offline suites. The [live sequence](docs/audit/pre-live/10_live_pending.md) is reserved for separately authorized execution after the code gate passes.
+
 The [integration and orchestration remediation plan](docs/architecture/Integration_and_Orchestration_Remediation_Plan.md) governs the current local V1 work. Earlier entries below describe implementation history.
 
 1. Apply migration `0027_public_artifacts` on empty and existing disposable databases. Verify import replay, SQL pagination, public artifact round trips, membership changes and cross-project denial.

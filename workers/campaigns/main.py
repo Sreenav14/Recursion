@@ -25,7 +25,8 @@ def main():
     import psycopg
     from botocore.config import Config
 
-    from research.experiments.candidate import CandidateRanker, OpenSearchCandidateRanker
+    from research.experiments.candidate import OpenSearchCandidateRanker
+    from research.experiments.local_word_vectors import load_local_word_vectors
     from research.experiments.opensearch import OpenSearchOperator
     from research.kernel import Scope
     from research.persistence.validation_ranking import work_validation_ranking
@@ -33,6 +34,9 @@ def main():
 
     scope = Scope.parse(args.workspace_id, args.project_id)
     dsn = os.environ["RECURSION_RANKING_DSN"]
+    endpoint = os.environ.get("RECURSION_RANKING_OPENSEARCH_URL")
+    if not endpoint:
+        parser.error("Configure the scoped OpenSearch operator before starting the durable ranking worker.")
     s3 = boto3.client(
         "s3", endpoint_url="http://object-store:9000", region_name="us-east-1",
         aws_access_key_id=os.environ["RECURSION_RANKING_S3_ACCESS_KEY"],
@@ -40,15 +44,15 @@ def main():
         config=Config(signature_version="s3v4", s3={"addressing_style": "path"},
                       connect_timeout=5, read_timeout=20),
     )
-    ranker = CandidateRanker()
-    if endpoint := os.environ.get("RECURSION_RANKING_OPENSEARCH_URL"):
-        ranker = OpenSearchCandidateRanker(OpenSearchOperator(
-            endpoint, os.environ["RECURSION_RANKING_OPENSEARCH_USERNAME"],
-            os.environ["RECURSION_RANKING_OPENSEARCH_PASSWORD"],
-            ca_file=os.environ.get("RECURSION_RANKING_OPENSEARCH_CA_FILE") or None))
+    ranker = OpenSearchCandidateRanker(OpenSearchOperator(
+        endpoint, os.environ["RECURSION_RANKING_OPENSEARCH_USERNAME"],
+        os.environ["RECURSION_RANKING_OPENSEARCH_PASSWORD"],
+        ca_file=os.environ.get("RECURSION_RANKING_OPENSEARCH_CA_FILE") or None),
+        embedding=load_local_word_vectors(os.environ))
 
     def connect():
-        connection = psycopg.connect(dsn, autocommit=True, connect_timeout=10)
+        connection = psycopg.connect(dsn, autocommit=True, connect_timeout=10,
+                                     options="-c statement_timeout=20000 -c lock_timeout=5000")
         try:
             if connection.execute("""
                 SELECT rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication

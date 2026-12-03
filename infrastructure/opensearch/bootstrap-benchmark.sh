@@ -13,8 +13,9 @@ security_api() {
 case "${1:-benchmark}" in
     benchmark) role=recursion_benchmark; patterns='"ar-cand-smoke-*"' ;;
     campaign) role=recursion_campaign; patterns='"ar-cand-campaign-*"' ;;
+    development-review) role=recursion_development_review; patterns='"ar-cand-development-*"' ;;
     knowledge) role=recursion_knowledge; patterns='"ar-knowledge-*", "ar-memory-*"' ;;
-    *) echo 'Expected benchmark, campaign or knowledge' >&2; exit 1 ;;
+    *) echo 'Expected benchmark, campaign, development-review or knowledge' >&2; exit 1 ;;
 esac
 security_api "roles/$role" "{
   \"cluster_permissions\": [\"cluster:monitor/main\", \"indices:data/write/bulk\"],

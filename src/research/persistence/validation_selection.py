@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from decimal import Decimal
+from math import isfinite
 from uuid import UUID, uuid5
 
 from ..knowledge.durable_findings import enqueue_finding
@@ -11,29 +12,43 @@ from .campaigns import PostgresCampaignCommands
 @dataclass(frozen=True)
 class ValidationDecision:
     baseline: UUID
-    candidate: UUID
-    baseline_recall: float
-    candidate_recall: float
+    candidate: UUID | None
+    baseline_recall: float | None
+    candidate_recall: float | None
     improved: bool
+    inconclusive: bool = False
 
 
 def choose_candidate(rows, minimum_gain) -> ValidationDecision | None:
-    """Rank eligible candidates by recall and use experiment ID to break ties."""
-    if any(row[2] is None for row in rows):
-        return None
+    """Rank eligible candidates by recall, reciprocal rank, then experiment ID."""
     baselines = [row for row in rows if row[1] == "baseline"]
-    candidates = [row for row in rows if row[1] == "candidate" and row[3]]
-    if len(baselines) != 1 or not baselines[0][3] or not candidates:
+    if len(baselines) != 1:
         return None
     baseline = baselines[0]
-    candidate = min(candidates, key=lambda row: (-row[2], str(row[0])))
+    terminal_failure = any(len(row) > 5 and row[5] == "failed" for row in rows)
+    if any(row[2] is None and row[3] is None and (len(row) <= 5 or row[5] != "failed") for row in rows):
+        return None
+    def valid_ratio(value):
+        return value is not None and isfinite(value) and 0 <= value <= 1
+
+    malformed = any(not valid_ratio(row[2]) or (
+        len(row) > 4 and row[4] is not None and not valid_ratio(row[4])
+    ) for row in rows)
+    if terminal_failure or not baseline[3] or malformed:
+        return ValidationDecision(baseline[0], None, float(baseline[2]) if valid_ratio(baseline[2]) else None,
+                                  None, False, inconclusive=True)
+    candidates = [row for row in rows if row[1] == "candidate" and row[3]]
+    if not candidates:
+        return ValidationDecision(baseline[0], None, float(baseline[2]), None, False)
+    candidate = min(candidates, key=lambda row: (
+        -row[2], -(row[4] if len(row) > 4 and row[4] is not None else 0), str(row[0])))
     improved = Decimal(str(candidate[2])) > Decimal(str(baseline[2])) + Decimal(str(minimum_gain))
     return ValidationDecision(baseline[0], candidate[0], float(baseline[2]), float(candidate[2]), improved)
 
 
 def validation_scores(cursor, scope_ids, campaign_id):
     cursor.execute("""
-        SELECT experiment.id, experiment.kind, metric.value, evaluation.passed
+        SELECT experiment.id, experiment.kind, metric.value, evaluation.passed, secondary.value, scoring.status
         FROM ar.jobs job
         CROSS JOIN LATERAL jsonb_array_elements_text(
             jsonb_build_array(job.payload->>'baseline_experiment_id') ||
@@ -50,6 +65,20 @@ def validation_scores(cursor, scope_ids, campaign_id):
           ON (metric.workspace_id, metric.project_id, metric.campaign_id, metric.evaluation_id) =
              (evaluation.workspace_id, evaluation.project_id, evaluation.campaign_id, evaluation.id)
              AND metric.metric_name = 'recall_at_10'
+        LEFT JOIN ar.metrics secondary
+          ON (secondary.workspace_id, secondary.project_id, secondary.campaign_id, secondary.evaluation_id) =
+             (evaluation.workspace_id, evaluation.project_id, evaluation.campaign_id, evaluation.id)
+             AND secondary.metric_name = 'mrr_at_10'
+        LEFT JOIN LATERAL (
+            SELECT claim.status FROM ar.validation_claims claim
+            JOIN ar.experiment_attempts attempt
+              ON (attempt.workspace_id, attempt.project_id, attempt.campaign_id, attempt.id) =
+                 (claim.workspace_id, claim.project_id, claim.campaign_id, claim.attempt_id)
+            WHERE (attempt.workspace_id, attempt.project_id, attempt.campaign_id, attempt.experiment_id) =
+                  (experiment.workspace_id, experiment.project_id, experiment.campaign_id, experiment.id)
+              AND attempt.purpose = 'validation'
+            ORDER BY attempt.attempt_no DESC, attempt.id LIMIT 1
+        ) scoring ON true
         WHERE (job.workspace_id, job.project_id, job.campaign_id) = (%s, %s, %s)
           AND job.job_type = 'campaign_run' AND job.status = 'succeeded'
     """, (*scope_ids, campaign_id))
@@ -70,7 +99,7 @@ def seal_ready_candidates(connect, scope) -> int:
             JOIN ar.benchmark_splits s ON (s.workspace_id, s.project_id, s.dataset_version_id) =
                                            (p.workspace_id, p.project_id, p.dataset_version_id)
             WHERE (c.workspace_id, c.project_id) = (%s, %s) AND c.status = 'running'
-              AND p.constraints = '{}'::jsonb AND s.split = 'holdout'
+              AND ar.supports_retrieval_constraints(p.constraints) AND s.split = 'holdout'
               AND EXISTS (SELECT FROM ar.jobs j
                           WHERE (j.workspace_id, j.project_id, j.campaign_id) =
                                 (c.workspace_id, c.project_id, c.id)
@@ -82,7 +111,7 @@ def seal_ready_candidates(connect, scope) -> int:
         sealed = 0
         for campaign, baseline, gain, split in campaigns:
             decision = choose_candidate(validation_scores(cursor, ids, campaign), gain)
-            if decision is not None and decision.baseline == baseline:
+            if decision is not None and not decision.inconclusive and decision.baseline == baseline:
                 _record_validation_findings(cursor, (*ids, campaign), decision.baseline_recall, gain)
             if decision is None or decision.baseline != baseline or not decision.improved:
                 continue
@@ -102,7 +131,7 @@ def seal_ready_candidates(connect, scope) -> int:
 
 def _record_validation_findings(cursor, identity, baseline_recall, gain):
     cursor.execute("""
-        SELECT e.id, m.value FROM ar.evaluations e
+        SELECT e.id, m.value, e.passed FROM ar.evaluations e
         JOIN ar.experiments x ON (x.workspace_id, x.project_id, x.campaign_id, x.id) =
             (e.workspace_id, e.project_id, e.campaign_id, e.experiment_id)
         JOIN ar.metrics m ON (m.workspace_id, m.project_id, m.campaign_id, m.evaluation_id) =
@@ -113,9 +142,11 @@ def _record_validation_findings(cursor, identity, baseline_recall, gain):
                 WHERE (f.workspace_id, f.project_id, f.campaign_id, f.evaluation_id) =
                     (e.workspace_id, e.project_id, e.campaign_id, e.id))
     """, identity)
-    for evaluation, recall in cursor.fetchall():
+    for evaluation, recall, passed in cursor.fetchall():
         gain_met = Decimal(str(recall)) > Decimal(str(baseline_recall)) + Decimal(str(gain))
-        if gain_met:
+        if not passed:
+            kind, title = "negative_result", "Candidate failed validation eligibility"
+        elif gain_met:
             kind, title = "observation", "Candidate passed the validation threshold"
         else:
             kind, title = "negative_result", "Candidate fell short on validation"
@@ -138,7 +169,7 @@ def enqueue_reserved_pairs(connect, scope) -> int:
             SELECT f.campaign_id, f.id, f.baseline_experiment_id, f.candidate_experiment_id
             FROM ar.finalizations f
             WHERE (f.workspace_id, f.project_id) = (%s, %s) AND f.status = 'sealed'
-              AND EXISTS (SELECT FROM ar.campaign_holdout_queries(f.workspace_id, f.project_id, f.campaign_id))
+              AND EXISTS (SELECT FROM ar.released_holdout_queries(f.workspace_id, f.project_id, f.campaign_id))
               AND NOT EXISTS (SELECT FROM ar.jobs j
                   WHERE (j.workspace_id, j.project_id, j.campaign_id) =
                         (f.workspace_id, f.project_id, f.campaign_id)

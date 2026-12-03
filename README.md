@@ -1,5 +1,17 @@
 # Recursion
 
+The local V1 code gate and outstanding validation steps are recorded in the
+[pre-live review](docs/audit/pre-live/00_summary.md). The API launcher defaults
+to durable mode and requires a scoped PostgreSQL catalog login, MinIO
+credentials and a local signing key of at least 32 bytes. Use
+`RECURSION_API_MODE=demo` when launching the API directly for an isolated,
+in-memory session. The response header `X-Recursion-Mode` identifies the mode.
+
+The durable campaign path defaults to BM25 and can use a pinned local model
+for vector and hybrid experiments. Hosted embeddings are opt-in and require
+verified free-tier admission. Neither provider nor OpenSearch acceptance was
+run during offline remediation.
+
 Recursion is a local research laboratory for testing retrieval configurations and recording reproducible evidence. The current CLI compares two fixed configurations on a bundled synthetic benchmark.
 
 ## Run the benchmark
@@ -85,6 +97,36 @@ docker compose -f compose.yaml -f compose.model-proposals.yaml run --rm --build 
 
 Save a durable campaign draft, request a development review or up to three research rounds, and inspect the evidence before starting validation. A round can admit one supervisor-approved follow-up. The worker replays committed results and stops if it cannot determine whether a provider call completed. Inspect the uncertain `ar.budget_reservations` row, confirm the bill, then use `--reconcile-research <operation-key>` with the workspace, project, campaign, and `--confirmed-cost-micros`. Protected validation and holdout still run in their separate workers.
 
+### Local vector and hybrid campaigns
+
+Provide a versioned artifact from an approved offline word-vector model.
+Recursion accepts its compact `RWV1` format or JSON with an integer
+`dimension` between 2 and 4096 and a `tokens` object mapping case-folded
+words to finite vectors. The offline exporter reads the learned token
+embedding tensor and vocabulary from a pinned Safetensors checkpoint.
+Set `RECURSION_LOCAL_RETRIEVAL_MODEL` to the file path and
+`RECURSION_LOCAL_RETRIEVAL_SHA256` to its verified digest. Add
+`-f compose.local-retrieval.yaml` to the durable Compose configuration. The
+API, ranker and development evaluator use the same read-only file. Recursion
+does not download a model automatically. If the cached MiniLM profile was
+prepared on this machine, include `--env-file .env --env-file .local/local-retrieval/profile.env`
+when running Compose with the local retrieval overlay. This profile uses
+quantized learned whole-word embeddings with normalized mean pooling.
+
+Save a protocol using **Local vector and hybrid**. The durable campaign form
+compares a BM25 baseline and BM25, vector and hybrid candidates. The exact
+cosine operator scores chunks, collapses them to source documents and fuses
+document ranks for hybrid. The current exact-search capacity is 10,000
+chunks and 1,000 queries. Inputs with no usable model vocabulary fail explicitly.
+Development, validation and confirmation require the same frozen model
+fingerprint. Protected campaign queries are embedded locally.
+
+Frozen protocols can cap the query error rate and query provider fees.
+An operational query failure contributes an empty ranking and a recorded
+failure. Invalid access, schema errors and index build errors fail the attempt.
+Provider fees have a verified zero basis for the registered local operators.
+Infrastructure, indexing and draft-research spend are outside that ceiling.
+
 ### Retrieval study
 
 Run `python -m research.cli retrieval-study --repeats 3` on the bundled public fixture or pass `--fixture` with a public documents/questions/relevance JSON file. The report includes quality, document coverage, no-answer hits, build and retrieval timings, and embedding spend. Add `--semantic --workspace-id ... --project-id ...` with the approved embedding settings and scoped database login to include vector and hybrid runs. Use separate public evaluation material when measuring a tuned configuration.
@@ -145,13 +187,22 @@ Apply migration `0012_report_projection` for report publication. Configure `RECU
 docker compose run --rm --build report-publisher --workspace-id $workspaceId --project-id $projectId --campaign-id $campaignId
 ```
 
-Use `--worker` in place of `--campaign-id` to publish ready confirmations in the selected project automatically. To open completed reports in the browser, add `-f compose.durable-reports.yaml` to the Compose API and web launch. Set `RECURSION_API_REPORT_CATALOG_DSN` to a dedicated login that can switch to `ar_identity` and `ar_control`. A verified user's issuer and subject must match an enabled PostgreSQL account with workspace membership. Open `/w/<workspace-id>/p/<project-id>/c/<campaign-id>` to view and download the completed report.
+Use `--worker` in place of `--campaign-id` to publish ready confirmations in the selected project automatically. Set `RECURSION_API_REPORT_CATALOG_DSN` to a dedicated login that can switch to `ar_identity` and `ar_control`. The base API uses this catalog. A verified user's issuer and subject must match an enabled PostgreSQL account with workspace membership. Open `/w/<workspace-id>/p/<project-id>/c/<campaign-id>` to view and download the completed report.
+
+The `durable` profile in `compose.durable-ranking.yaml` configures the four
+BM25 workers for one project via `RECURSION_WORKER_WORKSPACE_ID` and
+`RECURSION_WORKER_PROJECT_ID`. Bootstrap scoped storage and database accounts
+and apply the current migrations before starting the workers. For development
+review, configure separate scoped source and OpenSearch credentials using the
+`development-review` OpenSearch bootstrap identity and trusted CA.
 
 The same override enables campaign creation in registered PostgreSQL projects. Open `/w/<workspace-id>/p/<project-id>` as an owner or developer, select a saved frozen protocol, enter the baseline and candidate BM25 weights, and queue the campaign. The campaign, input configurations and worker job commit together.
 
 After migration `0015_workspace_discovery`, the same API override lists persisted workspaces on Home. Use the usual **Create workspace** and **Create project** forms to create PostgreSQL records. Workspace creation links the verified account as owner. The project page lists supported saved protocols once they are registered for that project.
 
-Use `-f compose.durable-ranking.yaml` with the tools profile and run the `campaigns` service with `--durable --workspace-id $workspaceId --project-id $projectId`. Set `RECURSION_RANKING_DSN` to a dedicated login able to switch to `ar_control` and `ar_execution`. The ranking MinIO identity must read exact source versions and `queries-*` objects for the project's validation and holdout splits, and write and verify rankings in its project prefix. Keep its storage access limited to those object paths. The evaluator worker scores validation artifacts and reserves the holdout for the selected pair. The ranking worker receives the holdout object's reference through PostgreSQL after reservation. The publisher worker issues a keep-baseline report when validation finds no gain, or issues a report after private confirmation completes.
+Use `-f compose.durable-ranking.yaml` with the tools profile and run the `campaigns` service with `--durable --workspace-id $workspaceId --project-id $projectId`. Set `RECURSION_RANKING_DSN` to a dedicated login able to switch to `ar_control` and `ar_execution`. Generate the dedicated MinIO ranking policy with `python infrastructure/storage/ranking_policy.py <workspace-id> <project-id>`. Attach it to the dedicated ranking principal and remove old broad policies before enabling ranking. It permits exact validation query reads and released holdout query reads in the project prefix. It explicitly denies reads of original holdout queries, relevance judgments and private final evidence.
+
+The evaluator needs versioned write and read-back access to its project prefix in `ar-holdout-queries`. It reserves the input digest, publishes only the query map into that bucket, and records the exact new version. Re-run the evaluator before restarting ranking on deployments with sealed campaigns created before migration `0034_holdout_release`. The API object policy has no access to the release bucket. The publisher issues a keep-baseline report when validation finds no gain or publishes the outcome after private confirmation.
 
 ### Test suites
 

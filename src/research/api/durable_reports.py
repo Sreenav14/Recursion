@@ -9,6 +9,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from ..campaigns.events import CampaignEvent
 from ..campaigns.reporting import CampaignReport
 from ..campaigns.state import ACTIVE_STATES, EVENT_TYPES, STATES, InvalidTransition
+from ..experiments.local_word_vectors import SEMANTIC_PROTOCOL_PREFIX
 from ..kernel import Problem, Scope, fingerprint
 from ..persistence.campaigns import PostgresCampaignCommands
 from ..persistence.jobs import PostgresJobs
@@ -37,9 +38,10 @@ class PublishedCampaign:
 
 
 class PostgresReportCatalog:
-    def __init__(self, connect):
+    def __init__(self, connect, *, semantic_profile=None):
         self._connect = connect
-        self.content = PostgresContentCatalog(self._authorized)
+        self._semantic_profile = semantic_profile
+        self.content = PostgresContentCatalog(self._authorized, semantic_profile=semantic_profile)
         self.administration = PostgresAdministration(self._authorized)
         self.inspection = PostgresInspection(self._authorized)
 
@@ -81,7 +83,14 @@ class PostgresReportCatalog:
     def check_ready(self):
         with self._connect() as connection, connection.transaction(), connection.cursor() as cursor:
             cursor.execute("SET LOCAL ROLE ar_control")
-            cursor.execute("SELECT 1 FROM ar.projects LIMIT 0")
+            cursor.execute("SELECT next_eligible_at, wait_reason FROM ar.draft_research LIMIT 0")
+            cursor.execute("SELECT digest_version FROM ar.research_call_results LIMIT 0")
+            cursor.execute("SELECT claim_token FROM ar.development_reviews LIMIT 0")
+            cursor.execute("SELECT fencing_token FROM ar.outbox_events LIMIT 0")
+            cursor.execute("SELECT status FROM ar.validation_claims LIMIT 0")
+            cursor.execute("SELECT result_key FROM ar.provider_quota_operations LIMIT 0")
+            cursor.execute("SELECT used_tokens FROM ar.embedding_account_receipts LIMIT 0")
+            cursor.execute("SELECT ar.supports_retrieval_constraints('{}'::jsonb)")
 
     def create_workspace(self, who, name, key):
         if not who.issuer:
@@ -427,15 +436,17 @@ class PostgresReportCatalog:
                 return None
             cursor, _ = authorized
             cursor.execute("""
-                SELECT p.id, p.name, p.minimum_gain
+                SELECT p.id, p.name, p.minimum_gain, p.operator_version
                 FROM ar.evaluation_protocols p JOIN ar.dataset_versions d
                     ON (p.workspace_id, p.project_id, p.dataset_version_id) = (d.workspace_id, d.project_id, d.id)
                 WHERE (p.workspace_id, p.project_id) = (%s, %s) AND d.status = 'frozen'
                     AND p.primary_metric = 'recall_at_10' AND p.direction = 'maximize' AND p.reporting_cutoff = 10
-                    AND p.constraints = '{}'::jsonb
+                    AND ar.supports_retrieval_constraints(p.constraints)
                 ORDER BY p.name, p.id
             """, (scope.workspace_id, scope.project_id))
-            return [{"id": str(row[0]), "name": row[1], "minimum_gain": float(row[2])}
+            return [{"id": str(row[0]), "name": row[1], "minimum_gain": float(row[2]),
+                     "retrieval_operator": "semantic" if row[3].startswith(SEMANTIC_PROTOCOL_PREFIX) else "bm25",
+                     "available": not row[3].startswith(SEMANTIC_PROTOCOL_PREFIX) or row[3] == self._semantic_profile}
                     for row in cursor.fetchall()]
 
     def campaigns(self, scope, who, campaign_id=None):
@@ -504,7 +515,7 @@ class PostgresReportCatalog:
                     raise Problem(409, "CAMPAIGN_STATE_CONFLICT", "Conflict", "Research requires a campaign draft.")
                 source, target = ("running", "paused") if action == "pause" else ("paused", "running")
                 cursor.execute("""
-                    UPDATE ar.draft_research SET status = %s
+                    UPDATE ar.draft_research SET status = %s, wait_reason = NULL, next_eligible_at = NULL
                     WHERE (workspace_id, project_id, campaign_id) = (%s, %s, %s) AND status = %s
                 """, (target, *identity, source))
                 if cursor.rowcount != 1:
@@ -517,7 +528,8 @@ class PostgresReportCatalog:
                     VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING
                 """, (*identity, rounds))
             cursor.execute("""
-                SELECT run_id, max_rounds, rounds_completed, status, stop_reason, results
+                SELECT run_id, max_rounds, rounds_completed, status, coalesce(wait_reason, stop_reason),
+                       results, next_eligible_at
                 FROM ar.draft_research WHERE (workspace_id, project_id, campaign_id) = (%s, %s, %s)
             """, identity)
             row = cursor.fetchone()
@@ -526,7 +538,8 @@ class PostgresReportCatalog:
             if rounds is not None and row[1] != rounds:
                 raise Problem(409, "RESEARCH_ALREADY_REQUESTED", "Conflict",
                               "This draft already has a research run with a different round limit.")
-            return dict(zip(("id", "max_rounds", "rounds_completed", "status", "stop_reason", "results"), row))
+            return dict(zip(("id", "max_rounds", "rounds_completed", "status", "stop_reason", "results",
+                             "next_eligible_at"), row))
 
     def campaign_events(self, scope, who, campaign_id, after):
         with self._authorized(scope.workspace_id, who) as authorized:
@@ -645,10 +658,8 @@ class PostgresReportCatalog:
         inputs = body.durable
         if inputs is None:
             raise ValueError("Select a saved protocol and configure the experiment pair.")
-        if len(inputs.candidates) > body.candidate_limit or any(
-            item.retrieval_mode != "bm25" for item in (inputs.baseline_config, *inputs.candidates)
-        ):
-            raise ValueError("Select BM25 configurations within the candidate limit.")
+        if len(inputs.candidates) > body.candidate_limit:
+            raise ValueError("Select configurations within the candidate limit.")
         with self._authorized(scope.workspace_id, who, write=True) as authorized:
             if authorized is None:
                 return None
@@ -662,7 +673,9 @@ class PostgresReportCatalog:
                 cursor, actor_id=actor, idempotency_key=key, objective=body.objective,
                 hypothesis=body.hypothesis, protocol_id=inputs.protocol_id, baseline=inputs.baseline_config,
                 candidates=inputs.candidates, budget_limit_micros=body.budget_limit_micros,
-                candidate_limit=body.candidate_limit, start_immediately=inputs.start_immediately)
+                candidate_limit=body.candidate_limit, start_immediately=inputs.start_immediately,
+                semantic_profile=self._semantic_profile,
+                minimum_gain=body.minimum_gain if "minimum_gain" in body.model_fields_set else None)
             return self._campaigns(cursor, scope, campaign_id)[0]
 
     def get(self, scope: Scope, campaign_id, who: Principal) -> PublishedCampaign | None:

@@ -2,11 +2,13 @@
 
 import json
 from dataclasses import dataclass
+from decimal import Decimal
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from ..campaigns.service import CAMPAIGN_RUN
 from ..campaigns.jobs import Job
 from ..campaigns.state import EVENT_TYPES, next_state
+from ..experiments.local_word_vectors import SEMANTIC_PROTOCOL_PREFIX
 from ..kernel import fingerprint
 from .jobs import PostgresJobs
 
@@ -29,7 +31,7 @@ class PostgresCampaignCommands:
 
     def create_and_start(self, cursor, *, actor_id, idempotency_key, objective, hypothesis,
                          protocol_id, baseline, candidates, budget_limit_micros, candidate_limit=None,
-                         start_immediately=True) -> UUID:
+                         start_immediately=True, minimum_gain=None, semantic_profile=None) -> UUID:
         """Freeze registered inputs and queue the run in the caller's transaction."""
         scope = (self.scope.workspace_id, self.scope.project_id)
         campaign_id = uuid5(NAMESPACE_URL, fingerprint([*map(str, scope), str(actor_id), idempotency_key]))
@@ -40,6 +42,14 @@ class PostgresCampaignCommands:
         if not start_immediately:
             digest = fingerprint([digest, "draft", candidate_limit])
         cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (str(campaign_id),))
+        if minimum_gain is not None:
+            cursor.execute("""
+                SELECT minimum_gain FROM ar.evaluation_protocols
+                WHERE (workspace_id, project_id, id) = (%s, %s, %s)
+            """, (*scope, protocol_id))
+            pinned = cursor.fetchone()
+            if pinned is None or Decimal(str(pinned[0])) != Decimal(str(minimum_gain)):
+                raise ValueError("The minimum gain must match the saved protocol.")
         cursor.execute("""
             SELECT policy->>'request_sha256' FROM ar.campaigns
             WHERE (workspace_id, project_id, id) = (%s, %s, %s)
@@ -57,11 +67,19 @@ class PostgresCampaignCommands:
                 (c.workspace_id, c.project_id, c.id)
             WHERE (p.workspace_id, p.project_id, p.id) = (%s, %s, %s)
               AND p.primary_metric = 'recall_at_10' AND p.direction = 'maximize' AND p.reporting_cutoff = 10
-              AND p.constraints = '{}'::jsonb AND d.status = 'frozen' AND c.status = 'frozen'
+              AND ar.supports_retrieval_constraints(p.constraints) AND d.status = 'frozen' AND c.status = 'frozen'
         """, (*scope, protocol_id))
         protocol = cursor.fetchone()
         if protocol is None:
-            raise ValueError("Select a saved Recall@10 protocol without additional constraints.")
+            raise ValueError("Select a saved Recall@10 protocol with supported constraints.")
+        if protocol[0].startswith(SEMANTIC_PROTOCOL_PREFIX) and protocol[0] != semantic_profile:
+            raise ValueError("The frozen local embedding profile is unavailable.")
+        if any(item["retrieval_mode"] != "bm25" for item in configs) and (
+            semantic_profile is None or protocol[0] != semantic_profile
+        ):
+            raise ValueError("Vector and hybrid candidates require a semantic protocol.")
+        if any(item["retrieval_mode"] == "vector" and item["bm25_b"] != 0.75 for item in configs):
+            raise ValueError("BM25 b is unused for vector retrieval.")
         cursor.execute("""
             INSERT INTO ar.campaigns (workspace_id, project_id, id, protocol_id, created_by,
                 objective, status, graph_version, policy, max_experiments, max_parallel_experiments,

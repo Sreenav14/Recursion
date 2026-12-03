@@ -21,7 +21,7 @@ class TestConfirmedReportPublication(unittest.TestCase):
         self.values = (self.finalization, 8, self.protocol, self.dataset, 0.1, 500, 0.5, 0.75,
                        {"bm25_b": 0.75}, {"bm25_b": 0.0})
         self.read.fetchone.side_effect = [None, self.values]
-        self.read.fetchall.return_value = [(self.source, self.version)]
+        self.read.fetchall.side_effect = [[(self.source, self.version)], [("opensearch-bm25",)]]
         self.stored = MagicMock(return_value="stored-version")
 
     def publish(self):
@@ -47,6 +47,7 @@ class TestConfirmedReportPublication(unittest.TestCase):
         payload = json.loads(self.stored.call_args_list[0].args[-1])
         self.assertEqual(payload["reproducibility"]["source_versions"], {str(self.source): str(self.version)})
         self.assertEqual(payload["winner_holdout_recall_at_10"], 0.75)
+        self.assertEqual(payload["retrieval_backend"], "opensearch-bm25")
         self.assertNotIn("private_object_key", payload)
         calls = [call.args[0] for call in self.write.execute.call_args_list]
         self.assertTrue(any("INSERT INTO ar.reports" in statement for statement in calls))

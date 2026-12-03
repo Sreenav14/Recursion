@@ -14,6 +14,9 @@ from pydantic import Field, StrictInt, StringConstraints
 
 from ..kernel import Contract
 from ..experiments.config import CandidateConfig
+from ..evaluation.protocol_policy import (
+    QueryCountResult, QueryErrorResult, QueryLatencyResult, QueryProviderCostResult, RetrievalConstraints,
+)
 from ..campaigns.budget import ApprovalStatus
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
@@ -217,6 +220,8 @@ class ProtocolCreate(Contract):
     dataset_version_id: Annotated[UUID, Field(strict=False)]
     minimum_gain: float = Field(ge=0, le=1)
     measurement_policy: Literal["local_retrieval_v1"] = "local_retrieval_v1"
+    constraints: RetrievalConstraints = Field(default_factory=RetrievalConstraints)
+    retrieval_operator: Literal["bm25", "semantic"] = "bm25"
 
 
 class ProtocolView(ProtocolCreate):
@@ -286,6 +291,10 @@ class EvaluationView(Contract):
     evaluator_build: str
     passed: bool
     metrics: list[MetricView]
+    minimum_query_result: QueryCountResult | None = None
+    p95_query_result: QueryLatencyResult | None = None
+    query_error_result: QueryErrorResult | None = None
+    query_provider_cost_result: QueryProviderCostResult | None = None
 
 
 class ExperimentView(Contract):

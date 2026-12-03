@@ -74,12 +74,21 @@ export interface DatasetView {
   latest: DatasetVersionView;
 }
 
+export interface RetrievalConstraintInput {
+  minimum_queries?: number | null;
+  maximum_p95_query_ms?: number | null;
+  maximum_query_error_rate?: number | null;
+  maximum_query_provider_cost_micros?: number | null;
+}
+
 export interface ProtocolView {
   id: string;
   name: string;
   dataset_version_id: string;
   corpus_version_id: string;
   minimum_gain: number;
+  constraints?: RetrievalConstraintInput;
+  retrieval_operator?: "bm25" | "semantic";
   primary_metric: "recall_at_10";
   splits: DatasetVersionView["splits"];
 }
@@ -119,6 +128,10 @@ export interface EvaluationView {
   attempt_id: string;
   stage: "development" | "validation";
   passed: boolean;
+  minimum_query_result?: { required: number; observed: number; passed: boolean } | null;
+  p95_query_result?: { maximum_ms: number; observed_ms: number; passed: boolean } | null;
+  query_error_result?: { maximum_rate: number; observed_rate: number; failed_queries: number; passed: boolean } | null;
+  query_provider_cost_result?: { maximum_micros: number; observed_micros: number; basis: string; passed: boolean } | null;
   metrics: { name: string; value: number; unit: string; sample_count: number | null }[];
 }
 
@@ -337,7 +350,7 @@ export interface DraftDevelopmentReview {
 export type DraftResearch =
   | { status: "unrequested" }
   | { status: "running" | "paused" | "completed" | "failed"; id: string; max_rounds: number; rounds_completed: number;
-    stop_reason: string | null; results: { round: number; added_candidates: number;
+    stop_reason: string | null; next_eligible_at?: string | null; results: { round: number; added_candidates: number;
       findings: Record<string, { summary: string }> }[] };
 
 export interface CandidateProposal {

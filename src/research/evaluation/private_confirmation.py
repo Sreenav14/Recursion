@@ -9,6 +9,7 @@ from uuid import UUID
 from ..kernel import Scope, fingerprint
 from .metrics import score_rankings
 from .private_validation import evaluator_cursor, fetch_encrypted_version, frozen_inputs, read_frozen_inputs
+from .protocol_policy import RetrievalConstraints, read_rankings
 
 EVIDENCE_BUCKET = "ar-final-evidence"
 MAX_RANKINGS_BYTES = 8 * 1024 * 1024
@@ -21,7 +22,7 @@ def confirm_private_campaign(connection, s3, *, scope: Scope, campaign_id: UUID,
     with evaluator_cursor(connection, scope) as cursor:
         cursor.execute("""
             SELECT f.id, f.baseline_experiment_id, f.candidate_experiment_id, s.id,
-                   d.corpus_version_id, s.split_sha256, s.query_count, p.minimum_gain
+                   d.corpus_version_id, s.split_sha256, s.query_count, p.minimum_gain, p.constraints
             FROM ar.finalizations f
             JOIN ar.campaigns c ON (c.workspace_id, c.project_id, c.id) =
                                   (f.workspace_id, f.project_id, f.campaign_id)
@@ -40,15 +41,16 @@ def confirm_private_campaign(connection, s3, *, scope: Scope, campaign_id: UUID,
               AND s.dataset_version_id = d.id AND s.split = 'holdout'
               AND d.status = 'frozen' AND corpus.status = 'frozen'
               AND p.reporting_cutoff = 10 AND p.primary_metric = 'recall_at_10'
-              AND p.direction = 'maximize' AND p.constraints = '{}'::jsonb
+              AND p.direction = 'maximize' AND ar.supports_retrieval_constraints(p.constraints)
         """, scoped_campaign)
         selected = cursor.fetchone()
         if selected is None:
             raise ValueError("No supported sealed finalization exists for this campaign.")
-        finalization_id, baseline, candidate, split_id, corpus_id, digest, count, minimum_gain = selected
+        finalization_id, baseline, candidate, split_id, corpus_id, digest, count, minimum_gain, *policy = selected
+        eligibility = RetrievalConstraints.model_validate(policy[0] if policy else {})
         ref, document_ids = frozen_inputs(cursor, scope, split_id, corpus_id, "holdout")
         cursor.execute("""
-            SELECT t.experiment_id, t.id, a.object_key, a.object_version, a.sha256, a.size_bytes
+            SELECT t.experiment_id, t.id, a.object_key, a.object_version, a.sha256, a.size_bytes, t.provider
             FROM ar.experiment_attempts t
             JOIN ar.attempt_artifacts link ON (link.workspace_id, link.project_id, link.campaign_id, link.attempt_id) =
                                              (t.workspace_id, t.project_id, t.campaign_id, t.id)
@@ -63,7 +65,8 @@ def confirm_private_campaign(connection, s3, *, scope: Scope, campaign_id: UUID,
         raise ValueError("A sealed experiment pair needs one ready confirmation ranking artifact per side.")
     by_experiment = {row[0]: row[1:] for row in artifacts}
     identity = (*scoped_campaign, finalization_id)
-    input_digest = fingerprint([digest, str(minimum_gain), by_experiment[baseline], by_experiment[candidate]],
+    input_digest = fingerprint([digest, str(minimum_gain), by_experiment[baseline][:5], by_experiment[candidate][:5],
+                                *(policy if eligibility.model_dump(exclude_none=True) else ())],
                                default=str)
     benchmark = read_frozen_inputs(s3, ref, document_ids, digest, count)
 
@@ -88,18 +91,21 @@ def confirm_private_campaign(connection, s3, *, scope: Scope, campaign_id: UUID,
             return finalization_id
 
     scores = {}
+    results = {}
     for experiment in (baseline, candidate):
-        _, key, version, expected_hash, size = by_experiment[experiment]
+        _, key, version, expected_hash, size, *backend = by_experiment[experiment]
         if not 0 < size <= MAX_RANKINGS_BYTES:
             raise ValueError("Invalid confirmation ranking artifact size.")
         artifact = fetch_encrypted_version(s3, "ar-artifacts", key, version, size)
         if (artifact.version != version or len(artifact.data) != size
                 or hashlib.sha256(artifact.data).hexdigest() != expected_hash):
             raise ValueError("Confirmation ranking artifact integrity check failed.")
-        rankings = json.loads(artifact.data)
-        if not isinstance(rankings, dict):
-            raise ValueError("Confirmation rankings must map question IDs to ordered document IDs.")
+        rankings, measurements = read_rankings(json.loads(artifact.data), eligibility,
+                                               backend=backend[0] if backend else None)
         scores[experiment] = score_rankings(benchmark.labels, rankings, document_ids=document_ids)
+        results[experiment] = eligibility.evaluate(scores[experiment].question_count, **measurements)
+        if not all(result["passed"] for result in results[experiment].values()):
+            raise ValueError("A confirmation ranking did not meet the frozen evaluation constraints.")
 
     improved = (Decimal(str(scores[candidate].recall_at_10)) >
                 Decimal(str(scores[baseline].recall_at_10)) + Decimal(str(minimum_gain)))
@@ -107,13 +113,15 @@ def confirm_private_campaign(connection, s3, *, scope: Scope, campaign_id: UUID,
     for side, experiment in (("baseline", baseline), ("candidate", candidate)):
         attempt = by_experiment[experiment][0]
         metrics = asdict(scores[experiment])
+        constraints = results[experiment]
         evidence = json.dumps({"inputs_sha256": input_digest, "attempt_id": str(attempt),
-                               "metrics": metrics}, sort_keys=True).encode()
+                               "metrics": metrics, **({"constraints": constraints} if constraints else {})},
+                              sort_keys=True).encode()
         evidence_digest = hashlib.sha256(evidence).hexdigest()
         key = f"w/{scope.workspace_id}/p/{scope.project_id}/final/{finalization_id}/{side}/{evidence_digest}"
         object_version = _store_evidence(s3, key, evidence)
         rows.append((*identity, experiment, attempt, side, json.dumps(metrics),
-                     side == "baseline" or improved, evidence_digest, key, object_version))
+                     side == "baseline" or improved, evidence_digest, key, object_version, json.dumps(constraints)))
     with evaluator_cursor(connection, scope) as cursor:
         cursor.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (str(finalization_id),))
         if check_lease is not None:
@@ -122,8 +130,8 @@ def confirm_private_campaign(connection, s3, *, scope: Scope, campaign_id: UUID,
             cursor.executemany("""
                 INSERT INTO vault.final_scores
                   (workspace_id, project_id, campaign_id, finalization_id, experiment_id, attempt_id,
-                   side, metrics, passed, evidence_sha256, private_object_key, private_object_version)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s)
+                   side, metrics, passed, evidence_sha256, private_object_key, private_object_version, constraints)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s::jsonb)
             """, rows)
     return finalization_id
 

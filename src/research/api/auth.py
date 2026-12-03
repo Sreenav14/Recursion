@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import json
 import math
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -65,7 +66,9 @@ class Hs256Verifier:
 
     def verify(self, token: str) -> Principal:
         parts = token.split(".")
-        if len(parts) != 3:
+        if len(token) > 8192 or len(parts) != 3 or any(
+            re.fullmatch(r"[A-Za-z0-9_-]+", part) is None for part in parts
+        ):
             raise TokenError("token is not a JWT")
         header_b64, payload_b64, signature_b64 = parts
         try:
