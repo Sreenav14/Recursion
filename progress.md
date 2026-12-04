@@ -1,5 +1,9 @@
 # Implementation progress
 
+## Objective-first redesign approval checkpoint · December 3, 2026
+
+Prepared the [architecture and migration plan](docs/design/research-redesign/architecture-and-approval.md), [standalone simulated prototype](docs/design/research-redesign/prototype.html) and [offline verification](docs/design/research-redesign/verification.md). Ten prototype interaction scenarios and eight supplied reference tests passed. Both domain diagnostics ran locally. Browser rendering of the revised prototype and integrated acceptance remain pending. Production changes await Phase 3 approval.
+
 ## December 3 final code pass
 
 **READY_FOR_LIVE_VALIDATION** for the single-project local V1 workflow.

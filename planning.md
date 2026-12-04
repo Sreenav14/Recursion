@@ -1,5 +1,9 @@
 # Recursion implementation plan
 
+## Objective-first redesign proposal · December 3, 2026
+
+Phase 1 and Phase 2 approval materials cover a retrieval compatibility bridge, an additive controlled-computation lifecycle, and bounded two-lane coordination through the existing queue. The [file-level plan and acceptance matrix](docs/design/research-redesign/architecture-and-approval.md) specify rollout, ownership, role boundaries and dependencies. Phase 3 awaits approval. Existing live M1/M2 gates remain reserved.
+
 ## Pre-live code gate
 
 The single-project V1 code gate is **READY_FOR_LIVE_VALIDATION**, subject to the reserved acceptance sequence. The [ticket ledger](docs/audit/pre-live/04_remediation_matrix.tsv) records static and offline evidence. The [ordered live sequence](docs/audit/pre-live/10_live_pending.md) requires separate authorization.

@@ -1,5 +1,9 @@
 # Research and results
 
+## Objective-first redesign review · December 3, 2026
+
+The existing project, protocol, ranking and reporting contracts have retrieval-specific constraints. The proposal keeps the retrieval path and adds a typed computation domain using shared scope, job and artifact patterns. The local probe exercised development lexical retrieval and independently scored controlled deduplication on public synthetic inputs. See the [verification results and limitations](docs/design/research-redesign/verification.md).
+
 ## Durable V1 implementation and UI review
 
 Campaign lifecycle commands persist a response receipt after taking the campaign lock. Pause and cancel fence relevant pending work, and resume reuses already published validation ranks. A draft research run uses only the evaluator's development projection. Primary and follow-up tasks share the round budget and persist lineage. Later validation and confirmation use their separate protected paths.
