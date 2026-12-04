@@ -2,9 +2,9 @@
 
 **Decision requested** · Approve the proposed architecture and interaction model before Phase 3.  
 **Baseline** · `3423d2073846148daa7a82284982657610058354`, matching the handoff.  
-**Scope** · Existing scoped local pilot, a deterministic coordinator and two registered execution domains. Current retrieval URLs, data, defaults and evaluator remain supported.
+**Scope** · Existing scoped local pilot, a deterministic coordinator and repository-backed research as a first-class product capability. Retrieval and controlled computation are registered verification domains. Current retrieval URLs, data, defaults and evaluator remain supported.
 
-[Open the interactive prototype](prototype.html) · [Verification and review walkthrough](verification.md)
+[Open the interactive prototype](prototype.html) · [Repository architecture and implementation gates](repository-research.md) · [Verification and review walkthrough](verification.md)
 
 ## What the archive proposes
 
@@ -34,6 +34,7 @@ The 15-entry archive includes the handoff (sections 0–11.3), standalone HTML/C
 | New job roles could rely on the caller's `p_allowed_types` input in `ar.claim_job` (`0004_job_leases.py:98`). The generic function filters by the supplied list. | Treat the role-to-job relationship as a security boundary. Audit current grants and wrappers. Authorize new types in SQL and at dispatch before issuing new role access. Test forged allowed-type lists and work references. |
 | A computation run cannot use the existing campaign protocol FK safely. A second generic queue or redundant retrieval lifecycle would add two authorities. | Use shared queue primitives, a thin link for retrieval, and a typed computation lifecycle that uses its own inputs. |
 | The older UI handoff discusses future OIDC. Current pilot authorization and setup are already scoped and versioned. | Keep the current identity and local deployment boundary. Defer authentication changes. Treat attachments as data, retain supported types and size limits, and exclude arbitrary path/URL execution. |
+| The original handoff validates the abstraction with retrieval and computation. These methods have registered inputs and never need to launch user code. Repository materials may contain arbitrary code even when the user asks only for profiling or tests. | Extend the shared model with immutable repository provenance, dependency/scope manifests, baseline equivalence and exact patch integration receipts. Separate static intake from execution admission, and require an explicit security gate before running uploaded code or network-backed research. |
 
 ## Architecture proposal
 
@@ -71,6 +72,9 @@ The 15-entry archive includes the handoff (sections 0–11.3), standalone HTML/C
 | R7 · R1–R6a | Add `ActivityTimeline.tsx`, `ExperimentsPanel.tsx`, `AgentsPanel.tsx`, `ResourcesPanel.tsx`, `FindingsPanel.tsx`, `EvidenceInspector.tsx` under scoped research screens. Reuse `api/client.ts`, `components/useCampaignEvents.ts` patterns and `lib/events.ts`. | Mock late/missing workers, permission changes, accessible focus, empty/error/loading states, >100 event recovery, cancellations and missing report versions. After approval verify 390×844, 768×1024, 1440×900, 1920×1080, 200% zoom, contrast and reduced motion. Test five novice users against the handoff's four-of-five per task target, with no critical verification-status misunderstanding. Measure large histories and API latency before introducing extra rendering complexity. |
 | R8 · separate approval | Reuse `intelligence/{model_runtime,provider_approval,litellm_adapter,postgres_quota}.py` and `persistence/research_calls.py` when non-legacy accounting has a verified integration. | Explicitly authorized route and preserved spend guarantees. Deny missing approvals/quota, uncertain replay and scope escalation. |
 | R9 · later scope | Evidence synthesis would extend `knowledge/project_evidence.py` and registry with an evidence rubric and citation checks. | Require source/version validity and qualitative evidence labeling. |
+| S1–S2 · profile alongside R3/R6a as their contracts stabilize | Add immutable repository intake, scoped static discovery, explicit included/excluded scope, and repository UI. Use the snapshot and graph files in the [repository roadmap](repository-research.md#incremental-roadmap-and-files). | Reproducible, authorized source/scope record on an uploaded archive; no repository code execution required. |
+| S3–S4 · after shared contracts and R6a | Add fixture-only assembly, equivalence, isolated candidate evaluation and exact patch integration. Reuse approval, queue, lease, evaluation evidence, UI and report patterns. | Two distinct reviewed first-party project fixtures with equivalent baseline, independent outcomes and source-mapped patches, plus tests that prove mismatch and stale target remain blocked. |
+| S5 · separate approval | Approve repository connectors, stronger runner isolation and research collection policy independently. | Pass the repository security gates before executing untrusted uploads. Original repository writes require separate explicit scope and authorization. |
 
 ## Handoff acceptance crosswalk
 
@@ -84,4 +88,4 @@ The 15-entry archive includes the handoff (sections 0–11.3), standalone HTML/C
 | UI reload, event replay, canonical navigation, keyboard, contrast, screen readers, responsiveness | Preview covers in-session route logic and inspector focus restoration in DOM tests. Integrated refresh/replay, usability and scale are verification gates. | R7 |
 | Legacy retrieval, deployment, unchanged security boundaries | No production files or migrations altered. Existing M1/M2 pre-live checks remain reserved. | R3–R7 and [V1 live sequence](../../audit/pre-live/10_live_pending.md) |
 
-Approve the **legacy retrieval bridge plus additive computation lifecycle**, the **bounded two-lane coordinator and sealed evaluation policy**, and the **prototype navigation and progressive disclosure** together. A later decision controls any change to the default route, run promotion, or provider authorization.
+Approve the **shared lifecycle and bounded two-lane coordinator**, the **repository snapshot, discovery and scope workflow**, and the **fixture-only equivalence, candidate evaluation and patch-delivery pilot** together. Arbitrary uploaded code execution, outbound research collection, repository write-back, default-route changes and provider use each have separate gates.

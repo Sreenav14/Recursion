@@ -1,5 +1,9 @@
 # Research and results
 
+## Repository-backed experiments · Design review
+
+The [repository design](docs/design/research-redesign/repository-research.md) separates source snapshots, scoped harness equivalence, independent scores and integration evidence. A faster result with changed behavior is rejected. An isolated result with a stale source target cannot recommend a patch. Retrieval and controlled computation remain verification domains for shared behavior.
+
 ## Objective-first redesign review · December 3, 2026
 
 The existing project, protocol, ranking and reporting contracts have retrieval-specific constraints. The proposal keeps the retrieval path and adds a typed computation domain using shared scope, job and artifact patterns. The local probe exercised development lexical retrieval and independently scored controlled deduplication on public synthetic inputs. See the [verification results and limitations](docs/design/research-redesign/verification.md).

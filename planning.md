@@ -1,5 +1,9 @@
 # Recursion implementation plan
 
+## Repository-backed objective research · Approval proposal
+
+The [repository roadmap](docs/design/research-redesign/repository-research.md#incremental-roadmap-and-files) sequences immutable intake and static discovery, a vetted fixture-only execution/equivalence slice, then source-mapped integration and patch review. Uploaded-code execution, network-backed research and writes to a repository have separate approval gates.
+
 ## Objective-first redesign proposal · December 3, 2026
 
 Phase 1 and Phase 2 approval materials cover a retrieval compatibility bridge, an additive controlled-computation lifecycle, and bounded two-lane coordination through the existing queue. The [file-level plan and acceptance matrix](docs/design/research-redesign/architecture-and-approval.md) specify rollout, ownership, role boundaries and dependencies. Phase 3 awaits approval. Existing live M1/M2 gates remain reserved.

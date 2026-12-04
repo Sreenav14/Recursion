@@ -138,6 +138,102 @@ action('advance');
 action('view-Findings');
 see(/Run canceled/);
 passed('Cancellation settles and yields no final recommendation');
+
+navigate('home');
+change('#intake textarea','Improve this repository export','input');
+const archiveInput=$('#repository-file');
+const readMethods=['arrayBuffer','text','stream','slice'];
+const archive=new window.File(['private content'],'<inventory>.zip');
+for (const method of readMethods) archive[method]=()=>{ throw Error('Archive content accessed'); };
+Object.defineProperty(archiveInput,'files',{value:[archive]});
+archiveInput.dispatchEvent(new window.Event('change',{bubbles:true}));
+assert.match($('#source-status').textContent,/<inventory>\.zip/);
+assert.equal($('#source-status').children.length,0);
+submit();
+see(/has no ingested snapshot/);
+assert.equal($('[data-action=start]'),null);
+passed('Repository attachment is local metadata and unknown snapshot blocks execution');
+
+navigate('home');
+action('template-repository');
+submit();
+see(/Export handler → row formatter → catalog boundary/);
+action('path-3');
+assert.match($('#inspector-fields').textContent,/Excluded/);
+$('#inspector').close();
+assert.equal($('[data-action=start]').disabled,true);
+change('#baseline-mode','mismatch');
+action('baseline-check');
+see(/Candidate execution is blocked/);
+assert.equal($('[data-action=start]').disabled,true);
+change('#baseline-mode','match');
+action('baseline-check');
+see(/Four example cases agree/);
+assert.equal($('[data-action=start]').disabled,false);
+passed('Scope shows excluded files and equivalence gates repository execution');
+
+action('start');
+action('advance');
+see(/Code path specialist started/);
+see(/First isolated candidate started/);
+action('view-Resources');
+action('reference-source');
+assert.match($('#inspector-fields').textContent,/No repository data or query was sent externally/);
+$('#inspector').close();
+action('advance');
+action('view-Agents');
+action('agent-2');
+assert.match($('#inspector-fields').textContent,/preserve output rows/);
+$('#inspector').close();
+action('view-Experiments');
+see(/Rejected · dropped duplicate rows/);
+assert.equal($('.metrics > div:nth-child(2) dd').textContent,'—');
+action('advance');
+action('advance');
+change('#stage','validation');
+assert.equal(window.document.querySelectorAll('tbody tr').length,2);
+action('advance');
+action('view-Code');
+see(/Integration checks pending/);
+assert.match($('.diff').textContent,/lookup_many/);
+action('view-Findings');
+see(/Report pending/);
+action('advance');
+see(/Recommended patch · Batch catalog lookups/);
+assert.doesNotMatch($('#content').textContent,/Apply patch|Push changes/);
+action('view-Code');
+see(/Validated on pinned source/);
+see(/caller smoke check/);
+passed('Parallel repository research, discarded wrong candidate, sealed result and read-only patch review');
+
+navigate('home');
+action('template-repository');
+submit();
+change('#target-mode','changed');
+action('baseline-check');
+action('start');
+for(let i=0;i<6;i++) action('advance');
+action('view-Findings');
+see(/Patch recommendation blocked · Stale target/);
+action('report');
+assert.match($('#inspector-fields').textContent,/patch_recommendedfalse/);
+$('#inspector').close();
+passed('Confirmed experiment cannot recommend a patch to a stale target');
+
+const visuals={
+  attachment:/Example snapshot/, scope:/Experiment scope/, blocked:/Candidate execution is blocked/,
+  activity:/Admitted a follow-up specialist/, evidence:/Bulk-read semantics/,
+  experiments:/Rejected · dropped duplicate rows/, diff:/Validated on pinned source/,
+  patch:/Recommended patch/, stale:/Patch recommendation blocked/,
+};
+for (const [name,expected] of Object.entries(visuals)) {
+  const visual = new JSDOM(fs.readFileSync(__dirname + '/prototype.html','utf8'),{
+    url:'file:///prototype.html#reference/'+name, runScripts:'dangerously', virtualConsole:console,
+  });
+  assert.match(visual.window.document.querySelector('#content').textContent,expected);
+  visual.window.close();
+}
+passed('Nine direct visual references open the expected repository review screens');
 assert.deepEqual(errors,[]);
 process.stdout.write(JSON.stringify({passed:checks.length,checks},null,2)+'\n');
 window.close();

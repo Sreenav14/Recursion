@@ -13,6 +13,11 @@
 @media(max-width:600px){.split,.columns{grid-template-columns:minmax(0,1fr)}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.hero .primary{width:100%}.panel{padding:14px}.row{align-items:flex-start}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;animation:none!important;transition:none!important}}
 </style>
+<style>
+.source-summary{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:12px;border:1px solid var(--line);border-radius:8px;background:var(--bg)}
+.path-list{list-style:none;padding:0;margin:0}.path-list code{overflow-wrap:anywhere}
+.diff{overflow:auto;max-height:26rem;padding:12px;background:var(--bg);border:1px solid var(--line);border-radius:8px;line-height:1.65}.diff span{display:block;min-width:max-content}.diff .add{color:var(--accent)}.diff .remove{color:var(--bad)}
+</style>
 </head>
 <body>
 <a class="skip" href="#content">Skip to content</a>
@@ -33,10 +38,42 @@
 const $ = (selector) => document.querySelector(selector);
 const escape = (value) => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const domains = {
+  repository: {
+    name:'Software improvement', title:'Faster inventory exports',
+    objective:'Reduce inventory export latency while preserving row order, duplicate SKUs, and missing-SKU behavior.',
+    metric:'Median export time', unit:'ms', threshold:15, reference:'Per-row lookups',
+    first:'Deduplicated output rows', next:'Batch lookups, preserve rows',
+    analyst:'Code path specialist', issue:'First candidate dropped duplicate rows',
+    cause:'The candidate reduced work by changing the output contract. Its performance is ineligible.',
+    recovery:'Admit a compatibility specialist to preserve output rows and batch only the lookups.',
+    hypothesis:'One request-scoped bulk lookup can replace repeated lookups while leaving export rows intact.',
+    inputs:'Pinned source, a minimal export harness and representative inventory records',
+    tool:'read_scoped_source_and_development_evidence', secondary:'Trace export from the handler to the catalog boundary',
+    sample:[[185,64,92],[193,61,96],[191,null,101]]
+  },
   computation: {name:'Controlled computation', title:'Faster list deduplication', objective:'Find a faster way to deduplicate a list of integers while preserving first-occurrence order.', metric:'Median batch time', unit:'ms', threshold:10, reference:'List membership', first:'Seen-set loop', next:'Ordered dictionary', analyst:'Correctness analyst', issue:'Seen-set gain was below the threshold', cause:'The first candidate cleared correctness but only reduced median batch time by 5%.', recovery:'Check duplicate density and compare the unused ordered-dictionary alternative.', hypothesis:'A registered alternative can reduce repeated membership checks while preserving exact output.', inputs:'Seeded integer workloads and exact first-occurrence order', tool:'read_development_evidence', secondary:'Check correctness on duplicate-heavy and unique inputs', sample:[[240,228,180],[253,241,196],[248,null,198]]},
   retrieval: {name:'Retrieval optimization', title:'Backup document search', objective:'Improve backup-document retrieval accuracy without increasing provider spending.', metric:'Recall@10', unit:'ratio', threshold:5, reference:'Baseline BM25', first:'BM25 · shorter normalization', next:'BM25 · alternate normalization', analyst:'Relevance analyst', issue:'First BM25 candidate missed the gain threshold', cause:'The first candidate improved development recall by only two percentage points.', recovery:'Review development misses on short documents and try the remaining approved BM25 configuration.', hypothesis:'Changing BM25 length normalization can improve document-level Recall@10.', inputs:'Frozen corpus, benchmark splits and evaluation protocol', tool:'read_development_evidence', secondary:'Review missed development queries', sample:[[.72,.74,.82],[.69,.71,.77],[.67,null,.73]]}
 };
 const panels = ['Activity','Experiments','Agents','Resources','Findings'];
+const runPanels = () => current()?.key === 'repository' ? [...panels.slice(0,-1),'Code','Findings'] : panels;
+const exampleSource = {name:'inventory-service.zip', snapshot:'example:inventory@a1b2c3d', example:true};
+const paths = [
+  ['inventory/export.py:14','Export entry point','Included','Owns output ordering and repeated lookups.'],
+  ['inventory/catalog.py:28','Catalog boundary','Contract stub','Keeps bulk and single-read semantics. Production credentials stay outside the harness.'],
+  ['tests/test_export.py:9','Compatibility cases','Included','Covers ordinary exports, duplicate and missing SKUs, and input order.'],
+  ['web/admin/','Admin UI','Excluded','Outside the traced path. Integration checks still exercise the caller boundary.'],
+];
+const patchLines = [
+  '--- a/inventory/export.py', '+++ b/inventory/export.py', '@@ -14,4 +14,8 @@',
+  ' def export_rows(rows, catalog):',
+  '-    return [{"sku": row.sku, "label": catalog.lookup(row.sku)}',
+  '+    rows = list(rows)',
+  '+    if not rows:',
+  '+        return []',
+  '+    labels = catalog.lookup_many(list(dict.fromkeys(row.sku for row in rows)))',
+  '+    return [{"sku": row.sku, "label": labels.get(row.sku)}',
+  '             for row in rows]', ' ',
+];
 const scopes = ['Research sandbox','Methods sandbox'];
 const drafts = new Map();
 const runs = new Map();
@@ -45,6 +82,7 @@ let trigger;
 const getDraft = () => drafts.get(scope) || {objective:'', domain:'auto'};
 const current = () => active && runs.get(active);
 const resolve = (draft) => {
+  if (draft.domain === 'repository' || (draft.domain === 'auto' && draft.source)) return 'repository';
   const computation = /dedup|duplicate integers|first.occurrence|python list/i.test(draft.objective);
   const retrieval = /retrieval|\brag\b|bm25|search (documents|relevance)/i.test(draft.objective);
   const suggested = computation === retrieval ? 'unsupported' : computation ? 'computation' : 'retrieval';
@@ -68,19 +106,24 @@ function readRoute() {
   const [target,panel] = location.hash.slice(1).split('/');
   if (runs.has(target)) {
     active = target; scope = current().scope;
-    go('run',panels.find(p => p.toLowerCase() === panel) || 'Activity',false);
+    go('run',runPanels().find(p => p.toLowerCase() === panel) || 'Activity',false);
+  } else if (target === 'reference' && openReference(panel)) {
+    return;
   } else go(['home','plan','projects','history','settings'].includes(target) ? target : 'home','Activity',false);
 }
 function home() {
   const draft = getDraft();
   return `<section class="panel hero stack"><h1>What do you want to discover?</h1><p class="muted">Describe a goal and review what Recursion can investigate, how it will test ideas, and when it should stop.</p>
     <form id="intake" class="stack"><label class="field">Research objective<textarea name="objective" maxlength="1000" required placeholder="Describe the outcome you want…">${escape(draft.objective)}</textarea></label>
-    <div class="row spread"><label class="field">Research method<select name="domain">${[['auto','Suggest a method'],['computation','Controlled computation'],['retrieval','Retrieval optimization'],['unsupported','Evidence synthesis (unavailable)']].map(([key,label])=>`<option value="${key}" ${draft.domain===key?'selected':''}>${label}</option>`).join('')}</select></label><button class="primary">Review research plan</button></div></form></section>
-    <section class="stack"><h2>Try an example objective</h2><div class="columns">${Object.entries(domains).map(([key,d])=>`<article class="panel stack"><h3>${d.title}</h3><p class="muted">${d.objective}</p>${button('Use objective','template-'+key)}</article>`).join('')}</div></section>`;
+    <div class="source-summary"><div><strong>Repository</strong><p class="muted" id="source-status">${draft.source?escape(draft.source.name)+(draft.source.example?' · Example snapshot':' · File selected locally. Preview does not ingest it.'):'Attach a source archive, or use the example repository.'}</p></div><div class="row">
+    ${button('Attach repository','attach-source')}${draft.source?button('Remove attachment','remove-source'):''}</div><input type="file" id="repository-file" accept=".zip,.tar,.tar.gz,.tgz" hidden aria-label="Repository archive"></div>
+    <div class="row spread"><label class="field">Research method<select name="domain">${[['auto','Suggest a method'],['repository','Improve software in a repository'],['computation','Controlled computation'],['retrieval','Retrieval optimization'],['unsupported','Evidence synthesis (unavailable)']].map(([key,label])=>`<option value="${key}" ${draft.domain===key?'selected':''}>${label}</option>`).join('')}</select></label><button class="primary">Review research plan</button></div></form></section>
+    <section class="stack"><h2>Try an example objective</h2><div class="columns">${Object.entries(domains).map(([key,d])=>`<article class="panel stack"><h3>${d.title}</h3><p class="muted">${d.objective}</p>${button(key==='repository'?'Use example repository':'Use objective','template-'+key)}</article>`).join('')}</div></section>`;
 }
 function plan() {
   const draft = getDraft(), key = resolve(draft), d = domains[key];
   if (!d || !draft.objective.trim()) return `<h1>Plan review</h1><p class="notice warn">This objective needs a supported research method. The preview supports controlled deduplication and retrieval comparisons. Evidence synthesis and arbitrary execution are unavailable.</p>${link('Edit objective','home')}`;
+  if (key === 'repository') return repositoryPlan(draft,d);
   const retrieval = key === 'retrieval';
   const resource = retrieval && !draft.resources;
   return `<h1>Review the research plan</h1><p class="muted">${d.name} · Proposed · Provider cap $0</p>
@@ -92,14 +135,56 @@ function plan() {
     ${resource?`<p class="notice warn">Missing retrieval inputs. Select the frozen example resources to continue in this preview.</p>${button('Use example resources','resources-ready')}`:`<p class="notice">Ready to simulate. Example inputs only.</p>`}
     <button type="button" class="primary" data-action="start" ${resource?'disabled':''}>Approve and start simulation</button>${link('Edit objective','home')}</section></div>`;
 }
+function scopeView() {
+  return `<section class="panel stack"><h2>Experiment scope</h2><p class="muted">Export handler → row formatter → catalog boundary. A catalog contract stub and synthetic rows replace the service. The baseline and candidate use the same workload and harness.</p>
+    <ul class="path-list">${paths.map(([path,role,status,note],i)=>`<li class="line row spread"><div><h3><code>${path}</code></h3><p class="muted">${role} · ${status}</p></div>${button('Inspect scope','path-'+i)}</li>`).join('')}</ul>
+    <details><summary>Environment and limits</summary><p>Example: pinned runtime · one isolated measurement slot · network disabled · synthetic inputs only · one read-only base snapshot and disposable write layer.</p></details></section>`;
+}
+function repositoryPlan(draft,d) {
+  const example = draft.source?.example;
+  const baseline = draft.baseline || 'Pending';
+  return `<h1>Review the repository experiment</h1><p class="muted">Software improvement · Example execution · Provider cap $0</p>
+    <section class="panel stack"><h2>Research brief</h2><p>${escape(draft.objective)}</p><p>${d.hypothesis}</p><p>Original repository access: read-only. Patch delivery: review only.</p></section>
+    ${example?`<div class="split">${scopeView()}<section class="panel stack"><h2>Baseline equivalence</h2><p><code>${escape(draft.source.snapshot)}</code></p>
+      <p>Compare the source-path reference with the minimal harness for row order, duplicates, missing SKUs and errors. Candidate execution requires matching behavior.</p>
+      <p class="notice ${baseline==='Mismatch'?'warn':''}"><strong>${baseline}</strong> · ${baseline==='Matched'?'Four example cases agree.':baseline==='Mismatch'?'The harness changed the missing-SKU result. Candidate execution is blocked.':'Run the example preflight to check the extracted baseline.'}</p>
+      <details><summary>Preview scenario</summary><label class="field">Baseline result<select id="baseline-mode"><option value="match">Equivalent harness</option><option value="mismatch" ${draft.baselineMode==='mismatch'?'selected':''}>Mismatch on missing SKU</option></select></label>
+      <label class="field">Integration target<select id="target-mode"><option value="pinned">Matches the pinned snapshot</option><option value="changed" ${draft.targetMode==='changed'?'selected':''}>Target source changed</option></select></label></details>
+      ${button('Run example baseline check','baseline-check')}
+      <button class="primary" data-action="start" ${baseline!=='Matched'?'disabled':''}>Approve and start simulation</button></section></div>`:`<p class="notice warn">${draft.source?'This local archive is selected but has no ingested snapshot. Use the example to preview discovery and execution.':'A repository snapshot is required before source discovery.'}</p>`}
+    ${link('Edit objective or attachment','home')}`;
+}
 function start() {
   const draft = getDraft(), key = resolve(draft), d = domains[key], input = $('#threshold');
-  if (!d || !input || !input.reportValidity() || (key === 'retrieval' && !draft.resources)) return;
+  if (!d || (key === 'repository' ? !draft.source?.example || draft.baseline!=='Matched'
+    : !input || !input.reportValidity() || (key === 'retrieval' && !draft.resources))) return;
+  newRun(draft,key,input?.valueAsNumber ?? d.threshold);
+  go('run');
+}
+function newRun(draft,key,threshold) {
   active = 'demo-' + String(runs.size+1).padStart(3,'0');
-  runs.set(active,{id:active,scope,key,objective:draft.objective,threshold:input.valueAsNumber,step:0,state:'Running',observed:false,events:[],issue:false,sealed:false});
+  runs.set(active,{id:active,scope,key,objective:draft.objective,threshold,step:0,state:'Running',observed:false,events:[],issue:false,sealed:false,
+    source:draft.source, baseline:draft.baseline, targetMode:draft.targetMode});
   round='all'; format='lanes'; stage='development'; order='best';
   commit('supervisor','Plan approved','Proposed objective, limits and inputs are pinned.',1);
-  go('run');
+}
+function openReference(name) {
+  const views = {attachment:['home'],scope:['plan'],blocked:['plan'],activity:['run','Activity',2],
+    evidence:['run','Resources',3],experiments:['run','Experiments',4],diff:['run','Code',6],
+    patch:['run','Findings',6],stale:['run','Findings',6]};
+  if (!Object.hasOwn(views,name)) return false;
+  const [page,panel,step]=views[name], d=domains.repository;
+  scope='Repository design reference';
+  const draft={objective:d.objective,domain:'repository',source:exampleSource,
+    baseline:name==='blocked'?'Mismatch':page==='plan'?'Pending':'Matched',
+    baselineMode:name==='blocked'?'mismatch':'match',targetMode:name==='stale'?'changed':'pinned'};
+  drafts.set(scope,draft);
+  if (page==='run') {
+    newRun(draft,'repository',d.threshold);
+    for (let n=0;n<step;n++) advance();
+  }
+  go(page,panel,false);
+  return true;
 }
 function commit(actor,title,note,iteration) {
   const events = current().events;
@@ -112,6 +197,8 @@ function gain(run, values, index) {
 function qualifies(run,value) {
   return value !== null && value > 0 && (run.key === 'retrieval' ? value > run.threshold : value >= run.threshold);
 }
+const rejected = (run, index) => run.key === 'repository' && index === 1;
+const confirmedStage = run => run.sealed && run.step >= 5;
 function advance() {
   const r = current(), d = domains[r.key];
   if (r.state === 'Pausing' || r.state === 'Canceling') {
@@ -120,16 +207,17 @@ function advance() {
     commit('system',r.state,'Simulated safe point reached. No new work dispatched.',r.step<2?1:2);
     return;
   }
-  if (r.state !== 'Running' && r.state !== 'Finalizing') return;
+  if (!['Running','Finalizing','Integrating'].includes(r.state)) return;
   r.step++;
   switch (r.step) {
     case 1:
       commit('investigation',d.analyst+' started',d.secondary+'.',1);
-      commit('experiment','Baseline and first candidate started','Independent measurement waits for committed execution evidence.',1);
+      if (r.key==='repository') commit('investigation','External research source reviewed','Example approved reference: catalog bulk-read contract. No network request was made.',1);
+      commit('experiment',r.key==='repository'?'First isolated candidate started':'Baseline and first candidate started','Independent measurement waits for committed execution evidence.',1);
       break;
     case 2:
       r.observed = true;
-      r.issue = !qualifies(r,gain(r,d.sample[0],1));
+      r.issue = rejected(r,1) || !qualifies(r,gain(r,d.sample[0],1));
       commit('evaluator','First comparison committed',r.issue?d.issue:'The first candidate cleared the development threshold.',1);
       commit('supervisor',r.issue?'Admitted a follow-up specialist':'Admitted an independent challenge',r.issue?d.recovery:'Test the remaining distinct approved alternative before validation.',2);
       break;
@@ -139,7 +227,7 @@ function advance() {
       break;
     case 4:
       commit('evaluator','Development and validation committed','The complete comparable set is available for selection.',2);
-      r.finalist = [1,2].filter(i=>qualifies(r,gain(r,d.sample[1],i))).sort((a,b)=>gain(r,d.sample[1],b)-gain(r,d.sample[1],a)||a-b)[0];
+      r.finalist = [1,2].filter(i=>!rejected(r,i)&&qualifies(r,gain(r,d.sample[1],i))).sort((a,b)=>gain(r,d.sample[1],b)-gain(r,d.sample[1],a)||a-b)[0];
       r.sealed = Boolean(r.finalist);
       if (r.sealed) {
         r.state = 'Finalizing';
@@ -153,7 +241,18 @@ function advance() {
       r.state = 'Completed';
       r.outcome = qualifies(r,gain(r,d.sample[2],r.finalist)) ? 'Simulated improvement confirmed' : 'Keep baseline';
       commit('evaluator','Independent confirmation committed',r.outcome+'.',2);
-      commit('publisher','Example report published','The simulated result and limitations can be exported.',2);
+      if (r.key==='repository' && r.outcome==='Simulated improvement confirmed') {
+        r.state='Integrating';
+        commit('experiment','Patch mapping queued','Map the verified edit onto the pinned source and validate in a disposable copy.',2);
+      } else commit('publisher','Example report published','The simulated result and limitations can be exported.',2);
+      break;
+    case 6:
+      r.state='Completed';
+      r.integration=r.targetMode==='changed'?'Stale target':'Validated on pinned source';
+      commit('evaluator',r.integration,r.targetMode==='changed'
+        ?'Source moved. Recommendation blocked until clean mapping and full revalidation.'
+        :'Example patch mapped, caller checks passed, and no original source was written.',2);
+      commit('publisher','Example report published','Patch and integration status are recorded separately from experimental evidence.',2);
       break;
   }
 }
@@ -161,17 +260,18 @@ function formatValue(value,d) { return value == null?'—':d.unit==='ratio'?valu
 function gainText(run,value) { return value==null?'—':value.toFixed(1)+(run.key==='retrieval'?' pp':'%'); }
 function runView() {
   const r=current(), d=domains[r.key], terminal=['Completed','Canceled'].includes(r.state), draining=['Pausing','Canceling'].includes(r.state);
-  const observed = r.observed ? Math.max(...d.sample[0].slice(1,r.step>=4?3:2).map((_,i)=>gain(r,d.sample[0],i+1))) : null;
-  const confirmed = r.step===5 ? gain(r,d.sample[2],r.finalist) : null;
+  const observedValues = [1,2].filter(i=>r.observed && (r.step>=4 || i===1) && !rejected(r,i)).map(i=>gain(r,d.sample[0],i));
+  const observed = observedValues.length ? Math.max(...observedValues) : null;
+  const confirmed = confirmedStage(r) ? gain(r,d.sample[2],r.finalist) : null;
   const actions = (terminal?button('Open findings','view-Findings','primary'):
     (r.state==='Paused'?button('Resume','resume','primary'):button(draining?'Reach safe point':'Advance simulation','advance','primary'))+
     (r.state==='Running'?button('Pause','pause'):'')+
     (['Running','Paused','Pausing'].includes(r.state)?button('Cancel','cancel'):''));
   return `<header class="stack"><div class="row spread"><span class="muted">${d.name} · <span class="mono">${r.id}</span></span><strong>${r.state} · Simulation</strong></div>
-    <h1>${d.title}</h1><p>${escape(r.objective)}</p><div class="row spread"><p class="muted">${terminal?'Review findings and the evidence behind the outcome.':draining?'Waiting for the simulated in-flight work to settle.':r.state==='Paused'?'Continue from the last committed event when ready.':r.sealed?'Independent confirmation is pending.':'Inspect current work or advance the example.'}</p><div class="row">${actions}</div></div></header>
+    <h1>${d.title}</h1><p>${escape(r.objective)}</p><div class="row spread"><p class="muted">${terminal?'Review findings and the evidence behind the outcome.':draining?'Waiting for the simulated in-flight work to settle.':r.state==='Paused'?'Continue from the last committed event when ready.':r.state==='Integrating'?'Confirmation passed in the example. Patch integration is pending.':r.sealed?'Independent confirmation is pending.':'Inspect current work or advance the example.'}</p><div class="row">${actions}</div></div></header>
     <dl class="metrics"><div><dt>Committed events</dt><dd>${r.events.length}</dd></div><div><dt>Best observed · development</dt><dd>${gainText(r,observed)}</dd></div><div><dt>Confirmation · sealed pair</dt><dd>${gainText(r,confirmed)}</dd></div><div><dt>Provider spend · cap</dt><dd>$0 / $0</dd></div></dl>
-    <nav class="run-nav" aria-label="Research run">${panels.map(p=>`<button type="button" data-action="view-${p}" ${p===tab?'aria-current="page"':''}>${p}</button>`).join('')}</nav>
-    ${({Activity:activity,Experiments:experiments,Agents:agents,Resources:resources,Findings:findings})[tab](r,d)}`;
+    <nav class="run-nav" aria-label="Research run">${runPanels().map(p=>`<button type="button" data-action="view-${p}" ${p===tab?'aria-current="page"':''}>${p}</button>`).join('')}</nav>
+    ${({Activity:activity,Experiments:experiments,Agents:agents,Resources:resources,Code:codeView,Findings:findings})[tab](r,d)}`;
 }
 function activity(r,d) {
   const events=r.events.filter(e=>round==='all'||e.iteration===Number(round));
@@ -187,32 +287,50 @@ function activity(r,d) {
 function experiments(r,d) {
   const s=['development','validation','confirmation'].indexOf(stage);
   const values=d.sample[s];
-  const indices=s===0&&r.observed?(r.step>=4?[0,1,2]:[0,1]):s===1&&r.step>=4?[0,1,2]:s===2&&r.step===5?[0,r.finalist]:[];
+  const indices=s===0&&r.observed?(r.step>=4?[0,1,2]:[0,1]):s===1&&r.step>=4?(r.key==='repository'?[0,2]:[0,1,2]):s===2&&confirmedStage(r)?[0,r.finalist]:[];
   const names=[d.reference,d.first,d.next];
   if (order==='best') indices.sort((a,b)=>(r.key==='retrieval'?values[b]-values[a]:values[a]-values[b])||a-b);
   return `<section class="panel stack"><div class="row spread"><h2>Compare experiments</h2><div class="row"><label class="field">Evidence stage<select id="stage">${['development','validation','confirmation'].map(x=>`<option ${stage===x?'selected':''}>${x}</option>`).join('')}</select></label><label class="field">Sort<select id="order"><option value="best" ${order==='best'?'selected':''}>${r.key==='retrieval'?'Highest recall':'Fastest time'} first</option><option value="id" ${order==='id'?'selected':''}>Experiment order</option></select></label></div></div>
     <p class="muted">Example values · Same inputs within the selected stage · ${d.metric}</p>
-    ${indices.length?`<div class="table-wrap" tabindex="0" role="region" aria-label="Experiment results"><table><thead><tr><th>Configuration</th><th>${d.metric}</th><th>Decision</th><th>Evidence</th></tr></thead><tbody>${indices.map(i=>`<tr><td>${names[i]}${i===0?' (baseline)':''}</td><td>${formatValue(values[i],d)}</td><td>${i===0?'Reference':qualifies(r,gain(r,values,i))?'Meets example threshold':'Below threshold'}</td><td>${button('Inspect','score-'+s+'-'+i)}</td></tr>`).join('')}</tbody></table></div>`:'<p class="notice">No results for this stage yet.</p>'}</section>`;
+    ${indices.length?`<div class="table-wrap" tabindex="0" role="region" aria-label="Experiment results"><table><thead><tr><th>Configuration</th><th>${d.metric}</th><th>Decision</th><th>Evidence</th></tr></thead><tbody>${indices.map(i=>`<tr><td>${names[i]}${i===0?' (baseline)':''}</td><td>${formatValue(values[i],d)}</td><td>${i===0?'Reference':rejected(r,i)?'Rejected · dropped duplicate rows':qualifies(r,gain(r,values,i))?'Meets example threshold':'Below threshold'}</td><td>${button('Inspect','score-'+s+'-'+i)}</td></tr>`).join('')}</tbody></table></div>`:'<p class="notice">No results for this stage yet.</p>'}</section>`;
 }
 function agents(r,d) {
   return `<section class="panel stack"><h2>Specialists</h2><div class="line row spread"><div><h3>${d.analyst}</h3><p class="muted">Round 1 · ${r.step>=2?'Completed':r.step===1?'Running':'Queued'}</p></div>${button('Inspect specialist','agent-1')}</div>
     ${r.step>=2?`<div class="line row spread"><div><h3>Follow-up specialist</h3><p class="muted">Round 2 · ${r.state==='Canceled'&&r.step<4?'Canceled':r.step>=4?'Retired · Evidence retained':r.step===3?'Running':'Admitted'}</p></div>${button('Inspect specialist','agent-2')}</div>`:''}</section>`;
 }
 function resources(r,d) {
+  if (r.key==='repository') return `<section class="panel stack"><h2>Research evidence</h2>
+    <div class="line"><h3>Internal · Export path and compatibility tests</h3><p class="muted">Scoped to the pinned example source.</p>${button('Inspect internal evidence','path-0')}</div>
+    <div class="line"><h3>External · Bulk-read semantics</h3><p class="muted">Supplied example reference with an independently reviewable version. Live external lookup is disabled in this preview.</p>${button('Inspect source record','reference-source')}</div>
+    ${r.issue?`<div class="line"><h3>Rejected experiment · Changed row cardinality</h3><p>Retained for follow-up specialists and later research.</p>${button('Inspect rejection','score-0-1')}</div>`:''}
+    </section>`;
   return `<section class="panel stack"><h2>Research resources</h2><p>${d.inputs}</p><p class="muted">The example pins stage-specific inputs. Confirmation material is evaluator-owned. The preview does not upload resources.</p>${button('Inspect input summary','manifest')}</section>`;
+}
+function codeView(r) {
+  const confirmed = confirmedStage(r) && r.outcome==='Simulated improvement confirmed';
+  return `<p class="notice">Pinned source <code>${escape(r.source.snapshot)}</code> · Baseline equivalence ${r.baseline.toLowerCase()} in the example · Read-only original</p>
+    <div class="split">${scopeView()}<section class="panel stack"><h2>Proposed code change</h2>
+    ${!confirmed?'<p class="muted">Diff review becomes available after the selected candidate clears independent confirmation.</p>':`<p class="${r.integration==='Stale target'?'warn':'muted'}">${r.integration||'Integration checks pending'}</p>
+      <p>Change only the export lookup. Preserve output ordering, duplicate rows and missing-SKU behavior.</p>
+      <pre class="diff" tabindex="0" aria-label="Illustrative unified diff"><code>${patchLines.map(line=>`<span class="${line.startsWith('+')?'add':line.startsWith('-')?'remove':''}">${escape(line)}</span>`).join('')}</code></pre>
+      <p class="muted">${r.integration==='Validated on pinned source'?'Example checks: clean application to the pinned source, export compatibility cases, caller smoke check.':'The experimental result alone does not authorize a patch recommendation.'}</p>`}</section></div>`;
 }
 function findings(r,d) {
   if (r.state==='Canceled') return '<section class="panel stack"><h2>Run canceled</h2><p>Committed examples remain visible. There is no final recommendation.</p></section>';
   if (r.state!=='Completed') return '<section class="panel stack"><h2>Report pending</h2><p>Review experiments for provisional observations. A recommendation requires completed evaluation.</p></section>';
+  const patch = r.key==='repository' && confirmedStage(r) && r.outcome==='Simulated improvement confirmed';
   return `<section class="panel stack"><h2>${r.outcome}</h2><p class="muted">${r.sealed?'The example report records the validation selection and sealed confirmation.':'No candidate qualified in example validation.'} All values are simulated.</p>
+    ${patch?`<h3>${r.integration==='Validated on pinned source'?'Recommended patch · Batch catalog lookups':'Patch recommendation blocked · Stale target'}</h3><p>Review the file changes and example integration result. The original repository remains read-only.</p>${button('Review code diff','view-Code')}`:''}
     <div class="row">${button('Inspect report','report')}${button('Export example JSON','export','primary')}</div></section>`;
 }
 function report(r) {
   const d=domains[r.key];
-  return {simulated:true,run_id:r.id,objective:r.objective,domain:r.key,outcome:r.outcome,metric:d.metric,threshold:r.threshold,confirmation:r.step===5?gain(r,d.sample[2],r.finalist):null,provider_spend_micros:0,limitation:'Illustrative values only'};
+  return {simulated:true,run_id:r.id,objective:r.objective,domain:r.key,outcome:r.outcome,metric:d.metric,threshold:r.threshold,confirmation:confirmedStage(r)?gain(r,d.sample[2],r.finalist):null,
+    ...(r.key==='repository'?{source_snapshot:r.source.snapshot,baseline_equivalence:r.baseline,integration:r.integration??'Not reached',patch_recommended:r.integration==='Validated on pinned source'}:{}),
+    provider_spend_micros:0,limitation:'Illustrative values only'};
 }
 function inspect(action, source) {
-  const r=current(), d=domains[r.key], [kind,a,b]=action.split('-');
+  const r=current(), d=domains[r?.key], [kind,a,b]=action.split('-');
   let title, fields;
   if (kind==='event') {
     const e=r.events[Number(a)-1]; title=e.title; fields={Event:e.seq,Actor:e.actor,Round:e.iteration,Time:e.minute,Evidence:e.note};
@@ -221,7 +339,13 @@ function inspect(action, source) {
     fields={Task:r.id+'-task-'+a,Round:a,Reason:a==='1'?d.secondary:r.issue?d.recovery:'Challenge the first comparison',Decision:a==='1'?'Plan approved':r.issue?'Admitted a follow-up specialist':'Admitted an independent challenge',Tool:d.tool,Limits:'One bounded tool use · development evidence only'};
   } else if (kind==='score') {
     title=[d.reference,d.first,d.next][Number(b)];
-    fields={Run:r.id,Stage:['Development','Validation','Confirmation'][Number(a)],Attempt:'Example '+a+'-'+b,Operator:r.key==='retrieval'?'retrieval.bm25 (illustrative)':'python.dedup.v1 (illustrative)',Metric:d.metric,Value:formatValue(d.sample[Number(a)][Number(b)],d),Gain:gainText(r,gain(r,d.sample[Number(a)],Number(b))),Manifest:'Example stage '+a+' · no real digest',Limitations:'No measured or persisted evidence'};
+    const excluded=rejected(r,Number(b));
+    fields={Run:r.id,Stage:['Development','Validation','Confirmation'][Number(a)],Attempt:'Example '+a+'-'+b,Operator:d.name+' (illustrative)',Metric:d.metric,Value:formatValue(d.sample[Number(a)][Number(b)],d),Gain:excluded?'Ineligible · behavior changed':gainText(r,gain(r,d.sample[Number(a)],Number(b))),Manifest:'Example stage '+a+' · no real digest',Limitations:'No measured or persisted evidence'};
+  } else if (kind==='path') {
+    const [path,role,status,note]=paths[Number(a)];
+    title=role; fields={Path:path,Scope:status,Reason:note,Snapshot:exampleSource.snapshot};
+  } else if (kind==='reference') {
+    title='External research evidence'; fields={Title:'Catalog bulk-read contract',Source:'Supplied illustrative documentation',Version:'example-v2',Finding:'Batch the I/O; preserve output row order and duplicates in the caller.',Transfer:'No repository data or query was sent externally.'};
   } else if (kind==='manifest') {
     title='Input summary'; fields={Inputs:d.inputs,Version:'Example only',Confirmation:'Evaluator-owned',Limitations:'No real digest or artifact'};
   } else {
@@ -240,7 +364,7 @@ function render() {
   document.querySelectorAll('#global-nav [data-route]').forEach(el=>el.dataset.route===route?el.setAttribute('aria-current','page'):el.removeAttribute('aria-current'));
   const content={
     home,plan,run:runView,
-    projects:()=>`<h1>Projects</h1><section class="panel stack"><label class="field">Preview project<select id="scope">${scopes.map(s=>`<option ${s===scope?'selected':''}>${s}</option>`).join('')}</select></label><p class="muted">Drafts and example history are scoped to this project for the current page session.</p>${link('Write a research objective','home')}</section>`,
+    projects:()=>`<h1>Projects</h1><section class="panel stack"><label class="field">Preview project<select id="scope">${(scopes.includes(scope)?scopes:[...scopes,scope]).map(s=>`<option ${s===scope?'selected':''}>${s}</option>`).join('')}</select></label><p class="muted">Drafts and example history are scoped to this project for the current page session.</p>${link('Write a research objective','home')}</section>`,
     history:()=>`<h1>Research history</h1><section class="panel stack">${Array.from(runs.values()).filter(r=>r.scope===scope).reverse().map(r=>`<div class="line row spread"><div><h2>${escape(r.objective)}</h2><p class="muted">${r.id} · ${r.state} · Simulated</p></div>${button('Open run','open-'+r.id)}</div>`).join('')||'<p>No preview runs in this project.</p>'}</section>`,
     settings:()=>`<h1>Settings</h1><section class="panel stack"><h2>Appearance</h2>${button('Toggle light or dark theme','theme')}<h2>Preview capabilities</h2><p class="muted">The preview runs in this page. Worker readiness, uploads and provider access require a connected application.</p></section>`
   };
@@ -265,12 +389,25 @@ document.addEventListener('submit',event=>{
 document.addEventListener('input',event=>{
   if (event.target.matches('#intake textarea,#intake select')) {
     const previous=getDraft(), data=new FormData($('#intake'));
-    drafts.set(scope,{objective:data.get('objective'),domain:data.get('domain'),resources:previous.domain===data.get('domain')&&previous.resources,threshold:previous.domain===data.get('domain')?previous.threshold:undefined});
+    drafts.set(scope,{...previous,objective:data.get('objective'),domain:data.get('domain'),resources:previous.domain===data.get('domain')&&previous.resources,
+      threshold:previous.domain===data.get('domain')?previous.threshold:undefined,
+      baseline:previous.objective===data.get('objective')&&previous.domain===data.get('domain')?previous.baseline:undefined});
   }
   if (event.target.id==='threshold' && event.target.validity.valid) getDraft().threshold=event.target.valueAsNumber;
 });
 document.addEventListener('change',event=>{
   const {id,value}=event.target;
+  if (id==='repository-file') {
+    const file=event.target.files[0];
+    if (!file) return;
+    drafts.set(scope,{...getDraft(),source:{name:file.name,example:false},domain:'repository',baseline:undefined});
+    render(); $('[data-action=remove-source]').focus(); return;
+  }
+  if (id==='baseline-mode') {
+    getDraft().baselineMode=value; getDraft().baseline=undefined;
+    render(); $('[data-action=baseline-check]').focus(); return;
+  }
+  if (id==='target-mode') {getDraft().targetMode=value;return;}
   if (id==='scope') {scope=value;active=undefined;}
   else if (id==='round') round=value;
   else if (id==='stage') stage=value;
@@ -283,7 +420,21 @@ document.addEventListener('click',event=>{
   if (!target || target.disabled) return;
   if (target.dataset.route) {go(target.dataset.route);return;}
   const action=target.dataset.action, r=current();
-  if (action.startsWith('template-')) {const key=action.slice(9);drafts.set(scope,{objective:domains[key].objective,domain:key});render();$('#intake textarea').focus();return;}
+  if (action.startsWith('template-')) {
+    const key=action.slice(9);
+    drafts.set(scope,{objective:domains[key].objective,domain:key,source:key==='repository'?exampleSource:undefined});
+    render();$('#intake textarea').focus();return;
+  }
+  if (action==='attach-source') {$('#repository-file').click();return;}
+  if (action==='remove-source') {
+    drafts.set(scope,{...getDraft(),source:undefined,baseline:undefined});
+    render(); $('[data-action=attach-source]').focus();return;
+  }
+  if (action==='baseline-check') {
+    const draft=getDraft();
+    if (draft.source?.example) draft.baseline=draft.baselineMode==='mismatch'?'Mismatch':'Matched';
+    render(); $(draft.baseline==='Matched'?'[data-action=start]':'[data-action=baseline-check]').focus();return;
+  }
   if (action==='start') {start();return;}
   if (action==='resources-ready') {getDraft().resources=true;render();$('[data-action=start]').focus();return;}
   if (action.startsWith('open-')) {active=action.slice(5);round='all';stage='development';go('run');return;}
