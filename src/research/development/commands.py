@@ -751,7 +751,7 @@ def cmd_up(args) -> int:
             _ensure_infra_running(settings, root, reconcile=True)
         current_rev, head_rev, db_err = check_alembic_schema(settings, root)
     else:
-        _, current_rev = primary_profile.inspect_database(root)
+        current_rev = primary["PRIMARY_REVISION"]
         head_rev = primary_profile.REVISION
         db_err = None
     if db_err:

@@ -5,7 +5,6 @@ import json
 from os import pathsep
 from pathlib import Path
 import re
-import runpy
 import socket
 import subprocess
 import sys
@@ -142,6 +141,7 @@ MIGRATION_FUNCTIONS = (
 _SCHEMA_PROOFS = tuple("|".join("t" if i < installed else "f" for i in range(len(MIGRATION_FUNCTIONS)))
                        for installed in (0, 2, 3, 4, 6, 7, 8, 10, 11, 15, 15, 15, 15, 15, 15))
 MARKER = ".local/recursion-primary.json"
+PRIVATE_DIRECTORY = ".local/dev-rehearsal-071-087"
 SELECTION = {"container": CONTAINER, "database": DATABASE}
 REGULAR_WORKSPACE = "3908aa48-e7f0-5693-99fe-49fc8f9ebcd5"
 REGULAR_NEW_PROJECTS_SINCE = "2026-12-06T19:33:00Z"
@@ -217,6 +217,13 @@ def selected(root):
     if OwnerPilotReplayStore._file(path).st_size > 1024 or json.loads(path.read_text(encoding="utf-8")) != SELECTION:
         raise RuntimeError("Invalid Recursion primary database selection; no fallback to the old database.")
     return True
+
+
+def private_directory(root):
+    directory = root / PRIVATE_DIRECTORY
+    OwnerPilotReplayStore._safe_directory(directory.parent)
+    OwnerPilotReplayStore._safe_directory(directory)
+    return directory
 
 
 def _docker(root, *args):
@@ -361,10 +368,9 @@ END $check$;
 
 
 def prepare(root, *, start_infra):
-    directory = root / ".local" / "dev-rehearsal-071-087"
-    OwnerPilotReplayStore._safe_directory(directory)
-    adapter = directory / "launch_integrated.py"
-    OwnerPilotReplayStore._file(adapter)
+    from ..api.settings import merge_environment
+    from .primary_runtime import build_primary_runtime
+
     if start_infra:
         # Never run Compose here: it would start the original database.
         for name, label in (
@@ -377,11 +383,9 @@ def prepare(root, *, start_infra):
                 raise RuntimeError(f"Existing {name} service identity did not match; no substitute was created.")
             if _docker(root, "inspect", "--format", "{{.State.Running}}", name) != "true":
                 _docker(root, "start", name)
-    inspect_database(root)
-    primary = runpy.run_path(str(adapter), run_name="recursion_primary_profile")
-    from ..api.settings import merge_environment
-
-    env = merge_environment()
+    port, revision = inspect_database(root)
+    env = merge_environment(env_file=root / ".env")
+    primary = build_primary_runtime(root, port=port, revision=revision, old=env)
     primary = configure_kafka(root, primary, env)
     if any(name == "evaluation" and worker_env.get("RECURSION_ENABLE_NUMERIC_IMPORT") == "1"
            for name, _, worker_env in primary["PRIMARY_WORKERS"]):

@@ -36,7 +36,7 @@ uv run --locked --extra agents --extra models --env-file .env research research-
 
 ## Container integration and deployment checks
 
-For normal local work, use the [uv-first workflow](docs/operations/local-development.md) at `http://127.0.0.1:5175`. The Compose commands in this section are for an explicitly selected integration or deployment environment. Running base Compose alongside the native workflow can create another set of data services.
+For normal local work, use `research dev up` and open `http://127.0.0.1:5175`. The Compose commands in this section are for an explicitly selected integration or deployment environment. Running base Compose alongside the native workflow can create another set of data services.
 
 Copy `.env.example` to `.env` and fill in the local credentials. Use distinct strong passwords for the OpenSearch administrator and benchmark runner. Set `RECURSION_MINIO_KMS_SECRET_KEY` to a key name followed by a colon and 32 random bytes encoded as Base64. Save the key securely with the backup plan for the MinIO volume. Docker Desktop runs the Linux containers. [MinIO key format and recovery](https://github.com/minio/minio/blob/RELEASE.2025-10-15T17-29-55Z/docs/kms/IAM.md)
 
@@ -69,13 +69,14 @@ The schema harness runs role bootstrap twice, applies Alembic, and runs the M1 t
 
 ### UV-first local development (Windows 11 / PowerShell / Docker Desktop)
 
-For everyday host-native Python and React development without rebuilding application Docker images, see the [local uv-first development guide](docs/operations/local-development.md). It runs PostgreSQL, OpenSearch, and MinIO in Docker (`recursion-dev` via `compose.dev.yaml` on loopback ports `15432`/`19200`/`19000`) while running FastAPI with auto-reload (`127.0.0.1:18000`), Vite HMR (`127.0.0.1:5175`), and trusted workers natively via `uv`:
+Start the API, Vite, and the existing workers together. The API listens on `127.0.0.1:18000` and Vite on `127.0.0.1:5175`.
 
 ```powershell
-uv sync --locked --all-extras --group dev
-uv run --locked --all-extras research dev setup --migrate
-uv run --locked --all-extras research dev up --local-sign-in
+uv run --locked --all-extras research dev up --local-sign-in --detach
+uv run --locked --all-extras research dev status
 ```
+
+On a checkout with `.local/recursion-primary.json`, the supervisor verifies the selected existing PostgreSQL container and uses the matching scoped login credentials from `.local/dev-rehearsal-071-087/primary-credentials.dpapi`. This file is Git-ignored and protected by Windows DPAPI for the current user. The root `.env` still supplies shared application settings, while its original Compose database credentials are used only for the original environment. If the selected primary credentials are missing or rejected, startup stops and reports the affected configuration or login. `research dev down` stops the supervised app and workers.
 
 ### Container deployment overlays
 
