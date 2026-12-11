@@ -322,6 +322,10 @@ it("saves a verified memory-architecture interpretation with no experiment defau
     expected_outcomes: ["Explain practical trade-offs"], deliverables: ["An architecture recommendation"],
     explicit_constraint_quotes: ["without excess cost"], inferred_constraints: [],
     assumptions: [], success_criteria: ["Compare cost and reliability"],
+    needs: [
+      { resource: "Architecture documentation", purpose: "Compare durability guarantees.", required: true },
+      { resource: "Sample traffic", purpose: "Improve the cost estimate.", required: false },
+    ],
     declared_constraints: [], unspecified_information: [], clarifying_questions: [],
   };
   client.interpretObjective.mockResolvedValue({ ...interpretation, receipt: "a".repeat(64) });
@@ -335,6 +339,10 @@ it("saves a verified memory-architecture interpretation with no experiment defau
   expect(save).toBeDisabled();
   fireEvent.click(interpret);
   expect(await screen.findByText(interpretation.intent)).toBeVisible();
+  expect(screen.getByText("Compare durability guarantees.")).toBeVisible();
+  expect(screen.getByText("Improve the cost estimate.")).toBeVisible();
+  expect(screen.getByText("Required for a supported answer")).toBeVisible();
+  expect(client.interpretObjective).toHaveBeenCalledTimes(1);
   fireEvent.click(save);
   await waitFor(() => expect(client.createResearchPlan).toHaveBeenCalledWith(scope, expect.objectContaining({
     objective, domain: "auto", objective_understanding: { interpretation, clarification_answers: [] },

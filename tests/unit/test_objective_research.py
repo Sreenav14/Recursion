@@ -140,6 +140,26 @@ class ObjectiveResearchTests(unittest.TestCase):
                 self.assertEqual(captured[1][2]["criteria"], criteria)
                 self.assertGreater(result["hypotheses"][0]["criterion_overlap"], 0)
 
+        from research.orchestration.objective_research import InvestigationMethod
+        for needs in ([], [need.model_dump() for need in proposal.needs]):
+            review["interpretation"]["needs"] = needs
+            prompts = []
+
+            def reuse(route, operation, request):
+                prompts.append(json.loads(request.structured_input))
+                if route == "planner":
+                    self.assertIs(request.structured_contract, InvestigationMethod)
+                    return InvestigationMethod.model_validate(proposal.model_dump(exclude={"needs"}))
+                return finding
+
+            conduct_objective_study(plan_id=uuid4(), plan=plan, runtime=runtime, call=reuse,
+                                    gather=lambda *_: [], alive=lambda: True,
+                                    budget=SimpleNamespace(max_calls=2, max_iterations=0))
+            self.assertEqual(len(prompts), 2)
+            for prompt in prompts:
+                self.assertEqual(prompt["objective_understanding"]["interpretation"]["needs"], needs)
+                self.assertNotIn("needs", prompt)
+
     def test_shorter_retry_can_recover_or_skip_without_losing_another_specialist(self):
         runtime = SimpleNamespace(plan_route_id="planner", model_profiles={"research": "research"},
                                   specialist_route_by_logical_model={"research": "specialist"})

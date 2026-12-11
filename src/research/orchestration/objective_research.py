@@ -24,7 +24,7 @@ from ..intelligence.litellm_adapter import LiteLLMRequestError
 from ..kernel import fingerprint
 from ..knowledge.project_evidence import ProjectEvidenceUnavailable
 from ..kernel.contracts import Contract
-from ..kernel.research_contracts import ObjectiveModelBudget, PlannedScalarReference, ReviewedObjective
+from ..kernel.research_contracts import InvestigationNeed, ObjectiveModelBudget, PlannedScalarReference, ReviewedObjective
 from .objective_completeness import (
     ObjectiveRequirement, ObjectiveRequirements, approved_python_resource_requirements, assess_objective_workspace,
     objective_requirements_receipt,
@@ -48,15 +48,12 @@ class ObjectiveProposal(Contract):
     specialists: Annotated[list[SpecialistProposal], Field(min_length=1, max_length=3)]
 
 
-class InvestigationNeed(Contract):
-    resource: Short
-    purpose: Short
-    required: bool
-
-
-class InvestigationProposal(ObjectiveProposal):
-    """Advisory only. The worker resolves evidence under the approved scope."""
+class InvestigationMethod(ObjectiveProposal):
     methodology: Text
+
+
+class InvestigationProposal(InvestigationMethod):
+    """Older interpretations still need discovery during planning."""
     needs: Annotated[list[InvestigationNeed], Field(max_length=6)]
 
 
@@ -593,12 +590,17 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
             )
         proposal_contract = ObjectiveExecutionProposal if strict_completeness else ObjectiveProposal
         if review is not None and not generate_workspace and not benchmark and specialist_policy is None:
-            proposal_contract = InvestigationProposal
-            plan_payload["task"] += (
-                " Describe the method and how each success criterion can be checked. List only relevant resources "
-                "and their purpose. Mark a resource required only when its absence prevents a supported conclusion. "
-                "An empty needs list is valid. A proposed resource is neither available nor authorized by default."
-            )
+            plan_payload["task"] += " Describe the method and how each success criterion can be checked."
+            if review.interpretation.needs is None:
+                proposal_contract = InvestigationProposal
+                plan_payload["task"] += (
+                    " List only relevant resources and their purpose. Mark a resource required only when its absence "
+                    "prevents a supported conclusion. An empty needs list is valid."
+                )
+            else:
+                proposal_contract = InvestigationMethod
+                plan_payload["task"] += " Use the reviewed resource needs. Treat unavailable inputs as evidence gaps."
+            plan_payload["task"] += " A proposed resource is neither available nor authorized by default."
         if specialist_policy is not None:
             proposal_contract = ObjectiveAllocationExecutionProposal if strict_completeness else ObjectiveAllocationProposal
             plan_payload["reasoning_request_instruction"] = (
@@ -744,8 +746,8 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
                         if review is not None else ""),
             "objective": plan["objective"], "specialist": spec.model_dump(exclude={"resource_request"}),
             "criteria": criteria,
-            **({"methodology": proposal.methodology, "needs": [item.model_dump() for item in proposal.needs]}
-               if isinstance(proposal, InvestigationProposal) else {}),
+            **({"methodology": proposal.methodology} if isinstance(proposal, InvestigationMethod) else {}),
+            **({"needs": [item.model_dump() for item in proposal.needs]} if isinstance(proposal, InvestigationProposal) else {}),
             "constraints": plan.get("constraints", []), **review_context,
             "experiment": experiment_context,
             "experiment_instruction": ("Provide a decision_expression, a single Python boolean expression using only the named integer features, "

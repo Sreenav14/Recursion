@@ -98,3 +98,23 @@ apps/web/src/screens/research/ObjectiveRunViews.tsx
 apps/web/src/screens/research/ResearchScreen.test.tsx
 apps/web/src/screens/research/ResearchScreen.tsx
 apps/web/src/screens/research/ResearchWorkspace.tsx
+
+## Step 1 · Requirement discovery before approval
+
+56 focused backend tests and 97 frontend tests passed. Production build and OpenAPI snapshot validation passed. Tests used controlled provider responses for empty and populated lists, tampered receipts, invalid permissions, saved plan display and planner/specialist reuse. After canonical restart the live API advertised needs and returned Testing_1 revisions 2 and 3 with the completed investigation and four original criteria. No new provider call, research approval, acquisition or execution. Live quality of the new model output remains unverified. M1 and M2 live gates remain open.
+
+Files in this change
+- apps/web/src/lib/research.ts
+- apps/web/src/screens/research/ObjectivePreview.tsx
+- apps/web/src/screens/research/ResearchScreen.test.tsx
+- apps/web/src/screens/research/ResearchWorkspace.test.tsx
+- apps/web/src/screens/research/ResearchWorkspace.tsx
+- docs/api/openapi.json
+- planning.md
+- research.md
+- progress.md
+- src/research/kernel/research_contracts.py
+- src/research/orchestration/objective_plan.py
+- src/research/orchestration/objective_research.py
+- tests/unit/test_objective_preview_api.py
+- tests/unit/test_objective_research.py

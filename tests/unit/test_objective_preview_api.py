@@ -74,6 +74,7 @@ class ObjectivePreviewAPI(TestCase):
                                     "efficiently, retain important memory, minimize costs and avoid unnecessary complexity."),
                          constraints=["Keep it simple and low-cost."])
         self.answer.update(intent="Compare designs for persistent shared agent memory.",
+                           needs=[{"resource": "Design documentation", "purpose": "Check durability claims.", "required": True}],
                            explicit_constraint_quotes=[], deliverables=["An architecture comparison."])
         client = self.client_for(build(self.complete))
         view = client.post(self.path, json=self.body, headers=self.headers).json()
@@ -90,6 +91,7 @@ class ObjectivePreviewAPI(TestCase):
             base | {"restricted_contract_id": "synthetic-queue-priority-v1"},
             base | {"interpretation_receipt": "0" * 64},
             base | {"objective_understanding": {"interpretation": view | {"intent": "Changed by client"}}},
+            base | {"objective_understanding": {"interpretation": view | {"needs": []}}},
         ):
             response = client.post(endpoint, json=modified, headers=self.headers)
             self.assertEqual(response.status_code, 409, response.text)
@@ -144,6 +146,25 @@ class ObjectivePreviewAPI(TestCase):
         self.assertEqual(saved.json()["objective_understanding"]["interpretation"], view)
         self.assertEqual(saved.json()["objective"], plan.objective)
         self.assertNotIn("objective_review_pending", saved.json())
+
+    def test_self_contained_objective_allows_empty_needs_without_authorization(self):
+        self.answer["needs"] = []
+        client = self.client_for(build(self.complete))
+        result = client.post(self.path, json=self.body, headers=self.headers)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["needs"], [])
+        self.assertEqual(len(self.transport_input), 1)
+        self.catalog.research_runs.approve.assert_not_called()
+
+    def test_needs_are_distinct_bounded_descriptions_without_grants(self):
+        from research.kernel.research_contracts import ObjectiveInterpretation
+
+        item = {"resource": "Reference data", "purpose": "Assess coverage.", "required": True}
+        for needs in ([item, item | {"resource": " reference  DATA."}],
+                      [item | {"resource": str(index)} for index in range(7)],
+                      [item | {"purpose": " "}], [item | {"network_authorized": True}]):
+            with self.subTest(needs=needs), self.assertRaises(ValueError):
+                ObjectiveInterpretation.model_validate(self.answer | {"needs": needs})
 
     def test_experiment_choices_and_answer_are_required_to_match_the_saved_receipt(self):
         from research.kernel.research_contracts import ResearchPlan

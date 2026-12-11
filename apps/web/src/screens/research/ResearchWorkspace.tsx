@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { ResourceNeeds } from "./ObjectivePreview";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, Bot, Box, CheckCircle2, Clock3, Code2, Download, FileText, FlaskConical, House, Library, LineChart, Network, Search } from "lucide-react";
 import { useDevelopmentInputAvailability } from "../../api/queries";
@@ -804,6 +805,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
         <h2 className="font-semibold">Saved objective interpretation</h2>
         <p>{plan.objective_understanding.interpretation.intent}</p>
         <p>{plan.objective_understanding.interpretation.problem}</p>
+        <ResourceNeeds needs={plan.objective_understanding.interpretation.needs} />
         <details>
           <summary>Outcomes, constraints and success criteria</summary>
           {Object.entries({

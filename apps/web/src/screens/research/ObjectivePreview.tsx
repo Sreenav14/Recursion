@@ -9,6 +9,25 @@ import { useIdempotentAction } from "../../lib/idempotency";
 import type { ObjectiveClarificationAnswer, ObjectiveInterpretation, ObjectiveInterpretationInput } from "../../lib/research";
 import type { ProjectScope } from "../../lib/types";
 
+export function ResourceNeeds({ needs }: Pick<ObjectiveInterpretation, "needs">) {
+  if (needs == null) return null;
+  return <section aria-label="Resource needs" className="grid gap-2 border-t border-line pt-3">
+    <h3 className="font-semibold">What this research needs</h3>
+    {needs.length === 0 ? <p className="text-sm text-muted">No additional resources identified.</p> : <>
+      <ul className="grid gap-3">
+        {needs.map(need => <li key={need.resource} className="grid gap-1 break-words">
+          <div className="flex flex-wrap items-baseline gap-x-2">
+            <strong>{need.resource}</strong>
+            <span className="text-xs text-muted">{need.required ? "Required for a supported answer" : "Optional"}</span>
+          </div>
+          <p className="text-sm">{need.purpose}</p>
+        </li>)}
+      </ul>
+      <p className="text-sm text-muted">These are proposed inputs. Saving the plan grants no access or permission to spend.</p>
+    </>}
+  </section>;
+}
+
 export function ObjectivePreview({ scope, input, available, checking, metered, disabled, onReviewed, onUnavailable }: {
   scope: ProjectScope;
   input: ObjectiveInterpretationInput;
@@ -95,6 +114,7 @@ export function ObjectivePreview({ scope, input, available, checking, metered, d
         {items.length ? <ul className="list-disc pl-5">{items.map((item, index) => <li key={index}>{item}</li>)}</ul>
           : <p className="text-sm text-muted">None identified.</p>}
       </div>)}
+      <ResourceNeeds needs={preview.needs} />
       {priorAnswers.length > 0 && <div>
         <h3 className="font-medium">Your clarification answers</h3>
         <dl>{priorAnswers.map(item => <div key={item.question}><dt>{item.question}</dt><dd>{item.answer}</dd></div>)}</dl>

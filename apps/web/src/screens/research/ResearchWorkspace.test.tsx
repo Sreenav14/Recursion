@@ -152,6 +152,13 @@ it("reviews and approves an objective-only plan without a repository", async () 
     title: "Greenfield engineering", snapshot_id: null, scope: [], findings: [], hypothesis: null,
     next_action: "Approve to start review", state: "plan_ready", plan_sha256: "a".repeat(64),
     research_questions: ["Which design satisfies the scheduling constraints?"],
+    objective_understanding: { clarification_answers: [], interpretation: {
+      intent: "Compare schedulers", problem: "Preserve timing guarantees",
+      expected_outcomes: ["A design"], deliverables: ["Recommendation"], declared_constraints: [],
+      explicit_constraint_quotes: [], inferred_constraints: [], assumptions: [], unspecified_information: [],
+      success_criteria: ["Explain scheduling delays"], clarifying_questions: [],
+      needs: [{ resource: "Workload traces", purpose: "Estimate delays under load.", required: false }],
+    } },
   };
   const queued = { status: "queued", attempt: 0, evidence: null, error: null } as const;
   client.getResearchRun.mockResolvedValue(null);
@@ -164,6 +171,8 @@ it("reviews and approves an objective-only plan without a repository", async () 
     <ResearchWorkspace scope={scope} plan={plan} canApprove modelReadiness="Offline review" />
   </QueryClientProvider>);
   expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Greenfield engineering");
+  expect(screen.getByText("Workload traces")).toBeVisible();
+  expect(screen.getByText("Estimate delays under load.")).toBeVisible();
   expect(screen.getByText(plan.objective)).toBeVisible();
   const question = screen.getByText("Which design satisfies the scheduling constraints?");
   expect(question).not.toBeVisible();

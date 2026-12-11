@@ -106,6 +106,13 @@ class ObjectiveInterpretationInput(Contract):
         return self
 
 
+class InvestigationNeed(Contract):
+    """Advisory input to planning. Availability and permission are verified separately."""
+    resource: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
+    purpose: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
+    required: bool
+
+
 class ObjectiveInterpretation(Contract):
     intent: Insight
     problem: Insight
@@ -115,11 +122,15 @@ class ObjectiveInterpretation(Contract):
     inferred_constraints: Insights
     assumptions: Insights
     success_criteria: Annotated[list[Insight], Field(min_length=1, max_length=6)]
+    # Preserve older signed interpretations. An explicit [] means no extra resources were identified.
+    needs: list[InvestigationNeed] | None = Field(default=None, max_length=6, exclude_if=lambda value: value is None)
     unspecified_information: Insights
     clarifying_questions: Annotated[list[EssentialClarification], Field(max_length=3)]
 
     @model_validator(mode="after")
     def separate_constraint_and_uncertainty_sections(self):
+        if self.needs and len({_section_key(need.resource) for need in self.needs}) != len(self.needs):
+            raise ValueError("Each proposed resource must be distinct.")
         seen = set()
         for group in (self.explicit_constraint_quotes, self.inferred_constraints, self.assumptions,
                       self.unspecified_information):

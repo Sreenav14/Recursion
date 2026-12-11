@@ -2069,6 +2069,35 @@
         "title": "HypothesisView",
         "type": "object"
       },
+      "InvestigationNeed": {
+        "additionalProperties": false,
+        "description": "Advisory input to planning. Availability and permission are verified separately.",
+        "properties": {
+          "purpose": {
+            "maxLength": 240,
+            "minLength": 1,
+            "title": "Purpose",
+            "type": "string"
+          },
+          "required": {
+            "title": "Required",
+            "type": "boolean"
+          },
+          "resource": {
+            "maxLength": 240,
+            "minLength": 1,
+            "title": "Resource",
+            "type": "string"
+          }
+        },
+        "required": [
+          "resource",
+          "purpose",
+          "required"
+        ],
+        "title": "InvestigationNeed",
+        "type": "object"
+      },
       "KnowledgeBuildView": {
         "additionalProperties": false,
         "properties": {
@@ -2544,6 +2573,21 @@
             "title": "Intent",
             "type": "string"
           },
+          "needs": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/InvestigationNeed"
+                },
+                "maxItems": 6,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Needs"
+          },
           "problem": {
             "maxLength": 600,
             "minLength": 1,
@@ -2717,6 +2761,21 @@
             "minLength": 1,
             "title": "Intent",
             "type": "string"
+          },
+          "needs": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/InvestigationNeed"
+                },
+                "maxItems": 6,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Needs"
           },
           "problem": {
             "maxLength": 600,

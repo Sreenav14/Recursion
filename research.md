@@ -45,3 +45,9 @@ The first live HTTPS probe included navigation and embedded page metadata. The b
 Identical proposal bodies retain variant titles. Similar wording alone is insufficient to merge hypotheses because a single negation can reverse the conclusion. Investigation proposals can specify methodology and needs. These are advisory and pass through the existing specialist context without granting tools, data or execution.
 
 The supervisor previously reported readiness while the API returned false for both project research capabilities. It now checks the first successful health sweep after the launch log offset. Both capabilities are written in the same transaction for each project. Idle Kafka polling waits up to one second per empty poll, reducing repeated outbox scans while retaining the same consumer group, manual acknowledgments and database fallback. A newly committed outbox event can wait longer for its next sweep.
+
+### Resource discovery before approval
+
+Reuse the existing interpretation request, signed response, saved objective and study context. New previews ask for at most six distinct needs with a purpose and a required flag. The existing 2,000 output-token limit remains. A resource proposal grants no permission and does not establish availability. Keep advisory needs separate from the existing trusted dataset, execution and evaluation checks.
+
+An empty list means no extra inputs were identified. An absent field preserves earlier signed payloads and enables the existing planning fallback. For a reviewed investigation with needs, the planner supplies methodology without repeating the list, and each specialist gets the original list through the saved understanding. No extra provider call or database migration is needed.

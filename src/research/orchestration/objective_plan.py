@@ -138,8 +138,13 @@ def interpret_objective(runtime, route, body, *, scope, operation_key, admit_ope
                      "If the identity of the thing to analyze is unresolved and essential, ask which one; "
                      "otherwise state reasonable reversible defaults for presentation and other optional choices. "
                      "Each question must point to one unspecified item and explain why progress needs the answer. "
-                     "Never re-ask an answered question. Do not solve the objective or require a dataset, methodology, "
-                     "runtime, or experiment type. Preserve those choices only if the user explicitly requests them."),
+                     "Never re-ask an answered question. Do not solve the objective or choose a methodology. "
+                     "Return needs as a list of up to six distinct resources relevant to the success criteria. "
+                     "For each, explain its purpose and what would remain unresolved without it. Mark required true "
+                     "only if a supported answer depends on it. Respect constraints and clarification answers. "
+                     "Consider supplied materials without assuming availability or access. Do not assume a dataset, "
+                     "runtime, external search or experiment is needed. Return [] for self-contained work. "
+                     "Do not request permission, issue commands, or claim anything was obtained."),
             "input": body.model_dump(mode="json", exclude=excluded, exclude_defaults=True),
             "project_context": project_context or {},
         }, ensure_ascii=False))

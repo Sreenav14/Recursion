@@ -82,6 +82,7 @@ export interface ObjectiveInterpretationInput {
 
 export interface ObjectiveInterpretation {
   receipt?: string;
+  needs?: { resource: string; purpose: string; required: boolean }[] | null;
   intent: string;
   problem: string;
   expected_outcomes: string[];
