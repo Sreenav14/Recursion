@@ -117,6 +117,9 @@ class ObjectiveResearchTests(unittest.TestCase):
                     runtime=runtime, call=call, gather=lambda *_: [], alive=lambda: True,
                     budget=SimpleNamespace(max_calls=2, max_iterations=0))
                 self.assertEqual([route for route, _, _ in captured], ["planner", "specialist"])
+                self.assertEqual(result["limitations"], [
+                    "No quotations were verified. Treat the proposed approaches as hypotheses."])
+                self.assertFalse(any("experimental result" in gap for gap in result["resource_gaps"]))
                 for _, _, body in captured:
                     self.assertEqual(body["objective"], objective)
                     self.assertEqual(body["objective_understanding"], review)

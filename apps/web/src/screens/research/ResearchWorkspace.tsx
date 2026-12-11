@@ -1007,6 +1007,10 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
         </section>
       )}
       {canRunPlan && !pythonEvaluation && !plan.superseded_by_id && run.data === null && canApprove && <div>
+        {objectiveReview && !allowModel && !plan.generate_workspace && !needsExperimentConsent &&
+          <p className="mb-3 max-w-2xl text-sm text-muted">Offline review only checks prior project results and saved criteria.
+            It won’t call Luna, retrieve external sources or produce a new recommendation.
+            {canUseModel && " Enable model research below to involve specialists."}</p>}
         {objectiveReview && canUseModel && <label className="mb-3 flex max-w-2xl items-start gap-2 text-sm">
           <input type="checkbox" checked={allowModel} disabled={approve.isPending}
             onChange={event => {
@@ -1076,7 +1080,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           onClick={() => approve.mutate()}>
           {approve.isPending ? "Queuing…" : allowModel && modelRequiresBudget && spendMicros
             ? `Approve up to ${usd(spendMicros)} and start` : allowModel ? "Approve and start model research"
-            : objectiveReview ? "Approve and start research" : staticReview ? "Start static review" : "Approve and queue experiment"} <ArrowRight size={16} aria-hidden />
+            : objectiveReview ? "Start offline review" : staticReview ? "Start static review" : "Approve and queue experiment"} <ArrowRight size={16} aria-hidden />
         </Button>
         {staticReview && <p className="mt-2 text-sm text-muted">Reviews the pinned source index. The archive stays read-only.</p>}
       </div>}

@@ -135,6 +135,12 @@ export function objectiveOutcome(plan: ResearchPlan, run?: ResearchRun | null) {
   if (run.investigation.status === "cancelled") return "Investigation canceled";
   if (activeLane(run.investigation.status)) return "Investigating";
   const study = run.investigation.evidence;
+  if (study?.review_kind === "project_memory") {
+    if (activeLane(run.experiment.status)) return "Checking saved criteria";
+    if (run.experiment.status === "failed") return "Criteria review failed";
+    if (run.experiment.status === "cancelled") return "Criteria review canceled";
+    return "Offline review complete";
+  }
   const selection = record(study?.experiment_selection);
   const execution = run.restricted_execution;
   if (awaitingAutomaticExperiment(plan, run)) return plan.python_evaluation_draft
@@ -402,6 +408,13 @@ export function ObjectiveEvidence({ study, recordId, path }: {
   </section>;
 }
 export function ObjectiveOverview({ run, study }: { run: ResearchRun; study: Record<string, unknown> | null }) {
+  const memory = run.investigation.evidence;
+  if (memory?.review_kind === "project_memory") return <section className={`${panel} grid gap-3`}>
+    <h2 className="font-semibold">Offline project review</h2>
+    <p>{text(memory.observation)}</p>
+    <p className="text-sm text-muted">This review used project history only. No specialists ran or verified a new answer.
+      To start model research, revise the plan and approve model use.</p>
+  </section>;
   const people = objectiveAgents(study, run);
   const workspaces = records(study?.experimental_workspaces);
   const evaluations = records(study?.citation_audit).filter(item => item.experiment_executed === true);

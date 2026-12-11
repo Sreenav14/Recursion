@@ -5,6 +5,7 @@ import { ApiError } from "../../lib/problem";
 import type { ResearchLaneEvent, ResearchPlan, ResearchRun } from "../../lib/research";
 import type { Page, ProjectScope } from "../../lib/types";
 import { RecordedActivity, ResearchWorkspace } from "./ResearchWorkspace";
+import { objectiveOutcome, ObjectiveOverview } from "./ObjectiveRunViews";
 
 const client = vi.hoisted(() => ({ developmentInputsAvailable: vi.fn().mockResolvedValue(false), getPythonPlanReview: vi.fn().mockResolvedValue(null), requestPythonPlanReview: vi.fn(), revokePythonPlanAuthorization: vi.fn(), getResearchRun: vi.fn(), getResearchSource: vi.fn(), commandResearchRun: vi.fn(),
   reviseResearchPlan: vi.fn(), uploadRepository: vi.fn(), approveResearchPlan: vi.fn(), startResearchExecution: vi.fn(),
@@ -56,7 +57,21 @@ it("discloses a missing experiment route and prevents investigation-only approva
   const summary = screen.getByRole("region", { name: "Proposed experimental execution scope" });
   expect(within(summary).getByRole("alert")).toHaveTextContent("Select an independent workflow.");
   expect(within(summary).getByRole("status")).toHaveTextContent(/development dataset, reference baseline, and matching evaluation contract/i);
-  expect(await screen.findByRole("button", { name: /approve and start research/i })).toBeDisabled();
+  expect(await screen.findByRole("button", { name: /start offline review/i })).toBeDisabled();
+});
+
+it("distinguishes a finished offline check from specialist research", () => {
+  const lane = { status: "succeeded", attempt: 1, error: null, evidence: null } as const;
+  const run: ResearchRun = {
+    plan_id: "review", plan_sha256: "a".repeat(64), control_state: "running", control_revision: 2,
+    mode: "objective_review", experiment: lane, investigation: { ...lane, evidence: {
+      review_kind: "project_memory", observation: "No matching completed project outcomes were found.",
+    } },
+  };
+  expect(objectiveOutcome({ domain: "exploratory_research" } as ResearchPlan, run)).toBe("Offline review complete");
+  render(<ObjectiveOverview run={run} study={null} />);
+  expect(screen.getByText(/No specialists ran/)).toBeVisible();
+  expect(screen.queryByText(/Research activity will appear/)).toBeNull();
 });
 
 it("labels a completed objective criteria review without calling it an executed experiment", async () => {
@@ -156,7 +171,8 @@ it("reviews and approves an objective-only plan without a repository", async () 
   expect(planDisclosure).not.toBeNull();
   planDisclosure!.open = true;
   expect(question).toBeVisible();
-  fireEvent.click(await screen.findByRole("button", { name: "Approve and start research" }));
+  expect(await screen.findByText(/Offline review only checks prior project results/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Start offline review" }));
   expect(await screen.findByText("Evaluation criteria review")).toBeVisible();
   expect(client.approveResearchPlan).toHaveBeenCalledWith(scope, plan);
 });

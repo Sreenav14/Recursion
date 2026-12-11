@@ -912,7 +912,7 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
     gaps = []
     if not public_sources and not any(item["evidence"] for item in summaries):
         gaps.append("No project excerpts or authorized public references were acquired for this run.")
-    if not measured:
+    if not measured and (benchmark or generate_workspace or plan.get("experiment_required")):
         gaps.append("No experimental result was measured for this objective.")
     if generate_workspace:
         gaps.append("Generated programs require an isolated runner and independent evaluator acceptance.")
@@ -952,6 +952,14 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
             "limitations": ["Provider token admissions use the separately approved durable ledger.",
                             "No workspace, artifact, guest time, or tool authorization is allocated here."],
         }
+    limitations = []
+    if any(item.get("matching_quotes") for item in audits):
+        limitations.append("An exact citation match verifies the quotation, not the conclusion.")
+    elif runs:
+        limitations.append("No quotations were verified. Treat the proposed approaches as hypotheses.")
+    if benchmark:
+        limitations.extend(["Confirmation covers only the supplied validation and holdout cases.",
+                            "Only bounded decision expressions enter the interpreter. General prototype source is inert."])
     return {**completeness_receipt, **reasoning_receipt, "review_kind": "live_objective_study",
             "proposal": proposal.model_dump() if proposal else None,
             "specialists": summaries, "citation_audit": audits, "iteration_history": decisions,
@@ -969,6 +977,4 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
             "adaptive_decision": decisions[-1] if decisions else None,
             "observation": ("Specialists proposed approaches and hypotheses. Quotation checks are recorded separately."
                             if runs else "Research stopped before specialists could publish approaches. Available evidence was retained."),
-            "limitations": ["An exact citation match verifies the quotation, not the conclusion.",
-                            "Confirmation covers only the supplied validation and holdout cases.",
-                            "Only bounded decision expressions enter the interpreter. General prototype source is inert."]}
+            "limitations": limitations}
