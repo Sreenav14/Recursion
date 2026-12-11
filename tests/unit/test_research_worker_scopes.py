@@ -11,7 +11,7 @@ from typing import TypedDict
 
 from research.orchestration.checkpoints import invoke_or_resume, new_checkpointer, thread_config
 from research.persistence.research_notifications import wake_research_worker
-from research.persistence.research_worker_scopes import active_project_scopes
+from research.persistence.research_worker_scopes import active_project_scopes, shared_research_scopes
 
 
 class State(TypedDict):
@@ -57,6 +57,16 @@ class ResearchCoordinationTest(TestCase):
         self.assertEqual(list(active_project_scopes(connect, workspace, created_since=since)), [])
         self.assertIn("p.created_at >=", cursor.execute.call_args.args[0])
         self.assertEqual(cursor.execute.call_args.args[1], (workspace, since, since, None, None, 32))
+
+    def test_shared_discovery_pages_across_workspaces_without_pinning_scope(self):
+        first = [(UUID(int=1), UUID(int=i)) for i in range(32)]
+        second = [(UUID(int=2), UUID(int=1))]
+        connect = MagicMock()
+        cursor = connect.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+        cursor.fetchall.side_effect = [first, second]
+        self.assertEqual([(scope.workspace_id, scope.project_id) for scope in shared_research_scopes(connect)],
+                         first + second)
+        self.assertEqual([call.args[1] for call in cursor.execute.call_args_list], [(None, None), first[-1]])
 
     def test_resume_does_not_reexecute_completed_node_or_terminal_graph(self):
         saver = new_checkpointer()

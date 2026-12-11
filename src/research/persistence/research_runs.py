@@ -8,7 +8,8 @@ from ..evaluation.repository_fixtures import DEFAULT_FIXTURE, FIXTURES
 from ..kernel import Problem, fingerprint
 from ..knowledge.project_evidence import ProjectEvidenceUnavailable
 from ..kernel.research_contracts import (ObjectiveModelBudget, ResearchAgentActivity, ResearchLane, ResearchLaneEvent,
-                                         ResearchModelStep, ResearchRun, ResearchWorkLimits, RestrictedExecutionView)
+                                         ResearchModelStep, ResearchRun, ResearchWorkLimits, RestrictedExecutionView,
+                                         ReviewedObjective)
 from ..orchestration.repository_review import follow_up_repository, repository_review_fingerprint, review_repository
 from ..orchestration.research_coordinator import experiment_successor, repository_successor, work_stop_reason
 from ..orchestration.objective_plan import OBJECTIVE_METHODS
@@ -825,13 +826,15 @@ def run_fixture_job(connect, scope, owner, lane, *, objective_runtime=None, know
                            if related else "No matching completed project outcomes were found."),
                            "references": related, "review_kind": "project_memory"}
             else:
-                missing = [item["label"] for item in plan["required_resources"]
+                missing = [item["label"] for item in plan.get("required_resources", [])
                            if item["required"] and item["status"] != "available"]
-                criteria = plan["evaluation_criteria"]
+                saved_review = plan.get("objective_understanding")
+                criteria = (ReviewedObjective.model_validate(saved_review).interpretation.success_criteria
+                            if saved_review is not None else plan.get("evaluation_criteria", []))
                 receipt = {"observation": ("Criteria reviewed. No candidate was executed or scored."
                                            if criteria and not missing else "The evaluation design needs more input."),
                            "criteria": criteria, "missing_required_resources": missing,
-                           "unresolved": plan["blockers"], "review_kind": "criteria_review"}
+                           "unresolved": plan.get("blockers", []), "review_kind": "criteria_review"}
             evidence = json.dumps(receipt, allow_nan=False)
         elif analysis_sha is not None:
             if manifest is None or fixture_sha is not None or fixture_id is not None or confirmation_required:

@@ -1,6 +1,22 @@
-"""Discover active project scopes within a workspace assigned by the operator."""
+"""Discover active project scopes for the existing research workers."""
 
 from ..kernel import Scope
+
+
+def shared_research_scopes(connect):
+    """Page through the active scope IDs visible to the shared research login."""
+    after_workspace = after_project = None
+    while True:
+        with connect() as connection, connection.cursor() as cursor:
+            cursor.execute("""SELECT workspace_id, project_id FROM ar.shared_research_scopes(%s, %s)
+                              ORDER BY workspace_id, project_id""",
+                           (after_workspace, after_project))
+            page = cursor.fetchall()
+        for workspace_id, project_id in page:
+            yield Scope(workspace_id=workspace_id, project_id=project_id)
+        if len(page) < 32:
+            return
+        after_workspace, after_project = page[-1]
 
 
 def active_project_scopes(connect, workspace_id, *, page_size=32, created_since=None):

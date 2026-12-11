@@ -163,7 +163,7 @@ def main() -> None:
         from research.persistence.experiment_slot import experiment_slot
         from research.persistence.repository_uploads import work_repository_intake
         from research.persistence.research_runs import FIXTURE_LANES, PostgresResearchRuns, run_fixture_job
-        from research.persistence.research_worker_scopes import active_project_scopes
+        from research.persistence.research_worker_scopes import active_project_scopes, shared_research_scopes
         from research.persistence.restricted_execution import RestrictedExecutions
         from research.persistence.research_notifications import poll_research_notifications_once
         from research.persistence.jobs import PostgresJobs
@@ -224,26 +224,28 @@ def main() -> None:
                 kafka_config = KafkaSettings.from_environment(os.environ, root=repo_root())
             except ValueError as error:
                 parser.error(str(error))
-        regular_workspace = None
+        promoted_shared = False
         if args.shared_projects and os.environ.get("RECURSION_ENABLE_PROMOTED_REGULAR_RESEARCH") == "1":
+            from psycopg import errors
             from psycopg.conninfo import conninfo_to_dict
-            from research.development.primary_profile import DATABASE, REGULAR_NEW_PROJECTS_SINCE, REGULAR_WORKSPACE
-            from research.evaluation.registered_decision_contract import LAB_WORKSPACE_ID
 
             target = conninfo_to_dict(report_dsn)
-            if (str(workspace_id) == LAB_WORKSPACE_ID and target.get("host") == "127.0.0.1"
-                    and target.get("dbname") == DATABASE):
-                regular_workspace = UUID(REGULAR_WORKSPACE)
+            promoted_shared = target.get("host") == "127.0.0.1" and target.get("dbname") == DATABASE
+            if not promoted_shared:
+                parser.error("Promoted research requires the selected loopback database.")
+            try:
+                next(shared_research_scopes(connect_reports), None)
+            except (errors.UndefinedFunction, errors.InsufficientPrivilege):
+                parser.error("Apply the shared research discovery migration to the selected primary.")
 
         def scopes():
             if fixed_scope:
                 yield fixed_scope
                 return
-            yield from active_project_scopes(connect_control, workspace_id)
-            if regular_workspace is not None:
-                yield from active_project_scopes(
-                    connect_control, regular_workspace, created_since=REGULAR_NEW_PROJECTS_SINCE,
-                )
+            if promoted_shared:
+                yield from shared_research_scopes(connect_reports)
+            else:
+                yield from active_project_scopes(connect_control, workspace_id)
 
         from research.development.scoped_lab_python import manifest_store_resolver
         from research.persistence.execution_manifest_publisher import (
@@ -366,10 +368,19 @@ def main() -> None:
                 else:
                     stop.wait(10 if lane == "health" else 2)
 
+        notification_projects = frozenset()
+
+        def notification_scopes():
+            nonlocal notification_projects
+            notification_projects = frozenset()
+            projects = tuple(scopes())
+            notification_projects = frozenset(projects)
+            return projects
+
         def poll_notifications(publish, receive):
             while not stop.is_set():
                 try:
-                    if poll_research_notifications_once(connect_control, scopes, owner, publish, receive, stop):
+                    if poll_research_notifications_once(connect_control, notification_scopes, owner, publish, receive, stop):
                         stop.wait(2)
                 except Exception as error:
                     logging.warning("Research notification delivery needs recovery (%s).", type(error).__name__)
@@ -382,7 +393,7 @@ def main() -> None:
 
             transport = initiation_transport(
                 kafka_config, workspace_id, wakeup,
-                additional_workspaces=(regular_workspace,) if regular_workspace is not None else (),
+                scope_allowed=lambda scope: scope in notification_projects,
             )
         with transport as notifications, ThreadPoolExecutor(max_workers=len(lanes) + bool(kafka_config)) as pool:
             try:

@@ -11,15 +11,18 @@ from research.development.primary_profile import MIGRATION_FUNCTIONS, PREVIOUS_R
 class PrimaryEvaluatorSchemaTests(unittest.TestCase):
     def test_base_and_complete_upgrade_are_the_only_accepted_proofs(self):
         flags_on = "|".join("t" for _ in MIGRATION_FUNCTIONS)
+        prior_flags = flags_on.removesuffix("t") + "f"
         flags_off = "|".join("f" for _ in MIGRATION_FUNCTIONS)
         self.assertEqual(_verified_primary_revision(f"{PREVIOUS_REVISION}|t|6|{flags_off}|f|f|f|f|f"), PREVIOUS_REVISION)
-        self.assertEqual(_verified_primary_revision(f"{profile.PACKAGE_REVISION}|t|6|{flags_on}|f|f|f|f|f"), profile.PACKAGE_REVISION)
-        self.assertEqual(_verified_primary_revision(f"{profile.NUMERIC_REVISION}|t|6|{flags_on}|t|f|f|f|f"), profile.NUMERIC_REVISION)
-        self.assertEqual(_verified_primary_revision(f"{profile.FEATURE_REVISION}|t|6|{flags_on}|t|t|f|f|f"), profile.FEATURE_REVISION)
-        self.assertEqual(_verified_primary_revision(f"{profile.LOCAL_RUNTIME_REVISION}|t|6|{flags_on}|t|t|t|f|f"), profile.LOCAL_RUNTIME_REVISION)
-        self.assertEqual(_verified_primary_revision(f"{profile.BASELINE_REVISION}|t|6|{flags_on}|t|t|t|t|f"), profile.BASELINE_REVISION)
+        self.assertEqual(_verified_primary_revision(f"{profile.PACKAGE_REVISION}|t|6|{prior_flags}|f|f|f|f|f"), profile.PACKAGE_REVISION)
+        self.assertEqual(_verified_primary_revision(f"{profile.NUMERIC_REVISION}|t|6|{prior_flags}|t|f|f|f|f"), profile.NUMERIC_REVISION)
+        self.assertEqual(_verified_primary_revision(f"{profile.FEATURE_REVISION}|t|6|{prior_flags}|t|t|f|f|f"), profile.FEATURE_REVISION)
+        self.assertEqual(_verified_primary_revision(f"{profile.LOCAL_RUNTIME_REVISION}|t|6|{prior_flags}|t|t|t|f|f"), profile.LOCAL_RUNTIME_REVISION)
+        self.assertEqual(_verified_primary_revision(f"{profile.BASELINE_REVISION}|t|6|{prior_flags}|t|t|t|t|f"), profile.BASELINE_REVISION)
+        self.assertEqual(_verified_primary_revision(f"{profile.ACTIVE_OWNER_REVISION}|t|6|{prior_flags}|t|t|t|t|t"), profile.ACTIVE_OWNER_REVISION)
         self.assertEqual(_verified_primary_revision(f"{REVISION}|t|6|{flags_on}|t|t|t|t|t"), REVISION)
         for proof in (
+            f"{REVISION}|t|6|{prior_flags}|t|t|t|t|t",
             f"{REVISION}|t|6|{flags_on}|t|t|t|t|f",
             f"{REVISION}|t|6|{flags_on}|t|f|t", f"{profile.PACKAGE_REVISION}|t|6|{flags_on}|t|f|f",
             f"{REVISION}|t|6|{flags_on}|t|t|f", f"{profile.FEATURE_REVISION}|t|6|{flags_on}|t|t|t",
@@ -80,6 +83,24 @@ class PrimaryEvaluatorSchemaTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Stop the existing Recursion app"):
             profile.migrate(Path("."))
         run.assert_not_called()
+
+    @patch.object(profile, "selected", return_value=True)
+    @patch.object(profile, "inspect_database", return_value=(61863, profile.ACTIVE_OWNER_REVISION))
+    @patch.object(profile.socket, "socket")
+    @patch.object(profile, "_docker", return_value="0")
+    @patch.object(profile.subprocess, "run")
+    def test_discovery_rehearsal_preserves_paused_queued_jobs(self, run, docker, socket, inspect, selected):
+        run.side_effect = [CompletedProcess([], 0, stdout="BEGIN; SELECT 1; COMMIT;"), CompletedProcess([], 0)]
+        self.assertEqual(profile.migrate(Path("."), rehearse=True), profile.ACTIVE_OWNER_REVISION)
+        socket.assert_not_called()
+        self.assertIn("r.control_state='paused'", docker.call_args.args[-1])
+        sql = run.call_args.kwargs["input"]
+        self.assertIn("r.control_state='paused'", sql)
+        self.assertIn("j.lease_owner IS NOT NULL OR j.lease_until IS NOT NULL", sql)
+        self.assertIn("LOCK TABLE ar.research_runs, ar.jobs IN SHARE MODE", sql)
+        self.assertIn("has_schema_privilege", sql)
+        self.assertIn("historical_promotion_fence", sql)
+        self.assertTrue(sql.rstrip().endswith("ROLLBACK;"))
 
     def test_malformed_offline_script_fails_before_any_write(self):
         with self.assertRaisesRegex(RuntimeError, "one Alembic transaction"):

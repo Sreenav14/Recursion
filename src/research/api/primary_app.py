@@ -91,14 +91,15 @@ def create():
     preview_grant = private_directory(repo_root()) / "objective-preview-approval.json"
     application.state.claim_local_objective_preview = partial(claim_preview_batch, preview_grant)
     application.state.consume_local_objective_preview = partial(consume_ui_preview, preview_grant.parent)
-    def regular_new_project(workspace_id, project_id):
+    def active_project(workspace_id, project_id, *, knowledge_write):
         with connector(env['RECURSION_API_REPORT_CATALOG_DSN'])() as conn, conn.transaction():
             conn.execute('SET LOCAL ROLE ar_control')
             conn.execute("SELECT set_config('app.workspace_id', %s, true)",(workspace_id,))
             return conn.execute(
-                "SELECT EXISTS (SELECT FROM ar.projects WHERE workspace_id=%s AND id::text=%s "
-                "AND status='active' AND created_at >= %s::timestamptz)",
-                (workspace_id,project_id,REGULAR_NEW_PROJECTS_SINCE),
+                "SELECT EXISTS (SELECT FROM ar.projects p JOIN ar.workspaces w ON w.id=p.workspace_id "
+                "WHERE p.workspace_id=%s AND p.id::text=%s AND w.status='active' AND p.status='active' "
+                "AND (NOT %s OR p.created_at >= %s::timestamptz))",
+                (workspace_id,project_id,knowledge_write,REGULAR_NEW_PROJECTS_SINCE),
             ).fetchone() == (True,)
 
     def offline_plan(workspace_id, project_id, plan_id):
@@ -132,7 +133,7 @@ def create():
             elif knowledge_write or (verb in {'POST','PATCH'} and (
                 (sub and REGULAR_RESEARCH.fullmatch(sub)) or (verb=='POST' and sub in {'/research/objective-interpretation','/research/objective-interpretation/local-test'}) or (not sub and verb=='PATCH')
             )):
-                if await run_in_threadpool(regular_new_project,regular['workspace'],regular['project']):
+                if await run_in_threadpool(active_project,regular['workspace'],regular['project'],knowledge_write=knowledge_write):
                     commit=True
                     suffix=sub
                 elif sub:

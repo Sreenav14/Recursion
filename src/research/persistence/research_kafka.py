@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from urllib.parse import urlsplit
 
-from .research_notifications import research_notification_workspace
+from .research_notifications import research_notification_scope
 
 
 TOPIC = "recursion.research.requested.v1"
@@ -72,10 +72,12 @@ class KafkaSettings:
 
 
 @contextmanager
-def initiation_transport(settings: KafkaSettings, workspace, wakeup, *, additional_workspaces=()):
+def initiation_transport(settings: KafkaSettings, workspace, wakeup, *, scope_allowed=None):
     # Use the same consumer group and offset stream; workspace discovery is
     # still owned by the worker and independent of the received message.
-    allowed_workspaces = frozenset((workspace, *additional_workspaces))
+    if scope_allowed is None:
+        def scope_allowed(scope):
+            return scope.workspace_id == workspace
     from confluent_kafka import Consumer, KafkaException, Producer, TopicPartition
 
     config = settings.connection
@@ -93,8 +95,9 @@ def initiation_transport(settings: KafkaSettings, workspace, wakeup, *, addition
             raise RuntimeError("Kafka did not acknowledge research notification")
 
     def publish(key, payload):
-        if research_notification_workspace(key.encode(), payload) not in allowed_workspaces:
-            raise ValueError("Research notification is invalid or outside the publisher workspace.")
+        scope = research_notification_scope(key.encode(), payload)
+        if scope is None or not scope_allowed(scope):
+            raise ValueError("Research notification is invalid or outside the publisher scope.")
         send(settings.topic, key, payload)
 
     def receive():
@@ -106,13 +109,14 @@ def initiation_transport(settings: KafkaSettings, workspace, wakeup, *, addition
         key = message.key()
         committed = False
         try:
-            routed = research_notification_workspace(key, message.value())
+            routed = research_notification_scope(key, message.value())
+            accepted = routed is not None and scope_allowed(routed)
             if routed is None:
                 receipt = {"version": 1, "reason": "invalid_envelope", "partition": message.partition(),
                            "offset": message.offset()}
                 coordinates = f"{settings.topic}:{message.partition()}:{message.offset()}"
                 send(settings.dead_letter_topic, sha256(coordinates.encode()).hexdigest(), json.dumps(receipt).encode())
-            elif routed in allowed_workspaces:
+            elif accepted:
                 wakeup.set()
             # Replay only wakes the same poller. The consumer never admits work.
             for offset in consumer.commit(message=message, asynchronous=False) or ():
@@ -129,7 +133,7 @@ def initiation_transport(settings: KafkaSettings, workspace, wakeup, *, addition
                 consumer.unsubscribe()
                 consumer.subscribe([settings.topic])
             raise
-        if committed and routed in allowed_workspaces:
+        if committed and accepted:
             # The valid key is a canonical event UUID; never print the envelope.
             print(f"Kafka research wakeup committed: event={key.decode('ascii')} "
                   f"partition={message.partition()} offset={message.offset()}", flush=True)

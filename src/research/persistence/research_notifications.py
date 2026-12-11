@@ -4,6 +4,7 @@ import json
 import logging
 from uuid import UUID
 
+from ..kernel import Scope
 from .jobs import PostgresJobs
 
 
@@ -79,7 +80,7 @@ def poll_research_notifications_once(connect, scopes, owner, publish, receive, s
         receive()
     return degraded
 
-def research_notification_workspace(key: bytes | None, payload: bytes | None) -> UUID | None:
+def research_notification_scope(key: bytes | None, payload: bytes | None) -> Scope | None:
     """Validate the bounded envelope and return its routing scope."""
     if not key or not payload or len(payload) > 1024:
         return None
@@ -89,14 +90,17 @@ def research_notification_workspace(key: bytes | None, payload: bytes | None) ->
                 or set(event) != {"version", "event", "workspace", "project", "plan", "revision"}
                 or type(event["revision"]) is not int or event["revision"] < 1):
             return None
-        workspace_id = UUID(event["workspace"])
         if str(UUID(event["event"])).encode() != key:
             return None
-        UUID(event["project"])
         UUID(event["plan"])
+        return Scope(workspace_id=UUID(event["workspace"]), project_id=UUID(event["project"]))
     except (UnicodeError, ValueError, AttributeError, TypeError):
         return None
-    return workspace_id
+
+
+def research_notification_workspace(key: bytes | None, payload: bytes | None) -> UUID | None:
+    scope = research_notification_scope(key, payload)
+    return scope.workspace_id if scope is not None else None
 
 
 def wake_research_worker(key: bytes, payload: bytes, workspace_id: UUID, wakeup):

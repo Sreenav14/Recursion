@@ -164,6 +164,32 @@ class ResearchRunTests(unittest.TestCase):
                             for call in self.cursor.execute.call_args_list))
 
     @patch("research.persistence.research_runs.PostgresJobs")
+    def test_criteria_review_uses_pinned_interpretation_without_legacy_fields(self, queue_type):
+        queue = queue_type.return_value
+        queue._transaction.side_effect = self.transaction
+        job = Job(uuid4(), self.scope.project_id, "criteria", "repository_fixture_experiment", {}, fencing_token=4)
+        queue._claim.return_value = job
+        plan = {"domain": "exploratory_research", "objective_understanding": {"interpretation": {
+            "intent": "Compare memory designs", "problem": "Persistent memory has several designs",
+            "expected_outcomes": ["Compare design tradeoffs"], "deliverables": ["A comparison"],
+            "explicit_constraint_quotes": [], "inferred_constraints": [], "assumptions": [],
+            "success_criteria": ["Compare retention and retrieval behavior"], "unspecified_information": [],
+            "clarifying_questions": [], "declared_constraints": [],
+        }}}
+        bound = (None, None, self.plan, False, None, plan, None, None, True)
+        self.cursor.fetchone.side_effect = [("active",), None, bound, ("active",), (True,), (None, 2, None)]
+
+        self.assertTrue(run_fixture_job(Mock(), self.scope, "worker", "experiment"))
+        finish = next(call for call in self.cursor.execute.call_args_list if "ar.finish_job" in call.args[0])
+        self.assertEqual(finish.args[1][-2:], ("succeeded", None))
+        evidence = next(call for call in self.cursor.execute.call_args_list if "SET experiment_evidence" in call.args[0])
+        receipt = json.loads(evidence.args[1][0])
+        self.assertEqual(receipt["criteria"], ["Compare retention and retrieval behavior"])
+        self.assertEqual(receipt["missing_required_resources"], [])
+        self.assertEqual(receipt["unresolved"], [])
+        queue._enqueue.assert_not_called()
+
+    @patch("research.persistence.research_runs.PostgresJobs")
     def test_stage_exhaustion_keeps_committed_evidence_without_enqueuing_followup(self, queue_type):
         fixture_id = "controlled_dedup_v1"
         fixture = FIXTURES[fixture_id]

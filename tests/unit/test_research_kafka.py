@@ -82,7 +82,7 @@ class KafkaTest(TestCase):
         self.assertFalse(wakeup.is_set())
 
 
-    def test_shared_worker_publishes_and_wakes_both_configured_workspaces_only(self):
+    def test_shared_worker_routes_only_discovered_projects_and_tracks_changes(self):
         from research.kernel import Scope
 
         producer, consumer = Mock(), Mock()
@@ -96,6 +96,8 @@ class KafkaTest(TestCase):
                               KafkaException=RuntimeError, TopicPartition=lambda *parts: parts)
         settings = KafkaSettings({"bootstrap.servers": "broker.example:22448"})
         lab, regular, unrelated = (Scope(workspace_id=uuid4(), project_id=uuid4()) for _ in range(3))
+        undiscovered = Scope(workspace_id=regular.workspace_id, project_id=uuid4())
+        discovered = {lab}
 
         def envelope(scope):
             key = str(uuid4())
@@ -106,8 +108,8 @@ class KafkaTest(TestCase):
         wakeup = Event()
         with patch.dict(sys.modules, {"confluent_kafka": sdk}):
             with initiation_transport(settings, lab.workspace_id, wakeup,
-                                      additional_workspaces=(regular.workspace_id,)) as (publish, receive):
-                for scope in (lab, regular, unrelated):
+                                      scope_allowed=lambda scope: scope in discovered) as (publish, receive):
+                for scope in (lab, regular, undiscovered, unrelated, lab):
                     key, payload = envelope(scope)
                     message = Mock()
                     message.error.return_value = None
@@ -116,17 +118,20 @@ class KafkaTest(TestCase):
                     message.key.return_value = key.encode()
                     message.value.return_value = payload
                     consumer.poll.return_value = message
-                    if scope == unrelated:
+                    if scope not in discovered:
                         with self.assertRaisesRegex(ValueError, "outside"):
                             publish(key, payload)
                     else:
                         publish(key, payload)
                     receive()
                     receive()
-                    self.assertEqual(wakeup.is_set(), scope != unrelated)
+                    self.assertEqual(wakeup.is_set(), scope in discovered)
                     wakeup.clear()
+                    if scope == lab:
+                        discovered.discard(lab)
+                        discovered.add(regular)
         self.assertEqual(producer.produce.call_count, 2)
-        self.assertEqual(consumer.commit.call_count, 6)
+        self.assertEqual(consumer.commit.call_count, 10)
         self.assertEqual(sdk.Consumer.call_args.args[0]["group.id"],
                          f"{settings.consumer_group}-{lab.workspace_id}")
 
