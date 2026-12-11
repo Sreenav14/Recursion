@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { useSession } from "../../api/session";
 import { Button } from "../../components/ui/Button";
+import { Dialog } from "../../components/ui/Dialog";
 import { Field, Textarea } from "../../components/ui/Input";
 import { ProblemNotice } from "../../components/ui/Notice";
 import { useIdempotentAction } from "../../lib/idempotency";
@@ -23,12 +24,14 @@ export function ObjectivePreview({ scope, input, available, checking, metered, d
   const draftKey = JSON.stringify(input);
   const [last, setLast] = useState<{ key: string; value: ObjectiveInterpretation; answers: ObjectiveClarificationAnswer[] }>();
   const [answers, setAnswers] = useState(() => new Map<string, string>());
+  const [paidRequest, setPaidRequest] = useState<ObjectiveInterpretationInput>();
   const preview = last?.key === draftKey ? last.value : undefined;
   const priorAnswers = last?.key === draftKey ? last.answers : [];
   const mutation = useMutation({
-    mutationFn: ({ body }: { key: string; body: ObjectiveInterpretationInput }) => idempotency.run(
+    retry: false,
+    mutationFn: ({ body, paid }: { key: string; body: ObjectiveInterpretationInput; paid?: true }) => idempotency.run(
       `objective-interpretation:${scope.workspaceId}:${scope.projectId}:${JSON.stringify(body)}`,
-      key => client.interpretObjective(scope, body, key),
+      key => paid ? client.interpretObjective(scope, body, key, true) : client.interpretObjective(scope, body, key),
     ),
     onError: (_error, { key }) => onUnavailable?.(key),
     onSuccess: (value, { key, body }) => {
@@ -40,20 +43,39 @@ export function ObjectivePreview({ scope, input, available, checking, metered, d
   const questions = preview?.clarifying_questions ?? [];
   const canSend = available && !!input.objective && !disabled && !mutation.isPending;
   const overAnswerLimit = priorAnswers.length + questions.length > 6;
+  const requestInterpretation = (body: ObjectiveInterpretationInput) => {
+    if (!canSend) return;
+    if (metered) setPaidRequest(body);
+    else mutation.mutate({ key: draftKey, body });
+  };
   const update = () => {
     const submitted = questions.map(({ question }) => ({ question, answer: answers.get(question)?.trim() ?? "" }));
     if (!canSend || overAnswerLimit || !submitted.length || submitted.some(item => !item.answer)) return;
-    mutation.mutate({ key: draftKey, body: { ...input, clarification_answers: [...priorAnswers, ...submitted] } });
+    requestInterpretation({ ...input, clarification_answers: [...priorAnswers, ...submitted] });
   };
 
   return <div className="grid gap-2">
     {!preview && <Button type="button" className="w-fit" disabled={!canSend}
-      onClick={() => { if (canSend) mutation.mutate({ key: draftKey, body: input }); }}>Interpret objective</Button>}
+      onClick={() => requestInterpretation(input)}>Interpret objective</Button>}
     <p className="text-sm text-muted">{available
-      ? "Sends this draft, your answers, supplied references, and scoped attachment metadata to the no-cost planner. It does not send attachment contents or start research."
+      ? metered ? "Luna is metered. You can approve one interpretation before sending the objective."
+        : "Sends this draft, your answers, supplied references, and scoped attachment metadata to the no-cost planner. It does not send attachment contents or start research."
       : checking ? "Checking planner availability."
-        : metered ? "The configured planner is metered. No interpretation-only spending approval is available. You can save the objective as pending."
+        : metered ? "Metered interpretation is unavailable here. A workspace owner can authorize it for an eligible project."
           : "A verified no-cost planner is not available for preview. You can save the objective as pending."}</p>
+    {paidRequest && <Dialog open title="Authorize one Luna interpretation" onClose={() => setPaidRequest(undefined)}
+      footer={<>
+        <Button onClick={() => setPaidRequest(undefined)}>Cancel</Button>
+        <Button variant="primary" disabled={!canSend} onClick={() => {
+          if (!canSend) return;
+          setPaidRequest(undefined);
+          mutation.mutate({ key: draftKey, body: paidRequest, paid: true });
+        }}>Authorize and interpret</Button>
+      </>}>
+      <p className="mb-3 text-sm">Luna can charge for this single request. The price is unavailable. The response is capped at 2,000 output tokens.</p>
+      <p className="mb-3 text-sm">This sends the objective and any written constraints, references, or answers. It leaves plans and research runs untouched.</p>
+      <p className="whitespace-pre-wrap break-words text-sm">{paidRequest.objective}</p>
+    </Dialog>}
     {mutation.isPending && mutation.variables?.key === draftKey && <p role="status">Interpreting objective.</p>}
     {mutation.variables?.key === draftKey && mutation.error && <ProblemNotice error={mutation.error} />}
     {preview && <section aria-label="Objective interpretation" className="grid gap-3 border border-line p-4">

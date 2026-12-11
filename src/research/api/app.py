@@ -818,32 +818,79 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
     class ResearchIntakeSubmission(ResearchIntake):
         interpretation_receipt: Digest | None = None
 
+    class ObjectivePreviewSubmission(ObjectiveInterpretationInput):
+        accept_metered_usage: bool = False
+
+    def preview_available(catalog, scope, who):
+        route = objective_preview_route(objective_model_runtime)
+        if route is None:
+            return False
+        if route.charge_class == "metered":
+            if not callable(getattr(app.state, "consume_local_objective_preview", None)):
+                return False
+            try:
+                catalog.objective_preview_actor(scope, who, require_owner=True)
+            except Problem:
+                return False
+        return True
+
     @app.post(P + "/research/objective-interpretation", response_model=ObjectivePreviewReceipt)
-    def preview_objective_interpretation(request: Request, body: ObjectiveInterpretationInput,
+    def preview_objective_interpretation(request: Request, submission: ObjectivePreviewSubmission,
                                          proj=Depends(content_project), who: Principal = Depends(principal)):
-        from ..intelligence.gateway_errors import GatewayError
+        from ..intelligence.gateway_errors import GatewayError, PolicyDeniedError
 
         key = creation_key(request)
         if not key:
             raise Problem(400, "IDEMPOTENCY_KEY_REQUIRED", "Bad Request", "An Idempotency-Key header is required.")
         catalog = research_catalog(proj)
         scope = content_scope(proj)
-        actor = catalog.objective_preview_actor(scope, who)
         route = objective_preview_route(objective_model_runtime)
         if route is None:
             raise Problem(409, "OBJECTIVE_PREVIEW_REQUIRES_VERIFIED_FREE", "Preview unavailable",
                           "No verified no-cost planner is available for interpretation. No model call was made.")
-        try:
-            catalog.verify_free_objective_preview(scope, who, route)
-        except GatewayError:
-            raise Problem(409, "OBJECTIVE_PREVIEW_RATE_NOT_APPROVED", "Preview unavailable",
-                          "The exact planner route lacks current verified no-cost approval. No model call was made.") from None
-        context = {"project_name": proj.name}
-        if body.snapshot_id is not None:
-            context["attachment"] = catalog.preview_attachment_metadata(scope, who, body.snapshot_id)
+        body = ObjectiveInterpretationInput.model_validate(submission.model_dump(exclude={"accept_metered_usage"}))
+        admit = None
+        context = None
+        if route.charge_class == "metered":
+            consume = getattr(app.state, "consume_local_objective_preview", None)
+            if not callable(consume):
+                raise Problem(409, "OBJECTIVE_PREVIEW_GRANT_UNAVAILABLE", "Preview unavailable",
+                              "Metered interpretation is unavailable in this deployment.")
+            actor = catalog.objective_preview_actor(scope, who, require_owner=True)
+            if not submission.accept_metered_usage:
+                raise Problem(409, "OBJECTIVE_PREVIEW_CONSENT_REQUIRED", "Approval required",
+                              "Approve one metered interpretation to send this objective to the planner.")
+            runtime_sha256 = fingerprint(objective_model_runtime.config.model_dump(mode="json"))
+            request_sha256 = fingerprint(body.model_dump(mode="json"))
+            operation_key = f"objective-preview:{actor}:{key}:{request_sha256}"
+
+            def admit(selected, card, now, _tokens, _quote):
+                if (card is not None or selected.route_id != route.route_id or selected.model != route.model
+                        or selected.charge_class != "metered"
+                        or catalog.objective_preview_actor(scope, who, require_owner=True) != actor):
+                    raise PolicyDeniedError("The local interpretation approval does not cover this dispatch.")
+                try:
+                    consume(scope=scope, owner=actor, key=key, now=now,
+                            runtime_sha256=runtime_sha256, request_sha256=request_sha256)
+                except FileExistsError:
+                    raise Problem(409, "OBJECTIVE_PREVIEW_ALREADY_DISPATCHED", "Approval already used",
+                                  "This approval already dispatched an interpretation. Approve a new request to try again.") from None
+                except OSError:
+                    raise PolicyDeniedError("The dispatch approval could not be recorded.") from None
+        else:
+            actor = catalog.objective_preview_actor(scope, who)
+            operation_key = f"objective-preview:{actor}:{key}"
+            try:
+                catalog.verify_free_objective_preview(scope, who, route)
+            except GatewayError:
+                raise Problem(409, "OBJECTIVE_PREVIEW_RATE_NOT_APPROVED", "Preview unavailable",
+                              "The exact planner route lacks current verified no-cost approval. No model call was made.") from None
+            context = {"project_name": proj.name}
+            if body.snapshot_id is not None:
+                context["attachment"] = catalog.preview_attachment_metadata(scope, who, body.snapshot_id)
         try:
             result = interpret_objective(objective_model_runtime, route, body, scope=scope,
-                                         operation_key=f"objective-preview:{actor}:{key}", project_context=context)
+                                         operation_key=operation_key, admit_operation=admit, project_context=context)
             return ObjectivePreviewReceipt(**result.model_dump(), receipt=preview_receipt(scope, who, body, result))
         except GatewayError:
             raise Problem(503, "OBJECTIVE_PREVIEW_UNAVAILABLE", "Preview unavailable",
@@ -1076,7 +1123,7 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
 
     @app.get(P + "/research/capabilities", response_model=ResearchCapabilities)
     def research_capabilities(proj=Depends(content_project), who: Principal = Depends(principal)):
-        research_catalog(proj)
+        catalog = research_catalog(proj)
         model_worker = bool(repository_fixture_enabled and objective_model_runtime is not None and
             report_catalog.research_runs.objective_worker_ready(content_scope(proj), who, "objective_model") is True)
         local_models = bool(getattr(objective_model_runtime, "local_development", False))
@@ -1092,7 +1139,7 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         from ..intelligence.model_runtime import automatic_python_model_pin
 
         return ResearchCapabilities(inventory_fixture=repository_fixture_enabled, registered_restricted_contracts=registered,
-                                    objective_preview_available=objective_preview_route(objective_model_runtime) is not None,
+                                    objective_preview_available=preview_available(catalog, content_scope(proj), who),
                                     automatic_python_model_available=bool(repository_fixture_enabled and
                                         automatic_python_model_pin(objective_model_runtime)),
                                     automatic_python_metered_model_available=bool(repository_fixture_enabled and

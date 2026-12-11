@@ -43,6 +43,8 @@ import type {
 export type CampaignCommand = "freeze" | "start" | "pause" | "resume" | "cancel";
 
 const REQUEST_TIMEOUT_MS = 30_000;
+// Give the planner its 60-second provider deadline plus room for API processing.
+const OBJECTIVE_PREVIEW_TIMEOUT_MS = 75_000;
 
 interface DurableProtocolChoice {
   id: string;
@@ -82,20 +84,21 @@ export class ApiClient {
   private async request<T>(
     path: string,
     init: RequestInit = {},
-    opts: { auth?: boolean } = {},
+    opts: { auth?: boolean; timeoutMs?: number } = {},
   ): Promise<{ body: T; headers: Headers }> {
     const headers = new Headers(init.headers);
     if ((opts.auth ?? true) && this.token) {
       headers.set("Authorization", `Bearer ${this.token}`);
     }
+    const deadline = AbortSignal.timeout(opts.timeoutMs ?? REQUEST_TIMEOUT_MS);
     let response: Response;
     try {
       response = await fetch(path, {
         ...init,
         headers,
         signal: init.signal
-          ? AbortSignal.any([init.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)])
-          : AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+          ? AbortSignal.any([init.signal, deadline])
+          : deadline,
       });
     } catch {
       throw networkProblem("Could not reach the API server. Check that it is running, then retry.");
@@ -166,9 +169,14 @@ export class ApiClient {
     return (await this.request<RepositoryUpload>(`${projectBase(scope)}/research/repository-uploads/${encodeURIComponent(jobId)}`, { signal })).body;
   }
 
-  async interpretObjective(scope: ProjectScope, input: ObjectiveInterpretationInput, key: string): Promise<ObjectiveInterpretation> {
+  async interpretObjective(scope: ProjectScope, input: ObjectiveInterpretationInput, key: string, acceptMeteredUsage = false): Promise<ObjectiveInterpretation> {
     return (await this.request<ObjectiveInterpretation>(`${projectBase(scope)}/research/objective-interpretation`, {
-      method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key }, body: JSON.stringify(input),
+      method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key }, body: JSON.stringify(acceptMeteredUsage ? { ...input, accept_metered_usage: true } : input),
+    }, { timeoutMs: OBJECTIVE_PREVIEW_TIMEOUT_MS }).catch(error => {
+      if (error instanceof ApiError && error.code === "NETWORK_ERROR") {
+        throw networkProblem("The connection ended before the interpretation arrived. A metered approval may already have been used.");
+      }
+      throw error;
     })).body;
   }
 

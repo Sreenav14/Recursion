@@ -191,11 +191,14 @@ class ObjectivePreviewAPI(TestCase):
         local = build_local_objective_runtime({"RECURSION_PLANNER_MODEL": "test/model",
             "RECURSION_RESEARCH_MODEL": "test/model", "RECURSION_REASONING_MODEL": "test/model",
             "TEST_API_KEY": "stub"}, completion_fn=fake)
-        for runtime in (None, local, build(fake, plan_charge="metered", spend_mode="performance")):
-            with self.subTest(runtime=runtime is None):
+        for runtime, code in ((None, "OBJECTIVE_PREVIEW_REQUIRES_VERIFIED_FREE"),
+                              (local, "OBJECTIVE_PREVIEW_GRANT_UNAVAILABLE"),
+                              (build(fake, plan_charge="metered", spend_mode="performance"),
+                               "OBJECTIVE_PREVIEW_REQUIRES_VERIFIED_FREE")):
+            with self.subTest(code=code):
                 client = self.client_for(runtime)
                 self.assertEqual(client.post(self.path, json=self.body, headers=self.headers).json()["code"],
-                                 "OBJECTIVE_PREVIEW_REQUIRES_VERIFIED_FREE")
+                                 code)
         self.assertFalse(fake.called)
         client = self.client_for(build(self.complete))
         foreign = self.path.replace(str(self.scope.project_id), str(uuid4()))
@@ -203,6 +206,57 @@ class ObjectivePreviewAPI(TestCase):
         self.catalog.research.objective_preview_actor.side_effect = Problem(404, "RESOURCE_NOT_FOUND", "Not Found", "Project not found.")
         self.assertEqual(client.post(self.path, json=self.body, headers=self.headers).status_code, 404)
         self.assertEqual(self.transport_input, [])
+
+    def test_normal_preview_accepts_one_owner_confirmed_request_without_a_grant_file(self):
+        from functools import partial
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from research.development.objective_preview_grant import consume_ui_preview
+
+        def new_client(directory):
+            runtime = build_local_objective_runtime({"RECURSION_PLANNER_MODEL": "test/model",
+                "RECURSION_RESEARCH_MODEL": "test/model", "RECURSION_REASONING_MODEL": "test/model",
+                "TEST_API_KEY": "stub"}, completion_fn=self.complete)
+            client = self.client_for(runtime)
+            client.app.state.consume_local_objective_preview = partial(consume_ui_preview, directory)
+            return client
+
+        capabilities = self.path.replace("objective-interpretation", "capabilities")
+        self.body.update(draft_code=True, require_experiment=True, requested_method="greenfield_engineering")
+        approved = self.body | {"accept_metered_usage": True}
+        with TemporaryDirectory() as folder:
+            directory = Path(folder) / ".local" / "qa"
+            directory.mkdir(parents=True)
+            client = new_client(directory)
+            self.assertTrue(client.get(capabilities, headers=self.headers).json()["objective_preview_available"])
+            denied = client.post(self.path, json=self.body, headers=self.headers)
+            self.assertEqual(denied.json()["code"], "OBJECTIVE_PREVIEW_CONSENT_REQUIRED")
+            with self.subTest(role="developer"):
+                self.catalog.research.objective_preview_actor.side_effect = Problem(
+                    403, "OBJECTIVE_PREVIEW_OWNER_REQUIRED", "Forbidden", "Owner consent is required.")
+                self.assertFalse(client.get(capabilities, headers=self.headers).json()["objective_preview_available"])
+                self.assertEqual(client.post(self.path, json=approved, headers=self.headers).status_code, 403)
+                self.catalog.research.objective_preview_actor.side_effect = None
+            self.assertEqual(list(directory.iterdir()), [])
+            self.assertEqual(self.transport_input, [])
+            result = client.post(self.path, json=approved, headers=self.headers)
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertRegex(result.json()["receipt"], r"^[a-f0-9]{64}$")
+            self.assertEqual(client.post(self.path, json=approved, headers=self.headers).json(), result.json())
+            changed = client.post(self.path, json=approved | {"draft_code": False}, headers=self.headers)
+            self.assertEqual(changed.json()["code"], "OBJECTIVE_PREVIEW_ALREADY_DISPATCHED")
+            restarted = new_client(directory).post(self.path, json=approved, headers=self.headers)
+            self.assertEqual(restarted.json()["code"], "OBJECTIVE_PREVIEW_ALREADY_DISPATCHED")
+            self.assertTrue(client.get(capabilities, headers=self.headers).json()["objective_preview_available"])
+            self.assertEqual(len(list(directory.glob("objective-preview-consumed-ui-*.json"))), 1)
+        self.assertEqual(len(self.transport_input), 1)
+        self.assertEqual(self.transport_input[0]["input"],
+                         {key: self.body[key] for key in ("objective", "constraints")})
+        self.assertEqual(self.transport_input[0]["project_context"], {})
+        self.catalog.research.verify_free_objective_preview.assert_not_called()
+        self.catalog.research.create.assert_not_called()
+        self.catalog.research_runs.approve.assert_not_called()
 
     def test_route_needs_durable_approval_before_transport(self):
         from research.intelligence.gateway_errors import PricingError
@@ -215,6 +269,16 @@ class ObjectivePreviewAPI(TestCase):
             self.scope, self.catalog.project.call_args.args[1],
             next(route for route in runtime.config.routes if route.route_id == runtime.plan_route_id))
         self.assertEqual(self.transport_input, [])
+
+    def test_explicit_quote_formatting_is_restored_from_source(self):
+        self.body["objective"] = "Explain prime numbers for high-school students; don't write code."
+        self.answer["explicit_constraint_quotes"] = [
+            "\u201cfor high\u2011school   students.\u201d",
+            "\u00abDon\u2019t write code\u3002\u00bb",
+        ]
+        result = self.client_for(build(self.complete)).post(self.path, json=self.body, headers=self.headers)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["explicit_constraint_quotes"], ["for high-school students", "don't write code"])
 
     def test_model_cannot_present_an_inference_as_an_explicit_constraint(self):
         self.answer["explicit_constraint_quotes"] = ["Use a million labeled samples."]

@@ -170,7 +170,7 @@ class PostgresResearchIntake:
                                (scope.workspace_id, actor))
                 if cursor.fetchone() != ("owner",):
                     raise Problem(403, "OBJECTIVE_PREVIEW_OWNER_REQUIRED", "Forbidden",
-                                  "Only the workspace owner can use the approved preview batch.")
+                                  "Only the workspace owner can use the metered interpretation approval.")
             return actor
 
     def preview_attachment_metadata(self, scope, who, snapshot_id):

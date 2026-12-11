@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { ResearchScreen } from "./ResearchScreen";
 
 const currentRole = vi.hoisted(() => ({ value: "developer" }));
-const client = vi.hoisted(() => ({ researchCapabilities: vi.fn(), createResearchPlan: vi.fn(), interpretObjective: vi.fn(), listDatasets: vi.fn().mockResolvedValue({ items: [] }), listArtifacts: vi.fn().mockResolvedValue({ items: [] }) }));
+const client = vi.hoisted(() => ({ researchCapabilities: vi.fn(), createResearchPlan: vi.fn(), interpretObjective: vi.fn(), getResearchPlan: vi.fn(), listDatasets: vi.fn().mockResolvedValue({ items: [] }), listArtifacts: vi.fn().mockResolvedValue({ items: [] }) }));
 vi.mock("../../api/session", () => ({ useSession: () => ({ client }) }));
 vi.mock("../../api/queries", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../api/queries")>(),
@@ -235,6 +235,40 @@ it("shows a separate model interpretation without saving or changing the draft, 
   expect(screen.getByRole("combobox", { name: "Research method" })).toHaveValue("auto");
   fireEvent.change(screen.getByLabelText("Research objective"), { target: { value: "Promote a new research objective." } });
   expect(screen.queryByRole("heading", { name: "Objective interpretation" })).not.toBeInTheDocument();
+});
+
+it.each([undefined, "pending-plan"])("authorizes one metered preview from the new or pending objective (%s)", async planId => {
+  currentRole.value = "owner";
+  const scope = { workspaceId: "workspace", projectId: "project" };
+  const objective = "Explain why prime numbers are infinite without writing code.";
+  client.researchCapabilities.mockResolvedValue({ objective_preview_available: true, local_objective_models: true });
+  client.getResearchPlan.mockResolvedValue({
+    id: planId, objective, domain: "auto", state: "needs_input", objective_review_pending: true,
+  });
+  client.interpretObjective.mockResolvedValue({
+    intent: "Explain the infinitude of prime numbers.", problem: "Present an elementary explanation.",
+    expected_outcomes: ["An explanation of infinitude"], deliverables: ["A short proof"],
+    explicit_constraint_quotes: ["without writing code"], inferred_constraints: [], assumptions: [],
+    success_criteria: ["Explain why every finite list is incomplete"], declared_constraints: [],
+    unspecified_information: [], clarifying_questions: [], receipt: "a".repeat(64),
+  });
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ResearchScreen scope={scope} planId={planId} initialObjective={objective} />
+  </QueryClientProvider>);
+
+  const button = await screen.findByRole("button", { name: "Interpret objective" });
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
+  expect(client.interpretObjective).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText("Cancel"));
+  expect(client.interpretObjective).not.toHaveBeenCalled();
+  fireEvent.click(button);
+  fireEvent.click(screen.getByText("Authorize and interpret"));
+  expect(await screen.findByRole("heading", { name: "Objective interpretation" })).toBeVisible();
+  expect(client.interpretObjective).toHaveBeenCalledExactlyOnceWith(
+    scope, expect.objectContaining({ objective }), expect.any(String), true,
+  );
+  expect(client.createResearchPlan).not.toHaveBeenCalled();
 });
 
 it("does not call the planner when no verified no-cost preview is configured", async () => {

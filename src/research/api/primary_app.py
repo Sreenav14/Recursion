@@ -1,6 +1,6 @@
 import os,re
 from functools import partial
-from research.development.objective_preview_grant import claim_preview_batch
+from research.development.objective_preview_grant import claim_preview_batch, consume_ui_preview
 from contextvars import ContextVar
 from functools import wraps
 from psycopg.conninfo import conninfo_to_dict
@@ -88,8 +88,9 @@ def create():
         application=bootstrap.build_configured_application(load_settings(env,use_dotenv=False),env=env)
     finally:
         bootstrap.build_scoped_connector=old_connector; bootstrap.build_s3_client=old_s3
-    application.state.claim_local_objective_preview = partial(
-        claim_preview_batch, private_directory(repo_root()) / "objective-preview-approval.json")
+    preview_grant = private_directory(repo_root()) / "objective-preview-approval.json"
+    application.state.claim_local_objective_preview = partial(claim_preview_batch, preview_grant)
+    application.state.consume_local_objective_preview = partial(consume_ui_preview, preview_grant.parent)
     def regular_new_project(workspace_id, project_id):
         with connector(env['RECURSION_API_REPORT_CATALOG_DSN'])() as conn, conn.transaction():
             conn.execute('SET LOCAL ROLE ar_control')

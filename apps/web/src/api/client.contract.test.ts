@@ -59,6 +59,24 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("gives objective interpretation time for the planner without extending other requests", async () => {
+  const calls = stubFetch({});
+  const deadline = vi.spyOn(AbortSignal, "timeout");
+  try {
+    const client = new ApiClient("dev-token");
+    await client.interpretObjective(scope, {
+      objective: "Explain the infinitude of primes.", constraints: [], requested_method: "auto",
+      draft_code: false, require_experiment: false,
+    }, "one-approved-preview");
+    await client.healthReady();
+    expect(deadline.mock.calls.map(([ms]) => ms)).toEqual([75_000, 30_000]);
+    expect(calls[0]?.url).toBe("/api/v1/workspaces/w1/projects/p1/research/objective-interpretation");
+    expect(calls[0]?.headers.get("Idempotency-Key")).toBe("one-approved-preview");
+  } finally {
+    deadline.mockRestore();
+  }
+});
+
 it("uses the scoped recoverable workspace lifecycle endpoint", async () => {
   const calls = stubFetch(null);
   const client = new ApiClient("dev-token");

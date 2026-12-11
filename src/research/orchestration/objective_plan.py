@@ -84,20 +84,52 @@ def objective_plan(method, *, has_snapshot, has_fixture, automatic=False):
 
 
 def objective_preview_route(runtime):
-    if runtime is None or runtime.local_development:
+    if runtime is None:
         return None
+    if runtime.local_development and runtime.plan_route_id != "local-dev:planner":
+        return None
+    charge_class = "metered" if runtime.local_development else "verified_zero"
     return next((route for route in runtime.config.routes if route.route_id == runtime.plan_route_id
-                 and route.feature == "plan" and route.charge_class == "verified_zero"), None)
+                 and route.feature == "plan" and route.charge_class == charge_class), None)
+
+
+_QUOTE_FORMATTING = {
+    **dict.fromkeys("'\u2018\u2019\u02bc", "['\u2018\u2019\u02bc]"),
+    **dict.fromkeys('"\u201c\u201d', '["\u201c\u201d]'),
+    **dict.fromkeys("-\u2010\u2011", "[\u002d\u2010\u2011]"),
+}
+
+
+def _verbatim_constraint(quote, sources):
+    if any(quote in source for source in sources):
+        return quote
+    # Match presentation differences only, then return a literal span from the input.
+    unwrapped = quote.strip().strip('"\u201c\u201d\u2018\u2019\u00ab\u00bb')
+    words = unwrapped.rstrip(".,;:?!\u2026\u3002\uff01\uff1f").split()
+    if not words:
+        return None
+    pattern = r"\s+".join("".join(_QUOTE_FORMATTING.get(char, re.escape(char)) for char in word)
+                           for word in words)
+    for source in sources:
+        match = re.search(pattern, source, re.IGNORECASE)
+        if match:
+            return match.group()
+    return None
 
 
 def interpret_objective(runtime, route, body, *, scope, operation_key, admit_operation=None, project_context=None):
     from ..intelligence.gateway import GatewayRequest
 
+    excluded = {"snapshot_id"}
+    if route.charge_class == "metered":
+        excluded.update({"requested_method", "draft_code", "require_experiment", "python_evaluation_draft",
+                         "restricted_contract_id"})
     request = GatewayRequest(kind="plan", max_output_tokens=2000, structured_contract=ObjectiveInterpretation,
         structured_input=json.dumps({
             "task": ("Interpret the request without proposing or authorizing execution. Preserve intent, problem, expected "
                      "outcomes, deliverables and verifiable success criteria. Keep these disjoint: explicit constraint quotes "
-                     "are exact restrictive clauses from user text (not the entire goal); inferred constraints are justified "
+                     "are continuous, verbatim spans copied from user text without surrounding quotation marks or added "
+                     "punctuation (not the entire goal); inferred constraints are justified "
                      "non-user requirements; assumptions are provisional defaults; unspecified information is unknown, "
                      "not a requirement or an assumption. Preserve every stated restriction, including negations. "
                      "Consider already supplied answers, references and scoped attachment metadata before asking. "
@@ -106,8 +138,9 @@ def interpret_objective(runtime, route, body, *, scope, operation_key, admit_ope
                      "If the identity of the thing to analyze is unresolved and essential, ask which one; "
                      "otherwise state reasonable reversible defaults for presentation and other optional choices. "
                      "Each question must point to one unspecified item and explain why progress needs the answer. "
-                     "Never re-ask an answered question. Do not solve the objective or select a workflow from keywords."),
-            "input": body.model_dump(mode="json", exclude={"snapshot_id"}, exclude_defaults=True),
+                     "Never re-ask an answered question. Do not solve the objective or require a dataset, methodology, "
+                     "runtime, or experiment type. Preserve those choices only if the user explicitly requests them."),
+            "input": body.model_dump(mode="json", exclude=excluded, exclude_defaults=True),
             "project_context": project_context or {},
         }, ensure_ascii=False))
     result = ObjectiveInterpretation.model_validate(
@@ -115,11 +148,17 @@ def interpret_objective(runtime, route, body, *, scope, operation_key, admit_ope
                                admit_operation=admit_operation).result)
     declared = list(dict.fromkeys(body.constraints))
     sources = (body.objective, *declared, *(item.answer for item in body.clarification_answers))
-    if any(not any(quote in source for source in sources)
-           or (_section_key(quote) == _section_key(body.objective) and quote not in declared)
-           for quote in result.explicit_constraint_quotes):
-        raise ValueError("Explicit constraints must be user-stated restrictions, not the objective itself.")
+    quotes = []
+    for quote in result.explicit_constraint_quotes:
+        quote = _verbatim_constraint(quote, sources)
+        if quote is None:
+            raise ValueError("Explicit constraints must quote the user's text.")
+        if _section_key(quote) == _section_key(body.objective) and quote not in declared:
+            raise ValueError("An explicit constraint cannot quote the entire objective.")
+        quotes.append(quote)
     answered = {_section_key(item.question) for item in body.clarification_answers}
     if any(_section_key(item.question) in answered for item in result.clarifying_questions):
         raise ValueError("Do not repeat an answered clarification.")
-    return ObjectiveInterpretationView(**result.model_dump(), declared_constraints=declared)
+    return ObjectiveInterpretationView(**(result.model_dump() | {
+        "explicit_constraint_quotes": list(dict.fromkeys(quotes)), "declared_constraints": declared,
+    }))

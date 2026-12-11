@@ -5,3 +5,11 @@ Use the existing interpreter and versioned intake API. Keep unresolved objective
 ## Fix 1 local startup
 
 Keep `research dev up` as the supervised startup command. Use the selected primary and its existing scoped logins, with process configuration in the repository and credentials in current-user DPAPI storage.
+
+## Fix 2 objective interpretation
+
+Use the normal objective preview endpoint and the configured Luna gateway. Reuse the local one-use approval for the exact validated request. Keep interpretation separate from saving or starting research.
+
+## Fix 2 UI consent
+
+Offer interpretation-only consent in the shared objective preview on the new and pending-plan screens. Keep the owner spending permission and use the existing preview endpoint and model gateway.
