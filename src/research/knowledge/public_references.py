@@ -155,18 +155,27 @@ def _same_host_links(source_url, links, objective):
     return [url for _, url in sorted(candidates)]
 
 
-def collect_public_references(urls, allowed_hosts, *, objective=""):
+def collect_public_references(urls, allowed_hosts, *, objective="", alive=None):
     evidence, unresolved = [], []
     queue = list(dict.fromkeys(url for url in urls if url.startswith("https://")))[:3]
     discover = not queue and bool(objective)
+    priority = 0
     if discover:
-        queue = [f"https://{host}/" for host in sorted(allowed_hosts)[:3]]
+        # Visit named approved hosts before a link from another site can exhaust the read budget.
+        words = set(re.findall(r"[a-z0-9]{4,}", objective.casefold()))
+        named = sorted(host for host in allowed_hosts if words.intersection(host.split(".")[:-1]))
+        priority = len(named)
+        hosts = named + sorted(set(allowed_hosts).difference(named))
+        queue = [f"https://{host}/" for host in hosts[:3]]
     seen = set()
     while queue and len(seen) < 3:
+        if alive is not None and not alive():
+            raise RuntimeError("The objective lease is no longer active.")
         url = queue.pop(0)
         if url in seen:
             continue
         seen.add(url)
+        priority = max(0, priority - 1)
         try:
             excerpt, links = _fetch(url, allowed_hosts, objective=objective)
         except (HTTPException, OSError, ValueError) as error:
@@ -177,7 +186,7 @@ def collect_public_references(urls, allowed_hosts, *, objective=""):
             for link in _same_host_links(url, links, objective)[:2]:
                 if link not in seen and link not in queue:
                     if discover:
-                        queue.insert(0, link)
+                        queue.insert(priority, link)
                         break
                     queue.append(link)
         if not excerpt:

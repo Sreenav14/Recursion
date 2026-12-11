@@ -23,6 +23,7 @@ from ..intelligence.gateway_errors import (
 from ..intelligence.litellm_adapter import LiteLLMRequestError
 from ..kernel import fingerprint
 from ..knowledge.project_evidence import ProjectEvidenceUnavailable
+from ..knowledge.requirement_evidence import acquire_evidence, match_resources
 from ..kernel.contracts import Contract
 from ..kernel.research_contracts import InvestigationNeed, ObjectiveModelBudget, PlannedScalarReference, ReviewedObjective
 from .objective_completeness import (
@@ -257,6 +258,9 @@ def model_stop_reason(error):
 
 
 class ObjectiveGraphState(TypedDict, total=False):
+    project_sources: list
+    resource_matches: list
+    public_lookup: str
     public_sources: list
     unresolved_references: list
     receipt: dict
@@ -281,9 +285,10 @@ def checkpointed_objective_study(checkpointer, thread_id, *, collect_public=None
 
     def collect(_state):
         check_lease()
-        sources, unresolved = collect_public() if collect_public else ([], [])
+        lookup = gather if validate_project_evidence is not None else study.get("gather")
+        snapshot = acquire_evidence(study.get("plan", {}), lookup, collect_public, study["alive"])
         check_lease()
-        return {"public_sources": sources, "unresolved_references": unresolved}
+        return snapshot
 
     def resolve_project_evidence(state):
         check_lease()
@@ -315,6 +320,12 @@ def checkpointed_objective_study(checkpointer, thread_id, *, collect_public=None
     def investigate(state):
         check_lease()
         callbacks = {"gather": gather} if validate_project_evidence is not None else {}
+        if state.get("project_sources") and (
+            validate_project_evidence is None or not validate_project_evidence(state["project_sources"])
+        ):
+            raise ProjectEvidenceUnavailable("A pinned requirement source is no longer active.")
+        if "resource_matches" in state:
+            callbacks["acquired"] = state
         receipt = conduct_objective_study(**(study | callbacks), collect_public=lambda: (
             state["public_sources"], state["unresolved_references"]))
         check_lease()
@@ -421,12 +432,15 @@ def checkpointed_restricted_feedback(
     return completed["decision"]
 
 
-def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budget=None, collect_public=None):
+def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budget=None, collect_public=None,
+                            acquired=None):
     saved_review = plan.get("objective_understanding")
     review = ReviewedObjective.model_validate(saved_review) if saved_review is not None else None
     review_context = {}
     if review is not None:
         review_context["objective_understanding"] = review.model_dump(mode="json")
+        if acquired is None and review.interpretation.needs is not None:
+            acquired = acquire_evidence(plan, gather, collect_public, alive)
         requested_method = plan.get("requested_domain")
         if requested_method and requested_method != "auto":
             review_context["requested_method"] = requested_method
@@ -540,7 +554,7 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
         return result
 
     with ThreadPoolExecutor(max_workers=1) as sources_worker:
-        references = sources_worker.submit(collect_public) if collect_public and alive() else None
+        references = sources_worker.submit(collect_public) if acquired is None and collect_public and alive() else None
         prior = plan.get("prior_evidence") or {}
         plan_payload = {
             "task": ("Plan the research using the saved objective understanding. " if review is not None
@@ -551,6 +565,11 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
             **review_context, "experiment": experiment_context,
             "prior_outcome": {field: prior[field] for field in ("outcome", "evidence", "receipt_sha256") if field in prior} or None,
         }
+        if acquired is not None:
+            plan_payload["resource_matches"] = [
+                {"resource": row["resource"], "status": row["status"]} for row in acquired["resource_matches"]
+            ]
+            plan_payload["task"] += " Candidate excerpts are leads only. Identify missing evidence and do not assume a resource is ready."
         if registered is not None:
             plan_payload["registered_development_contract"] = registered
             plan_payload["task"] += (
@@ -655,6 +674,8 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
                 raise
             proposal = None
         public_sources, unresolved = references.result() if references else ([], [])
+        if acquired is not None:
+            public_sources, unresolved = acquired["public_sources"], acquired["unresolved_references"]
     execution_requirements = proposal.execution_requirements if strict_completeness and proposal else None
     requirement_receipt = objective_requirements_receipt(execution_requirements) if execution_requirements else None
     criteria = (review.interpretation.success_criteria if review is not None
@@ -676,6 +697,11 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
                                 "parent_id": parent_agent, "iteration": iteration,
                                 "creation_reason": reason or "The research plan assigned this investigation."}
         internal = gather(str(index), spec.question)
+        if acquired is not None:
+            unique = {}
+            for row in [*internal[:1], *acquired["project_sources"], *internal[1:]]:
+                unique.setdefault(row["id"], row)
+            internal = list(unique.values())
         sources = [*internal[:2 if public_sources else 5], *public_sources]
         model = runtime.model_profiles[spec.profile]
         workspace_context = {} if not generate_workspace else {"workspace_request": (
@@ -932,11 +958,24 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
             elif validation["status"] != "development_gain":
                 experiment_selection["status"] = "no_qualifying_candidate"
     gaps = []
+    acquisition = {}
+    missing_required = False
+    if acquired is not None:
+        candidates = [*acquired["project_sources"], *public_sources,
+                      *(source for item in summaries for source in item["evidence"])]
+        matches = match_resources(review.interpretation.needs, candidates)
+        acquisition = {"resource_matches": matches,
+                       "collected_project_sources": acquired["project_sources"],
+                       "public_lookup": acquired["public_lookup"]}
+        for row in matches:
+            if row["required"] and not row["source_ids"]:
+                missing_required = True
+                gaps.append(f"No matching passage was found for {row['resource']}. Supply a source or revise the research scope.")
     if omitted_roles:
         gaps.append("The approved call limit excluded these specialist roles: " + ", ".join(omitted_roles))
     if unresolved:
         gaps.append(f"{len(unresolved)} public reference requests returned no usable passage.")
-    if not public_sources and not any(item["evidence"] for item in summaries):
+    if not public_sources and not acquisition.get("collected_project_sources") and not any(item["evidence"] for item in summaries):
         gaps.append("No project excerpts or authorized public references were acquired for this run.")
     if not measured and (benchmark or generate_workspace or plan.get("experiment_required")):
         gaps.append("No experimental result was measured for this objective.")
@@ -986,13 +1025,14 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
     if benchmark:
         limitations.extend(["Confirmation covers only the supplied validation and holdout cases.",
                             "Only bounded decision expressions enter the interpreter. General prototype source is inert."])
-    return {**completeness_receipt, **reasoning_receipt, "review_kind": "live_objective_study",
+    return {**completeness_receipt, **reasoning_receipt, **acquisition, "review_kind": "live_objective_study",
             "proposal": proposal.model_dump() if proposal else None,
             "specialists": summaries, "citation_audit": audits, "iteration_history": decisions,
             "specialist_failures": failures,
             "experimental_workspaces": workspace_versions,
             "hypotheses": prioritize_hypotheses(runs, criteria), "resource_gaps": gaps,
-            "research_status": ("partial" if runs else "awaiting_guidance") if limits or deferred or omitted_roles or unresolved else "reviewed",
+            "research_status": ("partial" if runs else "awaiting_guidance") if (
+                limits or deferred or omitted_roles or unresolved or missing_required) else "reviewed",
             "model_limits": limits, "response_retries": [response_retries[key] for key in sorted(response_retries)],
             "collected_public_sources": public_sources,
             "execution_status": ("measured" if measured else "blocked" if generate_workspace else "unverified"),

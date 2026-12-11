@@ -51,3 +51,11 @@ The supervisor previously reported readiness while the API returned false for bo
 Reuse the existing interpretation request, signed response, saved objective and study context. New previews ask for at most six distinct needs with a purpose and a required flag. The existing 2,000 output-token limit remains. A resource proposal grants no permission and does not establish availability. Keep advisory needs separate from the existing trusted dataset, execution and evaluation checks.
 
 An empty list means no extra inputs were identified. An absent field preserves earlier signed payloads and enables the existing planning fallback. For a reviewed investigation with needs, the planner supplies methodology without repeating the list, and each specialist gets the original list through the saved understanding. No extra provider call or database migration is needed.
+
+### Reviewed resource acquisition, December 11
+
+Use the existing research job, scoped project index and bounded reference reader. Resolve required needs first and reuse a matching excerpt across needs. An explicit reference still merits an authorized read. Rank named approved hosts before following links so one site cannot starve another named site within three requests. Reviewed text affects local ranking only. No new provider call, worker or technology role.
+
+A lexical match with an intact excerpt digest is a lead. It cannot establish a license, complete dataset, runnable repository or verified result. The investigation checkpoint and receipt retain source identifiers and provenance. Recheck project versions on interrupted study replay. A missing required match leaves a gap even when specialists return work. A completed receipt stays immutable. Durable project-wide registration and automatic resumption when new materials arrive remain separate work.
+
+The first link-free probe missed PostgreSQL after an unrelated host and Redis consumed all reads. Named-host priority yielded two PostgreSQL passages on retry. Explicit references yielded passages from arXiv and PostgreSQL. Redis returned no readable passage within the bounded HTML prefix in both modes. Keep the existing response cap and report the gap.

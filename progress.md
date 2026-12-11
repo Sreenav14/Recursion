@@ -118,3 +118,21 @@ Files in this change
 - src/research/orchestration/objective_research.py
 - tests/unit/test_objective_preview_api.py
 - tests/unit/test_objective_research.py
+
+### December 11 — Reviewed resource acquisition
+
+Implemented project-first candidate matching, checkpoint reuse, version checks, approved public fallback and per-need source display. Required gaps keep the investigation incomplete. The live checks used standalone acquisition with synthetic needs and real HTTPS reads, with no provider calls or workspace permission changes. PostgreSQL discovery worked without URLs. Explicit arXiv and PostgreSQL passages matched. Redis remained unresolved.
+
+Passed 1,221 backend tests, 213 web tests and the production web build. No jobs were active before the canonical restart. Authenticated API checks showed public references enabled and both objective worker readiness flags true. M1 and M2 live gates remain open. M3 still needs an authorized study and separate registration and missing-input recovery validation.
+
+- apps/web/src/screens/research/ObjectiveRunViews.tsx
+- apps/web/src/screens/research/ResearchWorkspace.test.tsx
+- src/research/knowledge/public_references.py
+- src/research/knowledge/requirement_evidence.py
+- src/research/orchestration/objective_research.py
+- src/research/persistence/research_runs.py
+- tests/unit/test_objective_research.py
+- tests/unit/test_requirement_evidence.py
+- planning.md
+- progress.md
+- research.md

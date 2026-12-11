@@ -1,0 +1,95 @@
+import unittest
+from hashlib import sha256
+from unittest.mock import Mock, patch
+
+from langgraph.checkpoint.memory import InMemorySaver
+
+from research.knowledge.project_evidence import ProjectEvidenceUnavailable
+from research.knowledge.public_references import collect_public_references
+from research.knowledge.requirement_evidence import acquire_evidence
+from research.orchestration.objective_research import checkpointed_objective_study
+
+
+def plan(*resources):
+    return {"objective_understanding": {"interpretation": {
+        "intent": "Assess durability", "problem": "Recover state", "expected_outcomes": ["Comparison"],
+        "deliverables": ["Report"], "success_criteria": ["Explain recovery"],
+        "explicit_constraint_quotes": [], "inferred_constraints": [], "assumptions": [],
+        "clarifying_questions": [], "unspecified_information": [], "declared_constraints": [],
+        "needs": [{"resource": name, "required": required, "purpose": "Check durability"}
+                  for name, required in resources],
+    }}}
+
+
+def passage(text):
+    return {"id": "chunk", "version_id": "version", "excerpt": text, "name": "notes",
+            "excerpt_sha256": sha256(text.encode()).hexdigest()}
+
+
+class AcquisitionTests(unittest.TestCase):
+    def test_target_hosts_precede_follow_up_links_within_three_reads(self):
+        with patch("research.knowledge.public_references._fetch",
+                   return_value=("text", [("/memory", "memory")])) as fetch:
+            collect_public_references([], {"arxiv.org", "redis.io", "www.postgresql.org"},
+                                      objective="Redis and PostgreSQL memory")
+        self.assertEqual([call.args[0] for call in fetch.call_args_list],
+                         ["https://redis.io/", "https://www.postgresql.org/", "https://www.postgresql.org/memory"])
+
+    def test_required_first_reuses_a_single_passage_and_skips_network(self):
+        gather = Mock(return_value=[passage("Redis streams and PostgreSQL recovery")])
+        public = Mock()
+        snapshot = acquire_evidence(plan(("Redis streams", False), ("PostgreSQL recovery", True)),
+                                    gather, public, lambda: True)
+        gather.assert_called_once_with("need-1", "PostgreSQL recovery Check durability")
+        public.assert_not_called()
+        self.assertEqual([row["source_ids"] for row in snapshot["resource_matches"]], [["chunk"], ["chunk"]])
+        self.assertEqual(len(snapshot["project_sources"]), 1)
+
+    def test_invalid_or_weak_hits_do_not_suppress_public_fallback(self):
+        hits = [passage("PostgreSQL recovery") | {"version_id": None},
+                passage("PostgreSQL recovery") | {"excerpt": "PostgreSQL recovery altered"},
+                passage("Unrelated recovery notes")]
+        public = passage("PostgreSQL recovery") | {"id": "public", "url": "https://www.postgresql.org/",
+                                                    "retrieved_at": "2026-01-01T00:00:00Z"}
+        result = acquire_evidence(plan(("PostgreSQL recovery", True)), lambda *_: hits,
+                                  lambda: ([public, public | {"excerpt": "altered"}], []), lambda: True)
+        self.assertEqual(result["project_sources"], [])
+        self.assertEqual(result["public_sources"], [public])
+        self.assertEqual(result["resource_matches"][0]["source_ids"], ["public"])
+
+    def test_empty_needs_skip_discovery_but_honor_explicit_references(self):
+        read = Mock(return_value=([], []))
+        acquire_evidence(plan(), None, read, lambda: True)
+        read.assert_not_called()
+        acquire_evidence(plan() | {"external_references": ["https://arxiv.org/"]}, None, read, lambda: True)
+        read.assert_called_once_with()
+
+    def test_need_does_not_authorize_network(self):
+        result = acquire_evidence(plan(("https://example.org/", True)), lambda *_: [], None, lambda: True)
+        self.assertEqual(result["public_lookup"], "not_authorized")
+        self.assertEqual(result["resource_matches"][0]["status"], "no_match")
+
+    def test_lease_loss_stops_next_read(self):
+        with patch("research.knowledge.public_references._fetch", return_value=("text", [])) as fetch:
+            with self.assertRaisesRegex(RuntimeError, "lease"):
+                collect_public_references(["https://arxiv.org/a", "https://arxiv.org/b"], {"arxiv.org"},
+                                          alive=Mock(side_effect=[True, False]))
+            self.assertEqual(fetch.call_count, 1)
+
+    def test_resume_revalidates_pinned_sources_without_reacquisition(self):
+        saver = InMemorySaver()
+        lookup = Mock(return_value=[passage("Redis streams")])
+        active = Mock(return_value=True)
+        args = dict(plan=plan(("Redis streams", True)), gather=lookup, alive=lambda: True,
+                    validate_project_evidence=active)
+        with patch("research.orchestration.objective_research.conduct_objective_study",
+                   side_effect=[RuntimeError("interruption"), {"ok": True}]) as study:
+            with self.assertRaisesRegex(RuntimeError, "interruption"):
+                checkpointed_objective_study(saver, "test", **args)
+            active.return_value = False
+            with self.assertRaises(ProjectEvidenceUnavailable):
+                checkpointed_objective_study(saver, "test", **args)
+            active.return_value = True
+            self.assertEqual(checkpointed_objective_study(saver, "test", **args), {"ok": True})
+            self.assertEqual(study.call_args.kwargs["acquired"]["project_sources"], lookup.return_value)
+        lookup.assert_called_once()

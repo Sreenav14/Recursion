@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from hashlib import sha256
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Barrier
@@ -152,13 +153,27 @@ class ObjectiveResearchTests(unittest.TestCase):
                     return InvestigationMethod.model_validate(proposal.model_dump(exclude={"needs"}))
                 return finding
 
-            conduct_objective_study(plan_id=uuid4(), plan=plan, runtime=runtime, call=reuse,
+            receipt = conduct_objective_study(plan_id=uuid4(), plan=plan, runtime=runtime, call=reuse,
                                     gather=lambda *_: [], alive=lambda: True,
                                     budget=SimpleNamespace(max_calls=2, max_iterations=0))
+            if needs:
+                self.assertEqual(receipt["resource_matches"][0]["status"], "no_match")
+                self.assertEqual(receipt["research_status"], "partial")
             self.assertEqual(len(prompts), 2)
             for prompt in prompts:
                 self.assertEqual(prompt["objective_understanding"]["interpretation"]["needs"], needs)
                 self.assertNotIn("needs", prompt)
+
+        excerpt = "Design notes about durability."
+        source = {"id": "chunk", "name": "Design", "version_id": "version", "excerpt": excerpt,
+                  "excerpt_sha256": sha256(excerpt.encode()).hexdigest()}
+        prompts.clear()
+        receipt = conduct_objective_study(
+            plan_id=uuid4(), plan=plan, runtime=runtime, call=reuse,
+            gather=lambda key, _: [source] if key == "need-0" else [], alive=lambda: True,
+            budget=SimpleNamespace(max_calls=2, max_iterations=0))
+        self.assertEqual(prompts[1]["evidence"], [source])
+        self.assertEqual(receipt["resource_matches"][0]["source_ids"], ["chunk"])
 
     def test_shorter_retry_can_recover_or_skip_without_losing_another_specialist(self):
         runtime = SimpleNamespace(plan_route_id="planner", model_profiles={"research": "research"},

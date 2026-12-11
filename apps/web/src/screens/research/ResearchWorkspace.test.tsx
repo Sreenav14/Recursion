@@ -60,6 +60,18 @@ it("discloses a missing experiment route and prevents investigation-only approva
   expect(await screen.findByRole("button", { name: /start offline review/i })).toBeDisabled();
 });
 
+it("shows the source of a resource lead and separates unresolved needs", () => {
+  const run = { investigation: { status: "succeeded" } } as ResearchRun;
+  render(<ObjectiveOverview run={run} study={{
+    resource_matches: [{ resource: "Retention", required: true, source_ids: ["chunk"] },
+      { resource: "Benchmark", required: false, source_ids: [] }],
+    collected_project_sources: [{ id: "chunk", name: "Design notes" }], public_lookup: "not_authorized",
+  }} />);
+  expect(screen.getByText(/Required · Design notes/)).toBeVisible();
+  expect(screen.getByText(/Optional · No matching passage/)).toBeVisible();
+  expect(screen.getByText(/Public lookup disabled/)).toBeVisible();
+});
+
 it("distinguishes a finished offline check from specialist research", () => {
   const lane = { status: "succeeded", attempt: 1, error: null, evidence: null } as const;
   const run: ResearchRun = {

@@ -276,7 +276,8 @@ export function ObjectiveAgents({ study, run, recordId, path }: {
 }
 
 export function objectiveSources(study: Record<string, unknown> | null) {
-  const gathered = [...records(study?.collected_public_sources), ...records(study?.specialists).flatMap(item => records(item.evidence))];
+  const gathered = [...records(study?.collected_project_sources), ...records(study?.collected_public_sources),
+    ...records(study?.specialists).flatMap(item => records(item.evidence))];
   return [...new Map(gathered
     .filter(source => typeof source.id === "string").map(source => [source.id, source])).values()];
 }
@@ -424,7 +425,8 @@ export function ObjectiveOverview({ run, study }: { run: ResearchRun; study: Rec
   const people = objectiveAgents(study, run);
   const workspaces = records(study?.experimental_workspaces);
   const evaluations = records(study?.citation_audit).filter(item => item.experiment_executed === true);
-  const references = new Set(people.flatMap(person => records(person.evidence)).map(item => item.id).filter(Boolean));
+  const references = objectiveSources(study);
+  const matches = records(study?.resource_matches);
   const hypotheses = records(study?.hypotheses);
   const gaps = Array.isArray(study?.resource_gaps) ? study.resource_gaps.filter((item): item is string => typeof item === "string") : [];
   return <section className={`${panel} grid gap-3`}>
@@ -444,7 +446,19 @@ export function ObjectiveOverview({ run, study }: { run: ResearchRun; study: Rec
     {people.slice(0, 8).map(item => <p key={text(item.id)} className="flex gap-2 text-sm"><Bot className="shrink-0" size={16} aria-hidden />
       <span><strong>{text(item.role)}</strong> · {agentState[text(item.status) ?? ""] ?? "Assignment recorded"}. {text(item.question)}</span></p>)}
     {people.length > 8 && <p className="text-sm text-muted">Showing 8 of {people.length} specialists. Open Agents for all assignments.</p>}
-    {references.size > 0 && <p className="text-sm">{references.size} evidence sources recorded.</p>}
+    {matches.length > 0 && <div className="grid gap-1 text-sm">
+      <h3 className="font-medium">Resource search</h3>
+      {matches.map((match, index) => {
+        const ids = Array.isArray(match.source_ids) ? match.source_ids : [];
+        const names = references.filter(source => ids.includes(source.id)).map(source => text(source.name));
+        return <p key={index} className="break-words"><strong>{text(match.resource)}</strong>
+          {match.required === true ? " · Required" : " · Optional"} · {names.length ? names.join(", ") : "No matching passage"}</p>;
+      })}
+      <p className="text-xs text-muted">{study?.public_lookup === "attempted" ? "Public lookup attempted."
+        : study?.public_lookup === "not_needed" ? "Public lookup skipped." : "Public lookup disabled."}
+        {" "}Matching passages are leads. They do not verify resource readiness.</p>
+    </div>}
+    {references.length > 0 && <p className="text-sm">{references.length} evidence sources recorded.</p>}
     {records(study?.response_retries).map(item => <p key={text(item.operation_id)} className="text-sm text-muted">
       {item.status === "succeeded" ? "A shorter model response recovered an interrupted assignment." : "A shorter response was requested for an interrupted assignment."}
     </p>)}
