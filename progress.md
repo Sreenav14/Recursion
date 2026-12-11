@@ -25,3 +25,47 @@ The focused backend tests cover exact-request admission, single use, formatted q
 Read revision 2 of the existing persistent-agent memory architecture plan from PostgreSQL. The checkpointed research path produced one planner request and one specialist request with stub responses. Both messages contained the saved understanding, including two quoted constraints and four success criteria. The specialist used the saved criteria instead of the stub planner's criteria. The plan had no research run. All 25 focused tests passed. No interpretation, provider call or research run was started.
 
 In the approval follow-up, 39 backend checks passed, including the normal UI payload through the primary middleware with a stubbed catalog. All 81 frontend tests in the research workspace and API client suites passed using TypeScript transpilation after the sandbox blocked the esbuild subprocess. Frontend type checking passed. No live approval or paid research was initiated.
+
+Paused plan `19260014-78e2-5200-b996-0be4d1ffe3b9` at control revision 1. Both original jobs remain queued at attempt zero without leases, and the approval and zero-call count were verified in PostgreSQL. The discovery and criteria changes passed 68 focused tests, and migration `0107_shared_research_scopes` rendered as offline SQL. Docker Desktop denied engine access before the live migration rehearsal could run. The live worker was left running on the prior code and the run remains paused pending live verification.
+
+## Live recovery and limited investigation · 2026-12-11
+
+The selected container was stopped. Docker reassigned its loopback port to 62181. Only the selected primary was used. The private pre-upgrade pg_dump was read through pg_restore to a null sink (1,521,784 bytes, SHA-256 c5696ea70fd64955933ff60c882e5ea21ebd05a5b3f5ad5c53702129ba342480). No restore database was created. CLI rollback rehearsals preceded both 0107 and 0108. The final supervisor status showed API live and ready 200, web 200, healthy MinIO and OpenSearch, and all four workers running.
+
+Revision 2 resumed via the normal command API at control revision 1. Original investigation and criteria jobs each transitioned queued → running → succeeded once. No model calls, no matching prior outcomes, four saved criteria. All six historical job fences remained cancelled. Revision 3 changed work limits, retained identical understanding and used two Luna calls with 2,032 and 2,402 reported tokens against 8,000 estimated tokens and zero follow-ups. One specialist, two unverified hypotheses, no external sources or experiments. Both outbox records published once and matched consumer commits on partition 0 at offsets 20 and 21. Restart retained four completed jobs, one attempt each, and two calls. Existing evidence was preserved.
+
+Final local verification passed 1,209 backend tests, 211 web tests, production build and Alembic upgrade and downgrade rendering through 0104. Vite warned about large chunks. The isolated child cleanup test passed in python:3.13.18-slim. GitHub Actions run 48713284878 at 17ad3ff failed Python with three failures and seven errors. The full Linux workflow awaits a new run.
+
+### Changed files by local commit
+- 51dbdf4 Recover active project polling and Kafka routing and review saved objective criteria
+
+migrations/versions/0107_shared_research_scopes.py
+migrations/versions/0108_research_schema_usage.py
+src/research/api/primary_app.py
+src/research/development/primary_profile.py
+src/research/persistence/research_kafka.py
+src/research/persistence/research_notifications.py
+src/research/persistence/research_runs.py
+src/research/persistence/research_worker_scopes.py
+tests/unit/test_primary_evaluator_schema.py
+tests/unit/test_regular_workflow_routes.py
+tests/unit/test_repository_fixture_runs.py
+tests/unit/test_research_kafka.py
+tests/unit/test_research_worker_scopes.py
+workers/api/main.py
+- 8035570 Restore API snapshot and repair portable worker and repository checks
+
+.github/workflows/offline-verification.yaml
+docs/api/openapi.json
+src/research/development/supervisor.py
+tests/unit/test_numeric_import_handoff.py
+tests/unit/test_python_storage_live.py
+- 773f0e0 Distinguish offline checks from specialist research and scope report caveats
+
+apps/web/src/screens/research/ObjectiveRunViews.tsx
+apps/web/src/screens/research/ResearchWorkspace.test.tsx
+apps/web/src/screens/research/ResearchWorkspace.tsx
+src/research/orchestration/objective_research.py
+tests/unit/test_objective_research.py
+
+The documentation commit updates planning.md, research.md and progress.md and restores docs/architecture/Research_V1_Implementation_Plan.md, docs/architecture/Research_V1_Feature_and_Codebase_Specification.md and docs/database/Research_V1_Complete_Data_Architecture.md.
