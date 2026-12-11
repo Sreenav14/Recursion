@@ -1,6 +1,7 @@
 name: Offline verification
 
 on:
+  push:
   pull_request:
   workflow_dispatch:
 
@@ -10,6 +11,7 @@ permissions:
 jobs:
   python:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     container: python:3.13.18-slim
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -22,9 +24,26 @@ jobs:
           uv run --offline --locked --no-sync python tests/run_offline.py
           uv run --offline --locked --no-sync alembic heads
           uv run --offline --locked --no-sync alembic upgrade head --sql > /tmp/recursion-upgrade.sql
-          uv run --offline --locked --no-sync alembic downgrade head:base --sql > /tmp/recursion-downgrade.sql
+          # Render all reversible ranges without crossing either immutable approval boundary.
+          uv run --offline --locked --no-sync alembic downgrade head:0104_local_runtime_review --sql > /tmp/recursion-downgrade-current.sql
+          uv run --offline --locked --no-sync alembic downgrade 0103_numeric_feature_receipts:0090_runtime_catalog --sql > /tmp/recursion-downgrade-intermediate.sql
+          uv run --offline --locked --no-sync alembic downgrade 0089_object_round_history:base --sql > /tmp/recursion-downgrade-legacy.sql
+          verify_protected_downgrade() {
+            if uv run --offline --locked --no-sync alembic downgrade "$1" --sql > /tmp/recursion-downgrade-protected.sql 2> /tmp/recursion-downgrade-protected.log; then
+              echo "Unexpectedly allowed removal of approval history: $1" >&2
+              return 1
+            fi
+            grep -Fx -- "$2" /tmp/recursion-downgrade-protected.log
+          }
+          verify_protected_downgrade \
+            0104_local_runtime_review:0103_numeric_feature_receipts \
+            "RuntimeError: Local runtime commissioning uses immutable approval history; restore the verified backup."
+          verify_protected_downgrade \
+            0090_runtime_catalog:0089_object_round_history \
+            "RuntimeError: Runtime catalog approval history is not discarded by downgrade."
   web:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     container: node:22-bookworm-slim
     defaults:
       run:

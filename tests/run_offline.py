@@ -1,6 +1,7 @@
 """Run the deterministic Python suites without live acceptance harnesses."""
 
 from pathlib import Path
+import sys
 import unittest
 
 
@@ -14,6 +15,9 @@ def test_ids(group):
 
 def main():
     tests = Path(__file__).resolve().parent
+    # The documented script invocation sets sys.path[0] to tests/.
+    # Worker and benchmark checks import sibling checkout packages.
+    sys.path.insert(0, str(tests.parent))
     suite = unittest.TestSuite(unittest.TestLoader().discover(str(directory)) for directory in (
         tests, tests / "agent_evals", tests / "integration",
     ))

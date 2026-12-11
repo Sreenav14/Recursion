@@ -13,6 +13,29 @@ from research.persistence.research_calls import DraftResearchStopped, PostgresRe
 
 
 class ResearchOperationAccountingTests(unittest.TestCase):
+    def test_expired_linked_research_never_dispatches_or_reserves_a_provider_call(self):
+        cursor, gateway, ledger, transport = MagicMock(), MagicMock(), MagicMock(), MagicMock()
+        gateway.operation_digest.return_value = "a" * 64
+        cursor.fetchone.side_effect = [None, None, None, ("draft", 0, "running", "active", 1, 2, True)]
+        calls = PostgresResearchCalls(None, Scope(workspace_id=uuid4(), project_id=uuid4()), uuid4(),
+                                      SimpleNamespace(gateway=gateway, ledger=ledger), control_version=1)
+
+        @contextmanager
+        def transaction():
+            yield cursor
+
+        def invoke(route, request, *, scope, operation_key, admit_operation):
+            card = SimpleNamespace(route=lambda _: SimpleNamespace(charge_class="verified_zero"))
+            admit_operation(SimpleNamespace(provider="test"), card, datetime(2026, 12, 4, tzinfo=timezone.utc), 100, 0)
+            return transport(request)
+
+        calls._jobs._transaction = transaction
+        gateway.invoke.side_effect = invoke
+        with self.assertRaisesRegex(DraftResearchStopped, "wall_time_limit"):
+            calls.invoke("free", "plan", object(), object())
+        transport.assert_not_called()
+        self.assertTrue(all("SELECT" in call.args[0] for call in cursor.execute.call_args_list))
+
     def test_persisted_429_wait_then_retries_under_distinct_attempt_key(self):
         cursor, gateway, ledger = MagicMock(), MagicMock(), MagicMock()
         digest = "a" * 64

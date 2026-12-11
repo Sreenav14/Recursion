@@ -39,8 +39,13 @@ def main():
     endpoint = os.environ.get("RECURSION_RANKING_OPENSEARCH_URL")
     if not endpoint:
         parser.error("Configure the scoped OpenSearch operator before starting the durable ranking worker.")
+    s3_endpoint = (
+        os.environ.get("RECURSION_RANKING_S3_ENDPOINT", "").strip()
+        or os.environ.get("RECURSION_S3_ENDPOINT", "").strip()
+        or "http://object-store:9000"
+    )
     s3 = boto3.client(
-        "s3", endpoint_url="http://object-store:9000", region_name="us-east-1",
+        "s3", endpoint_url=s3_endpoint, region_name="us-east-1",
         aws_access_key_id=os.environ["RECURSION_RANKING_S3_ACCESS_KEY"],
         aws_secret_access_key=os.environ["RECURSION_RANKING_S3_SECRET_KEY"],
         config=Config(signature_version="s3v4", s3={"addressing_style": "path"},

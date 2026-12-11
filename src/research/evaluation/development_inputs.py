@@ -1,0 +1,113 @@
+"""One private upload envelope for object-backed development evaluation.
+
+It carries already separated inputs. Method-specific preparation happens
+before this boundary; the independent evaluator owns target/metric validity.
+"""
+from dataclasses import dataclass, field
+from hashlib import sha256
+import json
+import re
+from urllib.parse import urlsplit
+
+from ..experiments.research_environment import _DATASET_TYPES
+from ..kernel import fingerprint
+from .research_metrics import _id, _number, _strict_json
+
+MAX_BUNDLE_BYTES = 256 * 1024
+MAX_DEVELOPMENT_CASES = 1000
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedDevelopmentInputs:
+    features: bytes = field(repr=False)
+    development_cases: bytes = field(repr=False)
+    schema_sha256: str
+    sample_count: int
+    manifest_sha256: str
+    features_sha256: str
+    cases_sha256: str
+    media_type: str
+    source_declaration: bytes = field(repr=False)
+    scalar_reference_attestation: bytes | None = field(default=None, repr=False)
+
+
+def _json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+def prepare_development_inputs(content, *, source_sha256):
+    """Validate transport, source declaration and distinct candidate/evaluator inputs."""
+    if (type(content) is not bytes or not 1 <= len(content) <= MAX_BUNDLE_BYTES
+            or sha256(content).hexdigest() != source_sha256):
+        raise ValueError("Dataset bundle did not match its bounded upload checksum.")
+    try:
+        data = _strict_json(content.decode("utf-8"))
+    except (UnicodeError, ValueError) as error:
+        raise ValueError("Invalid UTF-8 dataset bundle.") from error
+    fields = {"source", "feature_schema", "features", "development_cases"}
+    if type(data) is not dict or not fields <= data.keys() <= fields | {"feature_media_type"}:
+        raise ValueError("Provide source, feature_schema, features and development_cases.")
+    source = data["source"]
+    if type(source) is not dict or set(source) != {"origin", "reference", "license", "source_sha256"}:
+        raise ValueError("Provide a source declaration and checksum.")
+    if (source["origin"] not in ("upload", "public_web", "existing", "synthetic")
+            or type(source["reference"]) is not str or not 1 <= len(source["reference"].strip()) <= 500
+            or not source["reference"].isprintable()
+            or type(source["license"]) is not str or not 1 <= len(source["license"].strip()) <= 120
+            or not source["license"].isprintable()
+            or type(source["source_sha256"]) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", source["source_sha256"]) is None):
+        raise ValueError("Invalid dataset origin, licensing declaration or checksum.")
+    if source["origin"] == "public_web":
+        parsed = urlsplit(source["reference"])
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.fragment:
+            raise ValueError("A public dataset source must name its HTTPS reference.")
+    schema, features, cases = data["feature_schema"], data["features"], data["development_cases"]
+    if type(schema) is not dict or not schema or len(_json(schema)) > 4096:
+        raise ValueError("Provide a bounded feature schema.")
+    media_type = data.get("feature_media_type", "application/json")
+    if type(media_type) is not str or media_type not in _DATASET_TYPES or not features:
+        raise ValueError("Candidate features must identify a supported runtime media type.")
+    if media_type == "application/json" and type(features) not in (dict, list):
+        raise ValueError("JSON features must contain an object or array.")
+    if media_type != "application/json" and (type(features) is not str or not features.strip() or "\x00" in features):
+        raise ValueError("Text features must contain nonempty UTF-8 data.")
+    if type(cases) is not list or not 1 <= len(cases) <= MAX_DEVELOPMENT_CASES:
+        raise ValueError("Provide a bounded set of separate development cases.")
+    ids = []
+    for row in cases:
+        if (type(row) is not dict
+                or set(row) not in ({"sample_id", "target"}, {"sample_id", "target", "candidate_ids"})
+                or not _id(row["sample_id"])):
+            raise ValueError("Invalid development case shape.")
+        ids.append(row["sample_id"])
+    if len(set(ids)) != len(ids):
+        raise ValueError("Development case IDs must be unique.")
+    feature_bytes = _json(features) if media_type == 'application/json' else features.encode('utf-8')
+    # The explicit scalar shape can be assessed without seeing target values
+    # during proposal. Verify the training/development boundary while the
+    # authorized importer has the two channels and exact case order.
+    from .scalar_reference_proposal import (
+        SCALAR_REFERENCE_FORMAT, scalar_reference_attestation_from_pins,
+        scalar_reference_feature_schema, validate_scalar_reference_features,
+    )
+    attestation = None
+    if schema.get("format") == SCALAR_REFERENCE_FORMAT:
+        training_sha = schema.get("training_sha256")
+        if media_type != "application/json" or schema != scalar_reference_feature_schema(training_sha):
+            raise ValueError("The supervised scalar schema requires one exact training partition pin.")
+        if any(set(row) != {"sample_id", "target"} or not _number(row["target"]) for row in cases):
+            raise ValueError("The supervised scalar development evaluator requires numeric targets.")
+        training, development = validate_scalar_reference_features(feature_bytes, training_sha, expected_development_ids=ids)
+        attestation = _json(scalar_reference_attestation_from_pins(
+            feature_sha256=sha256(feature_bytes).hexdigest(), training_sha256=training_sha,
+            training_count=len(training), development_count=len(development),
+        ).model_dump(mode='json'))
+    case_bytes = _json(cases)
+    schema_sha = fingerprint(schema)
+    features_sha, cases_sha = sha256(feature_bytes).hexdigest(), sha256(case_bytes).hexdigest()
+    manifest = fingerprint({"schema": "development-inputs-v1", "upload_sha256": source_sha256,
+                            "declared_source": source, "feature_schema_sha256": schema_sha, "feature_media_type": media_type,
+                            "features_sha256": features_sha, "cases_sha256": cases_sha})
+    return PreparedDevelopmentInputs(feature_bytes, case_bytes, schema_sha, len(cases), manifest, features_sha,
+                                     cases_sha, media_type, _json(source), attestation)

@@ -12,6 +12,7 @@ const stopReasons: Record<string, string> = {
   development_target_met: "A candidate reached the development target.",
   development_review_failed: "The evaluator could not review the frozen development inputs.",
   round_limit: "The research round limit was reached.",
+  wall_time_limit: "The research deadline was reached. No further proposals will be admitted.",
   candidate_limit: "The candidate limit was reached.",
   no_new_candidates: "The specialists proposed no new supported configuration.",
   model_outcome_uncertain: "An interrupted model request needs operator reconciliation.",
@@ -119,7 +120,7 @@ export function DurableDraftReview({ scope, writable, draft }: { scope: Campaign
       </div>}
       {visible && <div className="grid gap-2 text-sm">
         <p>Checked {visible.questions_checked} of {visible.development_questions} questions. The baseline missed relevant documents on {visible.questions_with_misses}.</p>
-        <div className="overflow-x-auto">
+        <div className="table-scroll" tabIndex={0} role="region" aria-label="Draft review records">
           <table className="w-full text-left">
             <thead><tr><th>Configuration</th><th>Recall@10</th><th>MRR@10</th></tr></thead>
             <tbody>{visible.experiments.map(row => <tr key={row.experiment_id} className="border-t border-line">

@@ -19,6 +19,7 @@ Composition invariants (TARGET-ARCHITECTURE C-5, handbook ch.05):
 
 import json
 import os
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -142,12 +143,35 @@ class ModelRuntimeConfig(_ConfigModel):
     quota_windows: list[QuotaWindowConfig] = Field(default_factory=list)
 
 
-def load_model_runtime_config(path: str | Path) -> ModelRuntimeConfig:
+def load_model_runtime_config(path: str | Path, *, environ: Mapping[str, str] | None = None) -> ModelRuntimeConfig:
     """Parse and schema-validate a runtime config file (no building)."""
     try:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError(f"cannot read model runtime config {path}: {error}") from error
+    env = os.environ if environ is None else environ
+    if isinstance(raw, dict):
+        def model_name(value):
+            ref = re.fullmatch(r"\$\{(RECURSION_(?:PLANNER|RESEARCH|REASONING)_MODEL)\}", value) if isinstance(value, str) else None
+            if ref is None:
+                return value
+            name = env.get(ref[1], "").strip()
+            if not name:
+                raise ValueError(f"Set {ref[1]} to the approved LiteLLM model name.")
+            return name
+
+        routes = raw.get("routes")
+        if isinstance(routes, list):
+            for route in routes:
+                if isinstance(route, dict):
+                    route["model"] = model_name(route.get("model"))
+        cards = raw.get("rate_cards")
+        if isinstance(cards, list):
+            for card in cards:
+                if isinstance(card, dict) and isinstance(card.get("routes"), list):
+                    for rate in card["routes"]:
+                        if isinstance(rate, dict):
+                            rate["model"] = model_name(rate.get("model"))
     try:
         return ModelRuntimeConfig.model_validate(raw)
     except ValidationError as error:
@@ -321,6 +345,7 @@ class ModelRuntime:
     config: ModelRuntimeConfig
     adapters: dict[str, LiteLLMResearchModels] = field(default_factory=dict)
     results: dict[str, GatewayResult] = field(default_factory=dict)
+    local_development: bool = False
     _environ: Mapping[str, str] = field(default_factory=dict, repr=False)
 
     # --- graph callables -------------------------------------------------
@@ -449,14 +474,16 @@ class ModelRuntime:
 def build_model_runtime(config: ModelRuntimeConfig, *,
                         environ: Mapping[str, str] | None = None,
                         now_fn: Callable[[], datetime] | None = None,
-                        completion_fn: Callable | None = None, quota_windows=None) -> ModelRuntime:
+                        completion_fn: Callable | None = None, quota_windows=None,
+                        local_development: bool = False) -> ModelRuntime:
     """Compose a runtime from a validated config. Makes no provider call."""
     env: Mapping[str, str] = os.environ if environ is None else environ
     if config.spend_mode not in SPEND_MODES:
         raise ValueError(f"spend_mode must be one of {SPEND_MODES}, got {config.spend_mode!r}")
     cards = _build_cards(config)
-    _validate_routes(config, cards)
-    config = _selected_config(config, env)
+    if not local_development:
+        _validate_routes(config, cards)
+        config = _selected_config(config, env)
 
     for route in config.routes:
         for env_name in (route.adapter.api_key_env, route.adapter.api_base_env):
@@ -485,12 +512,12 @@ def build_model_runtime(config: ModelRuntimeConfig, *,
     # A runtime whose quota windows do not cover now can never dispatch;
     # model-check exists to catch exactly that before a live run does.
     now = now_fn() if now_fn is not None else datetime.now(timezone.utc)
-    for route in config.routes:
+    for route in (() if local_development else config.routes):
         rate = cards[route.rate_card_version].route(route.route_id)
         if not rate.active_at(now) or rate.verified_at > now:
             raise ValueError(f"rate card {route.rate_card_version!r} is not active for "
                              f"route {route.route_id!r}")
-    for provider in sorted({route.provider for route in config.routes}):
+    for provider in sorted({route.provider for route in config.routes} if not local_development else set()):
         dimensions = {"requests", "tokens"} | {window.dimension for window in config.quota_windows
                                                   if window.scope_key == provider}
         for dimension in sorted(dimensions):
@@ -517,13 +544,65 @@ def build_model_runtime(config: ModelRuntimeConfig, *,
 
     gateway = ModelGateway(registry, quota, adapters, ledger=ledger,
                            cards=CardRegistry(cards), spend_mode=config.spend_mode,
-                           now_fn=now_fn)
+                           now_fn=now_fn, local_development=local_development)
     return ModelRuntime(
         gateway=gateway, ledger=ledger, rate_cards=cards,
         plan_route_id=config.plan_route_id,
         model_profiles=dict(config.model_profiles),
         specialist_route_by_logical_model=dict(config.specialist_route_by_logical_model),
-        config=config, adapters=adapters, _environ=env)
+        config=config, adapters=adapters, local_development=local_development, _environ=env)
+
+
+def automatic_python_model_pin(runtime, *, accept_metered_usage=False):
+    """Pin distinct consent modes so a zero-cost approval cannot authorize charges."""
+    if runtime is None or not runtime.local_development:
+        return None
+    routes = runtime.config.routes
+    classes = {route.charge_class for route in routes}
+    if not classes or not classes <= {"verified_zero", "metered"}:
+        return None
+    if accept_metered_usage is not ("metered" in classes):
+        return None
+    from ..kernel import fingerprint
+
+    runtime_sha = fingerprint(runtime.config.model_dump(mode="json"))
+    if accept_metered_usage:
+        return fingerprint({"type": "python-plan-metered-consent-v1", "runtime_sha256": runtime_sha})
+    return runtime_sha
+
+
+def build_local_objective_runtime(environ: Mapping[str, str], *, completion_fn=None) -> ModelRuntime:
+    """Build exact dotenv routes for the explicitly enabled local objective worker."""
+    from datetime import timedelta
+
+    routes = []
+    for role in ("planner", "research", "reasoning"):
+        prefix = f"RECURSION_{role.upper()}"
+        model = environ.get(f"{prefix}_MODEL", "").strip()
+        if "/" not in model:
+            raise ValueError(f"Set {prefix}_MODEL to an exact provider/model name.")
+        provider = model.split("/", 1)[0]
+        provider_key = {"azure": "AZURE_API_KEY", "gemini": "GEMINI_API_KEY",
+                        "vertex_ai": "VERTEXAI_API_KEY"}.get(provider, f"{provider.upper()}_API_KEY")
+        key = next((key for key in (f"{prefix}_API_KEY", provider_key) if environ.get(key, "").strip()), None)
+        if key is None:
+            raise ValueError(f"Set {provider_key} or {prefix}_API_KEY for the configured model.")
+        adapter = AdapterConfig(logical_model_id=role, api_key_env=key, temperature=None,
+            api_base_env=f"{prefix}_API_BASE" if environ.get(f"{prefix}_API_BASE", "").strip() else None,
+            structured_output=environ.get(f"{prefix}_STRUCTURED_OUTPUT", "prompt"))
+        # Stable configuration across separate API and worker starts. These timestamps
+        # scope a development identity and do not represent a verified price.
+        start = datetime(2020, 1, 1, tzinfo=timezone.utc)
+        routes.append(RouteConfig(route_id=f"local-dev:{role}", provider=provider, model=model,
+            feature="plan" if role == "planner" else "specialist", charge_class="metered",
+            rate_card_version="local-dev-unpriced", capability_evidence_ref="local-operator-opt-in",
+            data_policy_ref="local-objective-consent", verified_at=start, expires_at=start + timedelta(days=36525),
+            adapter=adapter))
+    config = ModelRuntimeConfig(version=1, spend_mode="performance", plan_route_id="local-dev:planner",
+        model_profiles={"research": "research", "reasoning": "reasoning"},
+        specialist_route_by_logical_model={role: f"local-dev:{role}" for role in ("research", "reasoning")},
+        routes=routes)
+    return build_model_runtime(config, environ=environ, local_development=True, completion_fn=completion_fn)
 
 
 def load_model_runtime(path: str | Path, *,

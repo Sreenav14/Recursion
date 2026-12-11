@@ -90,17 +90,48 @@ class PostgresJobs:
 
     def claim(self, owner: str, allowed_types: Sequence[str], *, lease_seconds: int = 60) -> Job | None:
         with self._transaction() as cursor:
-            cursor.execute(f"SELECT {_COLUMNS} FROM ar.claim_job(%s, %s, %s::text[], %s, %s)",
-                           (*self._scope, [_STORED_TYPES.get(name, name) for name in allowed_types],
-                            owner, lease_seconds))
-            row = cursor.fetchone()
-            return _job(row) if row is not None else None
+            return self._claim(cursor, owner, allowed_types, lease_seconds=lease_seconds)
+
+    def _claim(self, cursor, owner, allowed_types, *, lease_seconds=60):
+        cursor.execute(f"SELECT {_COLUMNS} FROM ar.claim_job(%s, %s, %s::text[], %s, %s)",
+                       (*self._scope, [_STORED_TYPES.get(name, name) for name in allowed_types],
+                        owner, lease_seconds))
+        row = cursor.fetchone()
+        return _job(row) if row is not None else None
 
     def heartbeat(self, job_id: UUID, owner: str, fence: int, *, lease_seconds: int = 60) -> bool:
         with self._transaction() as cursor:
             cursor.execute("SELECT ar.heartbeat_job(%s, %s, %s, %s, %s, %s)",
                            (*self._scope, job_id, owner, fence, lease_seconds))
             return cursor.fetchone()[0]
+
+    @contextmanager
+    def maintain_lease(self, job, owner, *, lease_seconds):
+        """Keep a fenced job alive while it waits on an external operation."""
+        from threading import Event, Thread
+
+        stopping, lost = Event(), Event()
+
+        def renew():
+            return self.heartbeat(job.id, owner, job.fencing_token, lease_seconds=lease_seconds)
+
+        def keep_alive():
+            while not stopping.wait(lease_seconds / 3):
+                try:
+                    if renew():
+                        continue
+                except Exception:
+                    pass
+                lost.set()
+                return
+
+        thread = Thread(target=keep_alive, name="recursion-objective-lease", daemon=True)
+        thread.start()
+        try:
+            yield lambda: not lost.is_set() and renew()
+        finally:
+            stopping.set()
+            thread.join(timeout=1)
 
     def finish(self, job_id: UUID, owner: str, fence: int, outcome: str, *,
                error_code: str | None = None) -> bool:

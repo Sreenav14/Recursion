@@ -30,6 +30,7 @@ import base64
 import binascii
 import hashlib
 import json
+from asyncio import Semaphore
 from dataclasses import asdict
 from datetime import datetime, timezone
 from itertools import islice
@@ -46,16 +47,31 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.concurrency import run_in_threadpool
 
 from ..campaigns import CampaignService, CampaignSpec, InvalidTransition, UnknownCampaign
+from ..campaigns.state import TERMINAL_STATES
 from ..campaigns.budget import ApprovalStatus, BudgetApproval
 from ..campaigns.reporting import CampaignReport
 from ..campaigns.state import ACTIVE_STATES
 from ..experiments.opensearch import OpenSearchError
 from ..experiments.local_word_vectors import NoVectorSignal
 from ..experiments.config import CandidateConfig, validate_candidate
+from ..experiments.workspace import ExperimentalWorkspace
+from ..experiments.sandbox import fixture_artifact_key
 from ..kernel import Problem, Scope, fingerprint
+from ..kernel.research_contracts import (
+    RepositorySnapshot, RepositoryUpload, ResearchApproval, ResearchCapabilities, ResearchIntake, ResearchPlan, ResearchRevision, ResearchRun,
+    GlobalResearchSearchResults, ModelReadinessView, ResearchLaneEvent, ResearchMemory, ResearchRunCommand,
+    ResearchSearchResults, ResearchSource, RestrictedExecutionStart,
+)
+from ..orchestration.objective_plan import (
+    ObjectiveInterpretationInput, ObjectiveInterpretationView, interpret_objective, objective_preview_route,
+)
+from ..persistence.python_plan_review import PythonPlanReviewRequest, PythonPlanReviewView
+from ..persistence.python_evaluation_packages import PythonEvaluationPackageRequest, PythonEvaluationPackageView
+from ..evaluation.repository_fixtures import DEFAULT_FIXTURE, FIXTURES
 from ..knowledge.embeddings import EmbeddingError
 from ..knowledge.opensearch import OpenSearchKnowledgeIndex
 from ..knowledge.retrieval import KnowledgeRetrievalSettings, search_knowledge
+from ..knowledge.repository_snapshot import InvalidRepository, MAX_ARCHIVE_BYTES
 from .auth import Principal, TokenError, TokenVerifier
 from .contracts import (
     ApprovalDecision, ApprovalView, ArtifactCreate, ArtifactView, AttemptView, BaselineMiss,
@@ -68,7 +84,7 @@ from .contracts import (
     FreezeRequest, HypothesisView, KnowledgeBuildView, KnowledgeCorpusView, MembershipView, MetricView,
     Page, ProjectCreate, ProjectPatch,
     ProjectView, ProtocolCreate, ProtocolView, RoleAssignment, SourceVersionView, SplitSummary,
-    UserView, WorkerCapabilitiesView, WorkspaceCreate, WorkspaceView,
+    UserView, WorkerCapabilitiesView, WorkspaceCreate, WorkspaceLifecycle, WorkspaceView,
 )
 from .object_storage import MemoryObjectStorage, ObjectRef, ObjectStorageError, sha256_hex
 from .durable_reports import PostgresReportCatalog
@@ -108,9 +124,18 @@ def _decode_cursor(raw: str) -> str:
 def create_app(verifier: TokenVerifier, store: Store | None = None,
                *, service: CampaignService | None = None,
                run_in_background: bool = False, model_runtime=None,
+               objective_model_runtime=None, metered_objective_enabled: bool = False,
+               objective_public_references_enabled: bool = False,
                report_catalog: PostgresReportCatalog | None = None,
                knowledge_index: OpenSearchKnowledgeIndex | None = None, embedding_meter=None,
-               runtime_mode: ApiMode | None = None) -> FastAPI:
+               runtime_mode: ApiMode | None = None, repository_fixture_enabled: bool = False,
+               queued_repository_intake_enabled: bool = False,
+               registered_restricted_contracts_enabled: bool = False,
+               python_phase1_enabled: bool = False, python_phase1_project_id: UUID | None = None,
+               python_phase1_workspace_id: UUID | None = None,
+               python_phase1_scopes: frozenset[Scope] = frozenset(), python_phase1_scope_resolver=None,
+               model_execution_configured: bool = False, model_runtime_path_set: bool = False,
+               lifespan=None) -> FastAPI:
     if runtime_mode is ApiMode.DURABLE and report_catalog is None:
         raise ValueError("Durable mode requires a PostgreSQL catalog.")
     if runtime_mode is ApiMode.DEMO and any(
@@ -120,8 +145,10 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
     if knowledge_index is not None and report_catalog is None:
         raise ValueError("Durable knowledge requires a PostgreSQL catalog.")
     store = store or Store()
+    objective_model_runtime = objective_model_runtime or model_runtime
     service = service or CampaignService(publish_report=store.publish_report)
-    app = FastAPI(title="Recursion API", version="1.0.0")
+    app = FastAPI(title="Recursion API", version="1.0.0", lifespan=lifespan)
+    repository_intake_slots = Semaphore(2)
     app.state.store = store
     app.state.service = service
 
@@ -246,12 +273,12 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         return entry
 
     def drive_queued(record) -> None:
-        # A cancel can arrive after the 202 and before the task begins.
+        # Cancellation or another worker can settle the run before this callback.
         try:
             service.run_campaign(record.id, workspace_id=record.workspace_id,
                                  project_id=record.project_id)
         except InvalidTransition:
-            if record.status not in ("cancelling", "cancelled"):
+            if record.status != "cancelling" and record.status not in TERMINAL_STATES:
                 raise
 
     def idempotent(request: Request, who: Principal, route: str, payload: bytes, produce, *,
@@ -498,6 +525,8 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         if report_catalog is not None:
             try:
                 report_catalog.check_ready()
+                if repository_fixture_enabled:
+                    report_catalog.research_runs.check_ready()
             except Exception:
                 raise Problem(503, "CATALOG_UNAVAILABLE", "Service Unavailable",
                               "The PostgreSQL catalog is unavailable.") from None
@@ -528,7 +557,10 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
 
     @app.get("/api/v1/workspaces")
     def list_workspaces(who: Principal = Depends(principal),
-                        limit: int = Query(default=50, ge=1, le=100), cursor: str | None = Query(default=None)):
+                        limit: int = Query(default=50, ge=1, le=100), cursor: str | None = Query(default=None), removed: bool = False):
+        if removed:
+            rows = report_catalog.workspaces(who, removed=True, **catalog_page(limit, cursor)) if report_catalog else []
+            return keyset_page([item.model_dump(mode="json") for item, _ in rows], limit, cursor)
         if runtime_mode is ApiMode.DURABLE:
             persisted = report_catalog.workspaces(who, **catalog_page(limit, cursor))
             return keyset_page([item.model_dump(mode="json") for item, _ in persisted], limit, cursor)
@@ -570,6 +602,12 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                 raise
             return stored
         return WorkspaceView(id=ws.id, name=ws.name)
+
+    @app.patch(W + "/lifecycle", status_code=204, response_class=Response)
+    def change_workspace_lifecycle(workspace_id: UUID, body: WorkspaceLifecycle, who: Principal = Depends(principal)):
+        if report_catalog is None or not report_catalog.workspace_lifecycle(workspace_id, who, body.action):
+            raise _not_found("Workspace")
+        return Response(status_code=204)
 
     def local_workspace_owner(request, workspace_id, who):
         try:
@@ -704,10 +742,557 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
     def content_scope(record: ProjectView) -> Scope:
         return Scope(workspace_id=record.workspace_id, project_id=record.id)
 
+    def research_catalog(proj):
+        if not isinstance(proj, ProjectView) or report_catalog is None:
+            raise Problem(409, "DURABLE_RESEARCH_REQUIRED", "Conflict",
+                          "Objective-first research is available in a durable project.")
+        return report_catalog.research
+
+    repository_body = {"requestBody": {"required": True, "content": {
+        "application/zip": {"schema": {"type": "string", "format": "binary"}},
+    }}}
+
+    async def accept_repository(request, proj, who, operation):
+        if request.headers.get("Content-Type", "").partition(";")[0].strip().lower() != "application/zip":
+            raise Problem(415, "REPOSITORY_FORMAT", "Unsupported Media Type", "Upload a ZIP source archive.")
+        if repository_intake_slots.locked():
+            raise Problem(503, "REPOSITORY_INTAKE_BUSY", "Service Unavailable", "Retry repository intake shortly.")
+        async with repository_intake_slots:
+            archive = bytearray()
+            async for chunk in request.stream():
+                if len(archive) + len(chunk) > MAX_ARCHIVE_BYTES:
+                    raise Problem(413, "UPLOAD_TOO_LARGE", "Payload Too Large", "Repository ZIP exceeds 10 MiB.")
+                archive.extend(chunk)
+            try:
+                return await run_in_threadpool(operation, content_scope(proj), who, store.objects, bytes(archive))
+            except InvalidRepository as error:
+                raise Problem(422, "INVALID_REPOSITORY", "Validation Failed", str(error)) from error
+
+    @app.post(P + "/research/repositories", response_model=RepositorySnapshot, status_code=201, openapi_extra=repository_body)
+    async def ingest_repository(request: Request, proj=Depends(content_project), who: Principal = Depends(principal)):
+        return await accept_repository(request, proj, who, research_catalog(proj).ingest)
+
+    @app.post(P + "/research/repository-uploads", response_model=RepositoryUpload, status_code=202, openapi_extra=repository_body)
+    async def queue_repository(request: Request, proj=Depends(content_project), who: Principal = Depends(principal)):
+        if not queued_repository_intake_enabled:
+            raise Problem(409, "REPOSITORY_WORKER_DISABLED", "Conflict", "Background repository intake is disabled.")
+        return await accept_repository(request, proj, who, research_catalog(proj).queue_upload)
+
+    @app.get(P + "/research/repository-uploads/{job_id}", response_model=RepositoryUpload)
+    def repository_upload_status(job_id: UUID, proj=Depends(content_project), who: Principal = Depends(principal)):
+        return research_catalog(proj).upload_status(content_scope(proj), who, job_id)
+
+    def public_research_plan(plan: ResearchPlan) -> ResearchPlan:
+        if plan.decision_benchmark is None:
+            return plan
+        benchmark = plan.decision_benchmark.model_copy(update={"validation_cases": None, "holdout_cases": None})
+        return plan.model_copy(update={"decision_benchmark": benchmark})
+
+    def available_registered_contracts(proj):
+        from ..evaluation.registered_decision_contract import LAB_WORKSPACE_ID, public_descriptor
+        return [public_descriptor()] if registered_restricted_contracts_enabled and str(proj.workspace_id) == LAB_WORKSPACE_ID else []
+
+    def python_phase1_available(proj):
+        if python_phase1_scope_resolver is not None:
+            return python_phase1_scope_resolver(content_scope(proj)) is True
+        from ..evaluation.registered_decision_contract import LAB_WORKSPACE_ID
+        return (content_scope(proj) in python_phase1_scopes or
+                (python_phase1_enabled and proj.workspace_id == (python_phase1_workspace_id or UUID(LAB_WORKSPACE_ID))
+                 and python_phase1_project_id is not None and proj.id == python_phase1_project_id))
+
+    from hmac import compare_digest, digest as hmac_digest
+    from secrets import token_bytes
+    from ..kernel.research_contracts import Digest, ReviewedObjective
+
+    # A preview receipt attests to content, not permissions. Restarting requires a new preview.
+    preview_secret = token_bytes(32)
+
+    def preview_receipt(scope, who, body, result):
+        claim = fingerprint([scope.model_dump(mode="json"), who.issuer, who.subject,
+                             body.model_dump(mode="json"), result.model_dump(mode="json")])
+        return hmac_digest(preview_secret, claim.encode("ascii"), "sha256").hex()
+
+    class ObjectivePreviewReceipt(ObjectiveInterpretationView):
+        receipt: Digest
+
+    class ResearchIntakeSubmission(ResearchIntake):
+        interpretation_receipt: Digest | None = None
+
+    @app.post(P + "/research/objective-interpretation", response_model=ObjectivePreviewReceipt)
+    def preview_objective_interpretation(request: Request, body: ObjectiveInterpretationInput,
+                                         proj=Depends(content_project), who: Principal = Depends(principal)):
+        from ..intelligence.gateway_errors import GatewayError
+
+        key = creation_key(request)
+        if not key:
+            raise Problem(400, "IDEMPOTENCY_KEY_REQUIRED", "Bad Request", "An Idempotency-Key header is required.")
+        catalog = research_catalog(proj)
+        scope = content_scope(proj)
+        actor = catalog.objective_preview_actor(scope, who)
+        route = objective_preview_route(objective_model_runtime)
+        if route is None:
+            raise Problem(409, "OBJECTIVE_PREVIEW_REQUIRES_VERIFIED_FREE", "Preview unavailable",
+                          "No verified no-cost planner is available for interpretation. No model call was made.")
+        try:
+            catalog.verify_free_objective_preview(scope, who, route)
+        except GatewayError:
+            raise Problem(409, "OBJECTIVE_PREVIEW_RATE_NOT_APPROVED", "Preview unavailable",
+                          "The exact planner route lacks current verified no-cost approval. No model call was made.") from None
+        context = {"project_name": proj.name}
+        if body.snapshot_id is not None:
+            context["attachment"] = catalog.preview_attachment_metadata(scope, who, body.snapshot_id)
+        try:
+            result = interpret_objective(objective_model_runtime, route, body, scope=scope,
+                                         operation_key=f"objective-preview:{actor}:{key}", project_context=context)
+            return ObjectivePreviewReceipt(**result.model_dump(), receipt=preview_receipt(scope, who, body, result))
+        except GatewayError:
+            raise Problem(503, "OBJECTIVE_PREVIEW_UNAVAILABLE", "Preview unavailable",
+                          "The planner could not complete the preview within its current route limits.") from None
+        except ValueError:
+            raise Problem(502, "OBJECTIVE_PREVIEW_INVALID", "Invalid planner result",
+                          "The planner response did not keep constraints and clarification information separate.") from None
+
+    @app.post(P + "/research/objective-interpretation/local-test")
+    def run_approved_local_interpretations(proj=Depends(content_project), who: Principal = Depends(principal)):
+        from time import monotonic
+        from ..intelligence.gateway_errors import GatewayError, PolicyDeniedError
+
+        catalog = research_catalog(proj)
+        scope = content_scope(proj)
+        claim = getattr(app.state, "claim_local_objective_preview", None)
+        runtime = objective_model_runtime
+        if claim is None or runtime is None or not runtime.local_development:
+            raise _not_found("Approved local interpretation batch")
+        route = next((r for r in runtime.config.routes
+                      if r.route_id == runtime.plan_route_id == "local-dev:planner"
+                      and r.feature == "plan" and r.charge_class == "metered"), None)
+        if route is None:
+            raise Problem(409, "OBJECTIVE_PREVIEW_LOCAL_ROUTE_UNAVAILABLE", "Preview unavailable",
+                          "The approved local planner route is unavailable.")
+        actor = catalog.objective_preview_actor(scope, who, require_owner=True)
+        try:
+            grant_id, objectives, expires = claim(scope=scope, owner=actor,
+                runtime_sha256=fingerprint(runtime.config.model_dump(mode="json")), now=datetime.now(timezone.utc))
+        except (OSError, ValueError, TypeError, KeyError):
+            raise Problem(409, "OBJECTIVE_PREVIEW_GRANT_UNAVAILABLE", "Preview unavailable",
+                          "The exact local authorization is missing, invalid, expired or already used.") from None
+
+        rows = []
+        for index, objective in enumerate(objectives, 1):
+            model_admitted = False
+
+            def admit(selected, card, now, _units, _quote):
+                nonlocal model_admitted
+                if (model_admitted or card is not None or selected.route_id != route.route_id
+                        or selected.model != route.model or selected.charge_class != "metered"
+                        or (expires - now).total_seconds() <= route.adapter.timeout_seconds
+                        or catalog.objective_preview_actor(scope, who, require_owner=True) != actor):
+                    raise PolicyDeniedError("Local acceptance authorization does not cover this dispatch.")
+                model_admitted = True
+
+            payload = ObjectiveInterpretationInput(objective=objective, constraints=[], requested_method="auto",
+                                                  draft_code=False, require_experiment=False)
+            started = monotonic()
+            result = None
+            status = "completed"
+            with runtime.ledger.capture() as usage:
+                try:
+                    result = interpret_objective(runtime, route, payload, scope=scope,
+                        operation_key=f"objective-local-acceptance:{grant_id}:{index}", admit_operation=admit)
+                except ValueError:
+                    status = "invalid_interpretation"
+                except GatewayError as error:
+                    reason = getattr(error.__cause__, "reason", None)
+                    status = "truncated" if reason == "output_truncated" else "stopped"
+            rows.append({"case": index, "objective": objective, "status": status,
+                         "dispatch_admitted": model_admitted, "elapsed_ms": round((monotonic()-started)*1000),
+                         "interpretation": result.model_dump(mode="json") if result is not None else None,
+                         "usage": [{"input_tokens": item.prompt_tokens, "output_tokens": item.completion_tokens,
+                                    "reasoning_tokens": item.reasoning_tokens, "token_source": item.source,
+                                    "provider_charge_micros": item.provider_charge_micros,
+                                    "finish_reason": item.reported_finish_reason} for item in usage]})
+            if status == "stopped":
+                break
+        return {"model": route.model, "cases": rows}
+
+    class ResearchRevisionSubmission(ResearchRevision):
+        objective_understanding: ReviewedObjective | None = None
+        interpretation_receipt: Digest | None = None
+
+    def verify_objective_review(scope, who, body, receipt):
+        reviewed = body.objective_understanding
+        if reviewed is None or receipt is None or body.fixture is not None:
+            raise Problem(409, "OBJECTIVE_PREVIEW_CHANGED", "Conflict", "Interpret this exact objective before saving its review.")
+        source = ObjectiveInterpretationInput(
+            objective=body.objective, constraints=body.constraints, requested_method=body.domain,
+            draft_code=body.generate_workspace, require_experiment=body.experiment_required,
+            python_evaluation_draft=body.python_evaluation_draft, restricted_contract_id=body.restricted_contract_id,
+            snapshot_id=body.snapshot_id, supplied_references=body.external_references[:4],
+            clarification_answers=reviewed.clarification_answers,
+        )
+        if not compare_digest(receipt, preview_receipt(scope, who, source, reviewed.interpretation)):
+            raise Problem(409, "OBJECTIVE_PREVIEW_CHANGED", "Conflict", "Interpret this exact objective again before saving.")
+        if reviewed.interpretation.clarifying_questions:
+            raise Problem(409, "OBJECTIVE_CLARIFICATION_REQUIRED", "Conflict", "Resolve essential questions before saving this review.")
+
+    @app.post(P + "/research/intakes", response_model=ResearchPlan, status_code=201)
+    def create_research_intake(request: Request, body: ResearchIntakeSubmission, proj=Depends(content_project),
+                               who: Principal = Depends(principal)):
+        key = creation_key(request)
+        if not key:
+            raise Problem(400, "IDEMPOTENCY_KEY_REQUIRED", "Bad Request", "An Idempotency-Key header is required.")
+        receipt = body.interpretation_receipt
+        if receipt or body.objective_understanding:
+            verify_objective_review(content_scope(proj), who, body, receipt)
+        body = ResearchIntake.model_validate(body.model_dump(exclude={"interpretation_receipt"}))
+        if body.fixture and not repository_fixture_enabled:
+            raise Problem(409, "FIXTURE_WORKER_DISABLED", "Conflict", "The bundled repository experiment is disabled.")
+        if body.python_evaluation_draft and not python_phase1_available(proj) and not body.experiment_required:
+            raise Problem(403, "PYTHON_EVALUATION_DRAFT_DISABLED", "Forbidden",
+                          "Uncommissioned Python plans must explicitly require independent experimentation.")
+        if body.restricted_contract_id and not available_registered_contracts(proj):
+            raise Problem(403, "REGISTERED_CONTRACT_DISABLED", "Forbidden",
+                          "Registered development evaluation is not enabled for this workspace.")
+        catalog = research_catalog(proj)
+        if body.python_evaluation_draft and not python_phase1_available(proj):
+            return public_research_plan(catalog.create(content_scope(proj), who, body, key,
+                                                       require_python_plan_review=True))
+        return public_research_plan(catalog.create(content_scope(proj), who, body, key))
+
+    @app.get(P + "/research/intakes/{plan_id}/python-review", response_model=PythonPlanReviewView | None)
+    def get_python_plan_review(plan_id: UUID, proj=Depends(content_project), who: Principal = Depends(principal)):
+        research_catalog(proj)
+        scope = content_scope(proj)
+        review = report_catalog.python_plan_reviews.read(scope, who, plan_id)
+        if review is None or review.status != "pending":
+            return review
+        packages = getattr(report_catalog, "python_evaluation_packages", None)
+        if packages is None:
+            return review
+        discovery = packages.discover(scope, who, plan_id)
+        return review.model_copy(update={"evaluation_package_status": discovery.status,
+                                        "suggested_evaluation_metric": discovery.suggested_metric,
+                                        "suggested_evaluation_k": discovery.suggested_k,
+                                        "suggested_evaluation_metric_reason": discovery.suggested_metric_reason,
+                                        "automatic_setup_blocker": discovery.automatic_setup_blocker})
+
+    @app.post(P + "/research/intakes/{plan_id}/python-review", response_model=PythonPlanReviewView, status_code=202)
+    def request_python_plan_review(plan_id: UUID, body: PythonPlanReviewRequest,
+                                   proj=Depends(content_project), who: Principal = Depends(principal)):
+        catalog = research_catalog(proj)
+        scoped_plan = catalog.read(content_scope(proj), who, plan_id)
+        if scoped_plan is not None and scoped_plan.objective_review_pending is True:
+            raise Problem(409, "OBJECTIVE_INTERPRETATION_PENDING", "Conflict",
+                          "Complete objective interpretation before preparing research.")
+        from ..intelligence.model_runtime import automatic_python_model_pin
+
+        model_pin = None
+        if body.accept_metered_usage and body.model_budget is None:
+            raise Problem(422, "PYTHON_AUTO_BUDGET_INVALID", "Validation Failed",
+                          "Metered usage requires explicit bounded model work limits for this plan.")
+        if body.model_budget is not None:
+            if repository_fixture_enabled:
+                model_pin = automatic_python_model_pin(
+                    objective_model_runtime, accept_metered_usage=body.accept_metered_usage)
+            if model_pin is None:
+                raise Problem(409, "PYTHON_AUTO_MODEL_UNAVAILABLE", "Conflict",
+                              "This model route does not match your billing choice. Review the route and approve again, or prepare evaluation only.")
+        return report_catalog.python_plan_reviews.request(content_scope(proj), who, plan_id, body,
+                                                        model_runtime_sha256=model_pin)
+
+    @app.post(P + "/research/intakes/{plan_id}/python-evaluation-package",
+              response_model=PythonEvaluationPackageView, status_code=202)
+    def propose_python_evaluation_package(plan_id: UUID, body: PythonEvaluationPackageRequest,
+                                          proj=Depends(content_project), who: Principal = Depends(principal)):
+        research_catalog(proj)
+        packages = getattr(report_catalog, "python_evaluation_packages", None)
+        if packages is None:
+            raise Problem(409, "PYTHON_PACKAGE_UNAVAILABLE", "Conflict", "Evaluation package review is not available.")
+        return packages.propose(content_scope(proj), who, plan_id, body)
+
+    @app.post(P + "/research/intakes/{plan_id}/python-review/revoke", response_model=PythonPlanReviewView)
+    def revoke_python_plan_authorization(plan_id: UUID, body: PythonPlanReviewRequest,
+                                         proj=Depends(content_project), who: Principal = Depends(principal)):
+        research_catalog(proj)
+        if body.model_budget is not None:
+            raise Problem(422, "PYTHON_AUTO_REVOKE_BUDGET", "Validation Failed",
+                          "Cancel authorization without supplying a replacement budget.")
+        return report_catalog.python_plan_reviews.revoke_authorization(content_scope(proj), who, plan_id, body)
+
+    @app.get(P + "/research/intakes/{plan_id}", response_model=ResearchPlan)
+    def get_research_intake(plan_id: UUID, proj=Depends(content_project), who: Principal = Depends(principal)):
+        return public_research_plan(research_catalog(proj).read(content_scope(proj), who, plan_id))
+
+    @app.patch(P + "/research/intakes/{plan_id}", response_model=ResearchPlan, status_code=201)
+    def revise_research_intake(request: Request, plan_id: UUID, body: ResearchRevisionSubmission,
+                               proj=Depends(content_project), who: Principal = Depends(principal)):
+        key = creation_key(request)
+        if not key:
+            raise Problem(400, "IDEMPOTENCY_KEY_REQUIRED", "Bad Request", "An Idempotency-Key header is required.")
+        scope = content_scope(proj)
+        catalog = research_catalog(proj)
+        revision = ResearchRevision.model_validate(body.model_dump(exclude={"objective_understanding", "interpretation_receipt"},
+                                                                  exclude_unset=True))
+        if body.objective_understanding is None and body.interpretation_receipt is None:
+            return public_research_plan(catalog.revise(scope, who, plan_id, revision, key))
+
+        def verify(candidate):
+            verify_objective_review(scope, who, candidate, body.interpretation_receipt)
+
+        return public_research_plan(catalog.revise(scope, who, plan_id, revision, key,
+            objective_understanding=body.objective_understanding, verify_objective_review=verify))
+
+    @app.get(P + "/research/intakes", response_model=Page[ResearchPlan])
+    def list_research_intakes(proj=Depends(content_project), limit: int = Query(default=20, ge=1, le=100),
+                              cursor: str | None = Query(default=None), who: Principal = Depends(principal)):
+        plans = research_catalog(proj).list(content_scope(proj), who, **catalog_page(limit, cursor))
+        return model_page([public_research_plan(plan) for plan in plans], limit, cursor)
+
+    def research_search_term(q: str) -> str:
+        query = q.strip()
+        if len(query) < 2:
+            raise Problem(422, "RESEARCH_SEARCH_TOO_SHORT", "Validation Failed", "Enter at least two search characters.")
+        return query
+
+    @app.get("/api/v1/research/search", response_model=GlobalResearchSearchResults)
+    def search_all_research(q: str = Query(min_length=2, max_length=200),
+                            limit: int = Query(default=25, ge=1, le=50), who: Principal = Depends(principal)):
+        query = research_search_term(q)
+        return (report_catalog.search_all_research(who, query, limit) if report_catalog else
+                GlobalResearchSearchResults(items=[], has_more=False))
+
+    @app.get(W + "/research/search", response_model=ResearchSearchResults)
+    def search_research(workspace_id: UUID, q: str = Query(min_length=2, max_length=200),
+                        limit: int = Query(default=25, ge=1, le=50), who: Principal = Depends(principal)):
+        query = research_search_term(q)
+        results = report_catalog.search_research(workspace_id, who, query, limit) if report_catalog else None
+        if results is None:
+            raise _not_found("Workspace")
+        return results
+
+    @app.get(P + "/research/memory", response_model=list[ResearchMemory])
+    def get_research_memory(proj=Depends(content_project), who: Principal = Depends(principal)):
+        return research_catalog(proj).memory(content_scope(proj), who)
+
+    @app.get(P + "/research/capabilities", response_model=ResearchCapabilities)
+    def research_capabilities(proj=Depends(content_project), who: Principal = Depends(principal)):
+        research_catalog(proj)
+        model_worker = bool(repository_fixture_enabled and objective_model_runtime is not None and
+            report_catalog.research_runs.objective_worker_ready(content_scope(proj), who, "objective_model") is True)
+        local_models = bool(getattr(objective_model_runtime, "local_development", False))
+        supported_metered = bool(not local_models and metered_objective_enabled and objective_model_runtime and
+            objective_model_runtime.config.spend_mode != "free_only" and any(
+                item.charge_class == "metered" for item in objective_model_runtime.config.routes))
+        route_blocker = (report_catalog.research_runs.objective_model_blocker(
+            content_scope(proj), who, objective_model_runtime, metered_allowed=supported_metered)
+                         if model_worker and not local_models else None)
+        model_ready = model_worker and route_blocker is None
+        from ..kernel.research_contracts import RegisteredRestrictedContract
+        registered = [RegisteredRestrictedContract.model_validate(row) for row in available_registered_contracts(proj)]
+        from ..intelligence.model_runtime import automatic_python_model_pin
+
+        return ResearchCapabilities(inventory_fixture=repository_fixture_enabled, registered_restricted_contracts=registered,
+                                    objective_preview_available=objective_preview_route(objective_model_runtime) is not None,
+                                    automatic_python_model_available=bool(repository_fixture_enabled and
+                                        automatic_python_model_pin(objective_model_runtime)),
+                                    automatic_python_metered_model_available=bool(repository_fixture_enabled and
+                                        automatic_python_model_pin(objective_model_runtime, accept_metered_usage=True)),
+                                    python_experiment_available=bool(local_models and model_ready and python_phase1_available(proj)),
+                                    fixtures=[fixture.option for fixture in FIXTURES.values()] if repository_fixture_enabled else [],
+                                    repository_review=repository_fixture_enabled,
+                                    queued_repository_intake=queued_repository_intake_enabled,
+                                    objective_review=repository_fixture_enabled,
+                                    objective_model_worker_ready=model_ready,
+                                    metered_objective_enabled=supported_metered,
+                                    local_objective_models=local_models,
+                                    objective_public_references_enabled=objective_public_references_enabled,
+                                    objective_worker_ready=bool(repository_fixture_enabled and
+                                        report_catalog.research_runs.objective_worker_ready(content_scope(proj), who) is True),
+                                    model_readiness=ModelReadinessView(
+                                        configured_mode="litellm" if model_execution_configured or objective_model_runtime else "fake",
+                                        execution_mode=("live_ready" if model_ready else "live_blocked"
+                                                        if model_execution_configured or objective_model_runtime else "offline"),
+                                        worker_coordinator_active=model_worker,
+                                        runtime_config_configured=model_runtime_path_set,
+                                        runtime_config_valid=objective_model_runtime is not None,
+                                        spend_mode=objective_model_runtime.config.spend_mode if objective_model_runtime else None,
+                                        summary=(route_blocker or ("Local LiteLLM development is ready. Provider charges may apply."
+                                                 if model_ready and local_models else "The project worker has initialized LiteLLM. Each call checks route approval, quota and the run budget."
+                                                 if model_ready else "LiteLLM is initialized in the API. Start the scoped objective worker with the same approved runtime configuration."
+                                                 if objective_model_runtime else "Set RECURSION_MODEL_RUNTIME_CONFIG to an approved runtime configuration."
+                                                 if model_execution_configured else "Offline review. Live model execution is disabled."))
+                                    ))
+
+    @app.post(P + "/research/intakes/{plan_id}/approve", response_model=ResearchRun, status_code=202)
+    def approve_research_intake(plan_id: UUID, body: ResearchApproval, proj=Depends(content_project),
+                                who: Principal = Depends(principal)):
+        research_catalog(proj)
+        from ..evaluation.registered_decision_contract import LAB_WORKSPACE_ID
+        scoped_plan = research_catalog(proj).read(content_scope(proj), who, plan_id)
+        if scoped_plan is not None and scoped_plan.objective_review_pending is True:
+            raise Problem(409, "OBJECTIVE_INTERPRETATION_PENDING", "Conflict", "Complete objective interpretation before starting research.")
+        if scoped_plan is not None and scoped_plan.python_evaluation_draft and not python_phase1_available(proj):
+            raise Problem(409, "PYTHON_ROUTE_UNAVAILABLE", "Conflict",
+                          "This project does not have a commissioned Python route. Request independent review first.")
+        if python_phase1_available(proj) and str(proj.workspace_id) != LAB_WORKSPACE_ID and body.automatic_restricted_execution and (
+            scoped_plan is None or not scoped_plan.python_evaluation_draft
+        ):
+            raise Problem(403, "WORKSPACE_EXECUTION_UNAVAILABLE", "Forbidden",
+                          "Automatic Python experiments require a commissioned project and reviewed experiment plan.")
+        if scoped_plan is not None and scoped_plan.python_evaluation_draft and (
+                not python_phase1_available(proj) or not body.automatic_restricted_execution
+                or body.model_execution != "local_development" or body.fetch_public_references
+                or body.model_budget is None or body.model_budget.max_calls is None
+                or not 4 <= body.model_budget.max_calls <= 6 or body.model_budget.max_tokens > 24_000):
+            raise Problem(422, "PYTHON_PHASE1_APPROVAL_REQUIRED", "Validation Failed",
+                          "A lab owner must authorize bounded automatic Python experiments and independent review.")
+        if scoped_plan is not None and scoped_plan.restricted_contract and (
+                not available_registered_contracts(proj) or not body.automatic_restricted_execution
+                or body.model_execution != "local_development" or body.fetch_public_references
+                or body.model_budget is None or body.model_budget.max_calls is None
+                or not 2 <= body.model_budget.max_calls <= 6 or body.model_budget.max_tokens > 24_000):
+            raise Problem(422, "REGISTERED_CONTRACT_APPROVAL_REQUIRED", "Validation Failed",
+                          "Authorize automatic development execution and set a bounded Luna model budget.")
+        if not repository_fixture_enabled:
+            raise Problem(409, "FIXTURE_WORKER_DISABLED", "Conflict", "The repository research worker is disabled.")
+        if body.fetch_public_references and not objective_public_references_enabled:
+            raise Problem(403, "OBJECTIVE_PUBLIC_REFERENCES_DISABLED", "Forbidden", "External reference reads are disabled on this deployment.")
+        if body.model_execution != "offline" and (
+            objective_model_runtime is None or not report_catalog.research_runs.objective_worker_ready(content_scope(proj), who, "objective_model")
+        ):
+            raise Problem(409, "OBJECTIVE_MODEL_UNAVAILABLE", "Conflict",
+                          "Start the scoped objective worker with the API's approved model runtime.")
+        if body.model_execution != "offline":
+            local = bool(getattr(objective_model_runtime, "local_development", False))
+            if (body.model_execution == "local_development") != local:
+                raise Problem(403, "OBJECTIVE_MODEL_MODE_MISMATCH", "Forbidden", "Choose the model mode enabled on this deployment.")
+            if local:
+                return report_catalog.research_runs.approve(content_scope(proj), who, plan_id, body,
+                    model_runtime_sha256=fingerprint(objective_model_runtime.config.model_dump(mode="json")), local_development=True)
+            paid = body.model_execution == "approved_budget"
+            if paid and not metered_objective_enabled:
+                raise Problem(403, "OBJECTIVE_PAYMENT_DISABLED", "Forbidden", "Paid objective execution is disabled on this deployment.")
+            blocker = report_catalog.research_runs.objective_model_blocker(
+                content_scope(proj), who, objective_model_runtime, metered_allowed=paid)
+            if blocker:
+                raise Problem(409, "OBJECTIVE_MODEL_APPROVAL_REQUIRED", "Conflict", blocker)
+            return report_catalog.research_runs.approve(content_scope(proj), who, plan_id, body,
+                model_runtime_sha256=fingerprint(objective_model_runtime.config.model_dump(mode="json")))
+        return report_catalog.research_runs.approve(content_scope(proj), who, plan_id, body)
+
+    @app.get(P + "/research/intakes/{plan_id}/run", response_model=ResearchRun | None)
+    def get_research_run(plan_id: UUID, proj=Depends(content_project), who: Principal = Depends(principal)):
+        research_catalog(proj)
+        return report_catalog.research_runs.read(content_scope(proj), who, plan_id)
+
+    @app.post(P + "/research/intakes/{plan_id}/run/execution", response_model=ResearchRun, status_code=202)
+    def start_restricted_execution(plan_id: UUID, body: RestrictedExecutionStart,
+                                   proj=Depends(content_project), who: Principal = Depends(principal)):
+        research_catalog(proj)
+        return report_catalog.research_runs.start_restricted_execution(
+            content_scope(proj), who, plan_id, body.workspace_version_sha256,
+        )
+
+    @app.get(P + "/research/intakes/{plan_id}/sandbox-attempts/{attempt_id}/artifact", response_class=Response)
+    def download_sandbox_artifact(plan_id: UUID, attempt_id: UUID, proj=Depends(content_project),
+                                  who: Principal = Depends(principal)):
+        research_catalog(proj)
+        retained = report_catalog.research_runs.sandbox_artifact(content_scope(proj), who, plan_id, attempt_id)
+        if retained is None:
+            raise _not_found("Artifact")
+        ref = ObjectRef("ar-artifacts", fixture_artifact_key(attempt_id, retained.sha256), retained.version_id,
+                        retained.sha256, retained.size_bytes)
+        return attachment(store.objects.read(ref), "sandbox-fixture.bin", "application/octet-stream", ref.sha256)
+
+    @app.get(P + "/research/intakes/{plan_id}/activity", response_model=Page[ResearchLaneEvent])
+    def get_research_activity(plan_id: UUID, proj=Depends(content_project), who: Principal = Depends(principal),
+                              before: int | None = Query(default=None, ge=1, le=2**63 - 1),
+                              limit: int = Query(default=20, ge=1, le=100)):
+        research_catalog(proj)
+        items = report_catalog.research_runs.activity(content_scope(proj), who, plan_id, before=before, limit=limit + 1)
+        return Page(items=items[:limit], next_cursor=items[limit - 1].id if len(items) > limit else None)
+
+    @app.post(P + "/research/intakes/{plan_id}/run/commands", response_model=ResearchRun)
+    def command_research_run(plan_id: UUID, body: ResearchRunCommand, proj=Depends(content_project),
+                             who: Principal = Depends(principal)):
+        research_catalog(proj)
+        if body.action == "resume" and not repository_fixture_enabled:
+            raise Problem(409, "FIXTURE_WORKER_DISABLED", "Conflict", "The repository research worker is disabled.")
+        return report_catalog.research_runs.command(content_scope(proj), who, plan_id, body)
+
+    @app.get(P + "/research/intakes/{plan_id}/source", response_model=ResearchSource)
+    def get_research_source(plan_id: UUID, path: str = Query(min_length=1, max_length=500),
+                            proj=Depends(content_project), who: Principal = Depends(principal)):
+        return research_catalog(proj).source(content_scope(proj), who, plan_id, path, store.objects)
+
+    @app.get(P + "/research/intakes/{plan_id}/objective-report", response_class=Response, responses={
+        200: {"content": {"application/json": {"schema": {"type": "object"}}}},
+    })
+    def download_objective_report(plan_id: UUID, proj=Depends(content_project), who: Principal = Depends(principal)):
+        research_catalog(proj)
+        run = report_catalog.research_runs.read(content_scope(proj), who, plan_id)
+        if (run is None or run.control_state == "cancelled" or run.investigation.status != "succeeded"
+            or (run.investigation.evidence or {}).get("review_kind") != "live_objective_study"):
+            raise _not_found("Objective report")
+        study = run.investigation.evidence
+        workspaces = study.get("experimental_workspaces", [])
+        if not isinstance(workspaces, list):
+            raise ObjectStorageError("The research report contains an invalid workspace list.")
+        for manifest in workspaces:
+            try:
+                ExperimentalWorkspace.verify_manifest(manifest, expected_version=manifest["version_sha256"])
+            except (KeyError, TypeError, AttributeError, ValueError):
+                raise ObjectStorageError("The research report contains an invalid workspace manifest.") from None
+        report = {"version": 1, "plan_id": str(plan_id), "plan_sha256": run.plan_sha256,
+                  "study": study, "model_calls": [step.model_dump(mode="json") for step in run.model_steps]}
+        # Reuse the exact project-authorized, allowlisted evidence shown in the UI.
+        # Never load private evaluation inputs or raw guest receipts into an export.
+        if run.experiment_history is not None:
+            report["experiment_history"] = run.experiment_history.model_dump(mode="json", exclude_none=True)
+        content = json.dumps(report, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        return attachment(content, f"research-{plan_id}.json", "application/json", sha256_hex(content))
+
+    @app.get(P + "/research/intakes/{plan_id}/patch", response_class=Response, responses={
+        200: {"content": {"text/plain": {"schema": {"type": "string", "format": "binary"}}}},
+    })
+    def download_research_patch(plan_id: UUID, proj=Depends(content_project), who: Principal = Depends(principal)):
+        research_catalog(proj)
+        run = report_catalog.research_runs.read(content_scope(proj), who, plan_id)
+        lane = (run.confirmation if run.confirmation_required else run.experiment) if run and run.mode == "fixture" else None
+        evidence = (lane.evidence or {}) if (
+            run and run.control_state != "cancelled" and lane and lane.status == "succeeded"
+        ) else {}
+        patch = evidence.get("patch") or {}
+        if (patch.get("status") != "verified_fixture_patch"
+                or not (evidence.get("confirmation") or {}).get("accepted")
+                or not isinstance(patch.get("diff"), str)):
+            raise _not_found("Verified patch")
+        fixture = FIXTURES.get(run.fixture or DEFAULT_FIXTURE)
+        if fixture is None or fixture.path != patch.get("path"):
+            raise ObjectStorageError("The stored patch did not match a registered fixture path.")
+        content = patch["diff"].encode("utf-8")
+        digest = sha256_hex(content)
+        if digest != patch["diff_sha256"]:
+            raise ObjectStorageError("The stored patch did not match its recorded checksum.")
+        return attachment(content, f"{fixture.path.removesuffix('.py')}.patch", "text/plain", digest)
+
+    @app.get(P + "/research/intakes/{plan_id}/computation-report", response_class=Response, responses={
+        200: {"content": {"application/json": {"schema": {"type": "object"}}}},
+    })
+    def download_computation_report(plan_id: UUID, proj=Depends(content_project), who: Principal = Depends(principal)):
+        research_catalog(proj)
+        ref = report_catalog.research_runs.computation_report(content_scope(proj), who, plan_id)
+        if ref is None:
+            raise _not_found("Computation report")
+        content = store.objects.read(ref)
+        if len(content) != ref.size_bytes or sha256_hex(content) != ref.sha256:
+            raise ObjectStorageError("The computation report did not match its recorded checksum and size.")
+        return attachment(content, "controlled-computation.json", "application/json", ref.sha256)
+
     @app.patch(P, response_model=ProjectView)
     def patch_project(body: ProjectPatch, proj=Depends(content_project), who: Principal = Depends(principal)):
         if not body.name and not body.status:
-            raise Problem(422, "EMPTY_PROJECT_PATCH", "Validation Failed", "Supply a name or archive the project.")
+            raise Problem(422, "EMPTY_PROJECT_PATCH", "Validation Failed", "Supply a name or a project lifecycle action.")
         if isinstance(proj, ProjectView):
             saved = report_catalog.patch_project(content_scope(proj), who, body)
             if saved is None:
@@ -715,8 +1300,9 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
             return saved
         with store.mutation_lock:
             require_role(proj.workspace_id, who, "owner", "developer")
-            if body.status == "archived":
+            if body.status is not None:
                 require_role(proj.workspace_id, who, "owner")
+            if body.status == "archived":
                 campaigns = service.list_campaigns(workspace_id=proj.workspace_id, project_id=proj.id)
                 if any(record.status in ACTIVE_STATES for record in campaigns):
                     raise Problem(409, "PROJECT_HAS_ACTIVE_CAMPAIGNS", "Conflict",
@@ -724,8 +1310,8 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
             if body.name is not None:
                 require_active_project(proj)
                 proj.name = body.name
-            if body.status == "archived":
-                proj.archived = True
+            if body.status is not None:
+                proj.archived = body.status == "archived"
             return project_view(proj)
 
     @app.post(P + "/corpora", response_model=CorpusView, status_code=201)
@@ -860,6 +1446,87 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
 
         return await run_in_threadpool(idempotent, request, who, f"import_dataset:{scope}", payload, produce,
                                        required=True)
+
+    def public_development_source(plan):
+        from ..evaluation import noaa_monthly_co, noaa_monthly_co2
+
+        if plan is None or not plan.python_evaluation_draft or plan.development_dataset or plan.superseded_by_id:
+            return None
+        return next((adapter for adapter in (noaa_monthly_co2, noaa_monthly_co)
+                     if adapter.supports_objective(plan.objective)), None)
+
+    def public_development_source_allowed(source):
+        import os
+        from urllib.parse import urlsplit
+
+        return urlsplit(source.SOURCE).hostname in os.environ.get("RECURSION_DATASET_PUBLIC_HOSTS", "").split(",")
+
+    @app.get(P + "/datasets/development-inputs", response_model=bool)
+    def development_inputs_available(proj=Depends(content_project), who: Principal = Depends(principal)):
+        import os
+
+        return (isinstance(proj, ProjectView) and os.environ.get("RECURSION_ENABLE_NUMERIC_IMPORT") == "1"
+                and report_catalog.content.numeric_import_ready(content_scope(proj), who))
+
+    @app.get(P + "/research/intakes/{plan_id}/public-development-source", response_model=bool)
+    def public_development_source_available(plan_id: UUID, proj=Depends(content_project),
+                                            who: Principal = Depends(principal)):
+        if not development_inputs_available(proj, who):
+            return False
+        source = public_development_source(research_catalog(proj).read(content_scope(proj), who, plan_id))
+        return source is not None and public_development_source_allowed(source)
+
+    @app.post(P + "/datasets/development-inputs", response_model=DatasetImportView, status_code=202)
+    async def import_development_inputs(
+        request: Request, file: UploadFile | None = File(None), name: str = Form(..., min_length=1, max_length=120),
+        plan_id: UUID | None = Form(None), proj=Depends(content_project), who: Principal = Depends(principal),
+    ):
+        import os
+        from ..evaluation.development_inputs import MAX_BUNDLE_BYTES, prepare_development_inputs
+
+        if not isinstance(proj, ProjectView) or os.environ.get("RECURSION_ENABLE_NUMERIC_IMPORT") != "1":
+            raise Problem(409, "NUMERIC_IMPORT_UNAVAILABLE", "Conflict",
+                          "Numeric dataset publication is not commissioned for this application.")
+        key = creation_key(request)
+        if not key:
+            raise Problem(400, "IDEMPOTENCY_KEY_REQUIRED", "Bad Request", "An Idempotency-Key header is required.")
+        if plan_id is not None:
+            scope = content_scope(proj)
+            plan = await run_in_threadpool(research_catalog(proj).read, scope, who, plan_id)
+            if file is not None or plan is None or not plan.python_evaluation_draft or plan.development_dataset or plan.superseded_by_id:
+                raise Problem(409, "DATASET_PLAN_CHANGED", "Conflict", "Select a current plan that needs a dataset.")
+            source = public_development_source(plan)
+            if source is None:
+                raise Problem(422, "DATASET_SOURCE_UNSUPPORTED", "Dataset unavailable", "No matching public source adapter is registered.")
+            if not public_development_source_allowed(source):
+                raise Problem(403, "DATASET_SOURCE_DISABLED", "Forbidden", "The public dataset source is disabled on this deployment.")
+            result = await run_in_threadpool(report_catalog.content.discover_development_inputs,
+                scope, who, f"discover:{plan.id}", source.NAME, source.SOURCE, source.fetch_bundle)
+            if result is None:
+                raise _not_found("Writable project")
+            return result
+        if file is None:
+            raise Problem(422, "DATASET_INPUT_REQUIRED", "Validation Failed", "Supply a development bundle or plan ID.")
+        name = name.strip()
+        try:
+            content = await file.read(MAX_BUNDLE_BYTES + 1)
+        finally:
+            await file.close()
+        if len(content) > MAX_BUNDLE_BYTES:
+            raise Problem(413, "NUMERIC_FILE_TOO_LARGE", "Content Too Large", "The development bundle is limited to 256 KiB.")
+        spec = {"source_sha256": sha256_hex(content)}
+        try:
+            if not name:
+                raise ValueError("Name is blank")
+            await run_in_threadpool(prepare_development_inputs, content, **spec)
+        except ValueError:
+            raise Problem(422, "INVALID_DEVELOPMENT_INPUTS", "Validation Failed",
+                          "Supply a valid development bundle with source metadata and separate feature and scoring data.") from None
+        result = await run_in_threadpool(report_catalog.content.queue_development_inputs,
+                                        content_scope(proj), who, key, name=name, content=content, spec=spec)
+        if result is None:
+            raise _not_found("Writable project")
+        return result
 
     @app.get(P + "/datasets", response_model=Page[DatasetView])
     def list_datasets(proj=Depends(content_project), limit: int = Query(default=50, ge=1, le=100),

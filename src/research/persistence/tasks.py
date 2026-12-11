@@ -82,6 +82,7 @@ class PostgresResearchTasks:
                 if existing != tasks:
                     raise ValueError("research run already has a different accepted plan")
                 return
+            self._guard_draft(cursor, scope)
             cursor.execute("""
                 SELECT id FROM ar.campaigns
                 WHERE (workspace_id, project_id, id) = (%s, %s, %s) AND status = %s
@@ -129,10 +130,18 @@ class PostgresResearchTasks:
                     if cursor.rowcount != 1:
                         raise TaskUnavailable("A follow-up requires a completed first-level parent.")
 
+    def _guard_draft(self, cursor, scope: ResearchScope) -> None:
+        if self._control_version is None:
+            return
+        cursor.execute("SELECT ar.guard_draft_task_commit(%s, %s, %s, %s)", (*_scope_ids(scope), self._control_version))
+        if cursor.fetchone() != (True,):
+            raise TaskUnavailable("The draft no longer accepts this specialist work.")
+
     def claim_task(self, task: TaskSpec) -> SpecialistFinding | None:
         ids = (*_scope_ids(task.scope), task.id, task.agent_id)
         spec = _spec_record(task.spec)
         with self._transaction(task.scope) as cursor:
+            self._guard_draft(cursor, task.scope)
             cursor.execute("""
                 UPDATE ar.tasks AS task SET status = 'running', updated_at = clock_timestamp()
                 FROM ar.agents AS agent, ar.campaigns AS campaign
@@ -173,11 +182,7 @@ class PostgresResearchTasks:
 
     def complete_task(self, task: TaskSpec, finding: SpecialistFinding) -> None:
         with self._transaction(task.scope) as cursor:
-            if self._control_version is not None:
-                cursor.execute("SELECT ar.guard_draft_task_commit(%s, %s, %s, %s)",
-                               (*_scope_ids(task.scope), self._control_version))
-                if cursor.fetchone() != (True,):
-                    raise TaskUnavailable("The draft no longer accepts this specialist result.")
+            self._guard_draft(cursor, task.scope)
             cursor.execute("""
                 UPDATE ar.tasks SET status = 'succeeded', result_summary = %s::jsonb, updated_at = clock_timestamp()
                 WHERE (workspace_id, project_id, campaign_id, id, agent_id) = (%s, %s, %s, %s, %s)

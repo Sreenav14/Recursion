@@ -1,17 +1,20 @@
+import { useEffect, useRef } from "react";
 import { buttonClass } from "../components/ui/Button";
 import { Link } from "../lib/router";
 
 export function NotFound() {
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { heading.current?.focus(); }, []);
   return (
-    <div className="grid gap-4">
-      <h1 className="text-[29px] font-semibold tracking-tight">Page not found</h1>
+    <div className="mx-auto grid max-w-prose gap-4">
+      <p className="text-xs font-medium text-muted">Navigation</p>
+      <h1 ref={heading} tabIndex={-1} className="workspace-title">Page not found</h1>
       <p className="max-w-prose text-muted">
-        This route does not exist. If you followed a link into a workspace
-        or project, it may have been mistyped — access problems are shown
-        on the workspace and project pages themselves, never hidden here.
+        This address does not match a Recursion page. Open Projects to find a workspace or project you can access.
       </p>
-      <div>
-        <Link to="/" className={buttonClass()}>Go home</Link>
+      <div className="flex flex-wrap gap-2">
+        <Link to="/projects" className={buttonClass("primary")}>Open Projects</Link>
+        <Link to="/" className={buttonClass("ghost")}>Go home</Link>
       </div>
     </div>
   );

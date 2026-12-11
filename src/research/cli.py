@@ -53,6 +53,11 @@ def main(argv: list[str] | None = None) -> None:
     evaluate.add_argument("--measure", action="store_true", help="Add timing and count measurements to the report")
     research = commands.add_parser("research-smoke", help="Run the bounded specialist workflow with deterministic models")
     research.add_argument("--output", type=Path, help="Write the JSON report to this file")
+    from .evaluation.repository_fixtures import DEFAULT_FIXTURE, FIXTURES
+
+    repository_fixture = commands.add_parser("repository-fixture", help="Check a bundled repository experiment")
+    repository_fixture.add_argument("--fixture", choices=tuple(FIXTURES), default=DEFAULT_FIXTURE)
+    repository_fixture.add_argument("--output", type=Path, help="Write the JSON report to this file")
     model_check = commands.add_parser("model-check", help="Validate a model runtime config and its gateway composition (no provider call)")
     model_check.add_argument("--config", type=Path, required=True, help="Path to the model runtime JSON config")
     research_live = commands.add_parser("research-live", help="Run the specialist workflow with real models through the model gateway")
@@ -72,7 +77,60 @@ def main(argv: list[str] | None = None) -> None:
     staging.add_argument("--limit", type=int, default=100)
     staging.add_argument("--role", choices=("control", "evaluator", "importer"), default="control")
     staging.add_argument("--apply", action="store_true", help="Remove eligible exact versions and temporary indexes")
+    dev_parser = commands.add_parser("dev", help="Manage uv-first local development infrastructure, servers, and workers")
+    dev_commands = dev_parser.add_subparsers(dest="dev_command", required=True)
+    dev_setup = dev_commands.add_parser("setup", help="Check prerequisites and initialize local dev infrastructure")
+    dev_setup.add_argument("--install-web", action="store_true", help="Force `npm ci` in apps/web")
+    dev_setup.add_argument("--refresh-ca", action="store_true", help="Overwrite .local/opensearch-ca.pem from dev OpenSearch")
+    dev_migration = dev_setup.add_mutually_exclusive_group()
+    dev_migration.add_argument("--migrate", action="store_true", help="Apply the pending upgrade to the selected development database")
+    dev_migration.add_argument("--rehearse-migration", action="store_true",
+                               help="Verify the pending promoted-primary upgrade and roll back the transaction")
+    dev_up = dev_commands.add_parser("up", help="Start dev infrastructure, FastAPI reload server, Vite HMR, and workers")
+    dev_up.add_argument("--no-infra", action="store_true", help="Do not start Docker Compose infrastructure")
+    dev_up.add_argument("--allow-unmigrated", action="store_true", help="Start API even if DB schema is behind head")
+    dev_up.add_argument("--detach", action="store_true", help="Leave supervised processes running in background")
+    dev_up.add_argument("--local-sign-in", action="store_true", help="Explicitly enable loopback-only dev session sign-in")
+    dev_up.add_argument("--workers", help="Comma-separated worker list, 'all', or 'none'")
+    dev_up.add_argument("--workspace-id", help="Scoped workspace UUID for workers")
+    dev_up.add_argument("--project-id", help="Scoped project UUID for workers")
+    dev_up.add_argument("--shared-research-projects", action="store_true",
+                        help="Share the objective research worker across projects in the assigned workspace")
+    dev_commands.add_parser("status", help="Show local dev infrastructure, API, frontend, worker, and schema status")
+    dev_commands.add_parser("doctor", help="Diagnose local dev configuration, TLS, DB, storage, and port issues")
+    dev_logs = dev_commands.add_parser("logs", help="View recent logs from supervised dev processes or Docker infra")
+    dev_logs.add_argument("service", nargs="?", help="Component or infra service name (api, web, knowledge, postgres, ...)")
+    dev_logs.add_argument("--tail", type=int, default=60)
+    dev_logs.add_argument("--follow", "-f", action="store_true")
+    dev_down = dev_commands.add_parser("down", help="Stop supervised dev processes (and optionally dev infra without deleting volumes)")
+    dev_down.add_argument("--infra", action="store_true", help="Also stop recursion-dev Docker containers (preserves volumes)")
+    dev_worker = dev_commands.add_parser("worker", help="Run a single scoped trusted worker natively")
+    dev_worker.add_argument("name", help="Worker name (knowledge, research, coordinator, campaigns, reports, repository-fixture)")
+    dev_worker.add_argument("--workspace-id", help="Scoped workspace UUID")
+    dev_worker.add_argument("--project-id", help="Scoped project UUID")
+    dev_worker.add_argument("--shared-projects", action="store_true",
+                            help="Serve the assigned workspace with one repository-fixture worker")
     args = parser.parse_args(argv)
+
+    if args.command == "dev":
+        from .development.commands import cmd_doctor, cmd_down, cmd_logs, cmd_setup, cmd_status, cmd_up, cmd_worker
+
+        handlers = {
+            "setup": cmd_setup,
+            "up": cmd_up,
+            "status": cmd_status,
+            "doctor": cmd_doctor,
+            "logs": cmd_logs,
+            "down": cmd_down,
+            "worker": cmd_worker,
+        }
+        try:
+            code = handlers[args.dev_command](args)
+        except Exception as error:
+            dev_parser.exit(1, f"Development command failed: {error}\n")
+        if code:
+            raise SystemExit(code)
+        return
 
     if args.command == "staging-inventory":
         try:
@@ -134,7 +192,8 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     command = {"smoke": smoke, "evaluate-smoke": evaluate, "research-smoke": research,
-               "model-check": model_check, "research-live": research_live, "retrieval-study": study}[args.command]
+               "model-check": model_check, "research-live": research_live, "retrieval-study": study,
+               "repository-fixture": repository_fixture}[args.command]
     if args.command in ("model-check", "research-live"):
         # Model commands fail closed: any config, gateway or provider
         # error is a nonzero exit, and there is never a fake fallback.
@@ -172,6 +231,18 @@ def main(argv: list[str] | None = None) -> None:
             if len(raw) > 65536:
                 raise ValueError("rankings input exceeds 64 KiB")
             result = evaluate_opensearch_smoke(json.loads(raw), measure=args.measure)
+        elif args.command == "repository-fixture":
+            from .evaluation.repository_equivalence import repository_fixture_report
+
+            if args.fixture == DEFAULT_FIXTURE:
+                result = repository_fixture_report()
+            else:
+                fixture = FIXTURES[args.fixture]
+                result = fixture.experiment() | {"investigation": fixture.investigation()}
+                if fixture.followup is not None and result["status"] == "awaiting_followup":
+                    result.update(fixture.followup(result))
+                if fixture.confirm is not None and result["status"] == "awaiting_confirmation":
+                    result.update(fixture.confirm(result["selected_candidate"]))
         elif args.command == "retrieval-study":
             from .evaluation.retrieval_study import run_retrieval_study
             from .evaluation.smoke import load_synthetic_fixture

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiClient } from "./client";
+import type { ResearchPlan } from "../lib/research";
 import type { CampaignScope, FreezeRequestInput } from "../lib/types";
 
 /**
@@ -56,6 +57,91 @@ function stubFetch(responseBody: unknown, headers: Record<string, string> = {}):
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+it("uses the scoped recoverable workspace lifecycle endpoint", async () => {
+  const calls = stubFetch(null);
+  const client = new ApiClient("dev-token");
+  await client.changeWorkspaceLifecycle("workspace id", "remove");
+  await client.listWorkspaces(undefined, true);
+  await client.changeWorkspaceLifecycle("workspace id", "restore");
+  expect(calls.map(call => [call.method, call.url, call.body])).toEqual([
+    ["PATCH", "/api/v1/workspaces/workspace%20id/lifecycle", '{"action":"remove"}'],
+    ["GET", "/api/v1/workspaces?limit=100&removed=true", null],
+    ["PATCH", "/api/v1/workspaces/workspace%20id/lifecycle", '{"action":"restore"}'],
+  ]);
+  expect(calls[0]!.headers.get("Authorization")).toBe("Bearer dev-token");
+});
+
+it.each([
+  [403, "LAB_SCOPE_DENIED", "Action unavailable in this local setup"],
+  [403, "PROJECT_HISTORY_READ_ONLY", "Existing project is read-only"],
+  [403, "LAB_ACTION_DISABLED", "Action not available in this lab"],
+  [403, "WORKSPACE_KNOWLEDGE_UNAVAILABLE", "Document ingestion is not enabled"],
+  [403, "WORKSPACE_EXECUTION_UNAVAILABLE", "Sandbox execution is not enabled"],
+  [422, "LAB_BUDGET_REQUIRED", "Check the research budget"],
+])("reports a lab rejection (%s, %s) without calling it a network error", async (status, code, title) => {
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ code }), { status })));
+  await expect(new ApiClient("dev-token").changeWorkspaceLifecycle("workspace id", "remove"))
+    .rejects.toMatchObject({ problem: { code, title, status } });
+});
+
+describe("scoped research intake", () => {
+  it("sends the original archive bytes with authentication and ZIP content type", async () => {
+    const archive = new File(["archive fixture"], "source.zip", { type: "application/zip" });
+    const fetch = vi.fn(async (_url: string, _init: RequestInit) =>
+      new Response(JSON.stringify({ id: "snapshot-id" }), { status: 201 }));
+    vi.stubGlobal("fetch", fetch);
+    const result = await new ApiClient("dev-token").uploadRepository(scope, archive);
+    const [url, init] = fetch.mock.calls[0]!;
+    expect(result.id).toBe("snapshot-id");
+    expect(url).toBe("/api/v1/workspaces/w1/projects/p1/research/repositories");
+    expect(init.method).toBe("POST");
+    expect(init.body).toBe(archive);
+    expect(new Headers(init.headers).get("Content-Type")).toBe("application/zip");
+    expect(new Headers(init.headers).get("Authorization")).toBe("Bearer dev-token");
+  });
+
+  it("posts only the pinned workspace hash to the scoped existing run execution action", async () => {
+    const workspaceSha = "b".repeat(64);
+    const response = { restricted_execution: { status: "queued", workspace_version_sha256: workspaceSha } };
+    const calls = stubFetch(response);
+    const result = await new ApiClient("dev-token").startResearchExecution(scope, "plan revision", workspaceSha);
+    expect(result.restricted_execution).toEqual(response.restricted_execution);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe("/api/v1/workspaces/w1/projects/p1/research/intakes/plan%20revision/run/execution");
+    expect(calls[0]!.method).toBe("POST");
+    expect(JSON.parse(calls[0]!.body!)).toEqual({ workspace_version_sha256: workspaceSha });
+    expect(calls[0]!.headers.get("Authorization")).toBe("Bearer dev-token");
+    expect(calls[0]!.headers.get("Content-Type")).toBe("application/json");
+  });
+  it("sends automatic restricted execution consent only when explicitly requested", async () => {
+    const calls = stubFetch({ id: "run" });
+    const client = new ApiClient("dev-token");
+    const plan: ResearchPlan = {
+      id: "plan", revision: 1, domain: "greenfield_engineering", objective: "Design inventory decisions",
+      plan_sha256: "a".repeat(64), snapshot_id: null, scope: [], findings: [], hypothesis: null,
+      next_action: "Review", state: "plan_ready", generate_workspace: true,
+    };
+    await client.approveResearchPlan(scope, plan, "verified_free");
+    await client.approveResearchPlan(scope, plan, "verified_free", undefined, false, true);
+    expect(calls.map(call => call.url)).toEqual(
+      Array(2).fill("/api/v1/workspaces/w1/projects/p1/research/intakes/plan/approve"),
+    );
+    expect(JSON.parse(calls[0]!.body!)).not.toHaveProperty("automatic_restricted_execution");
+    expect(JSON.parse(calls[1]!.body!)).toHaveProperty("automatic_restricted_execution", true);
+  });
+  it("binds the idempotency key to the objective request and scopes plan history", async () => {
+    const calls = stubFetch({ id: "plan" });
+    const client = new ApiClient("dev-token");
+    const input = { objective: "Improve export", domain: "repository" as const, snapshot_id: "snapshot-id" };
+    await client.createResearchPlan(scope, input, "plan-key");
+    await client.listResearchPlans(scope, "next");
+    expect(calls[0]!.url).toBe("/api/v1/workspaces/w1/projects/p1/research/intakes");
+    expect(calls[0]!.headers.get("Idempotency-Key")).toBe("plan-key");
+    expect(JSON.parse(calls[0]!.body!)).toEqual(input);
+    expect(calls[1]!.url).toBe("/api/v1/workspaces/w1/projects/p1/research/intakes?limit=10&cursor=next");
+  });
 });
 
 describe("campaign command gate headers (C-3)", () => {
@@ -160,5 +246,21 @@ describe("string-typed money and versions", () => {
     const client = new ApiClient("dev-token");
     await client.listCampaigns({ workspaceId: "w1", projectId: "p1" }, { limit: 25, cursor: "abc" });
     expect(calls[0]!.url).toBe("/api/v1/workspaces/w1/projects/p1/campaigns?limit=25&cursor=abc");
+  });
+});
+
+it("keeps the HTTP status when a gateway returns an unstructured rejection", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => new Response("Not found", {
+    status: 404, headers: { "x-request-id": "gateway-id" },
+  })));
+  await expect(new ApiClient("dev-token").getProject(scope)).rejects.toMatchObject({
+    status: 404, problem: { code: "HTTP_ERROR", request_id: "gateway-id" },
+  });
+});
+
+it("preserves status when a file download is explicitly denied", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => new Response("Denied", { status: 403 })));
+  await expect(new ApiClient("dev-token").downloadArtifact(scope, "artifact")).rejects.toMatchObject({
+    status: 403, problem: { code: "HTTP_ERROR" },
   });
 });

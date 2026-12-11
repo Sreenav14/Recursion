@@ -21,19 +21,25 @@ USER 10001:10001
 
 ENTRYPOINT ["python", "/app/workers/execution/main.py"]
 
-FROM core-runtime AS cli
+FROM core-runtime AS cli-runtime
 COPY src/research /app/src/research
 COPY benchmarks/synthetic/recursion_benchmarks/smoke_fixture.json /app/src/recursion_benchmarks/smoke_fixture.json
+COPY benchmarks/synthetic/recursion_benchmarks/repository_inventory.py /app/src/recursion_benchmarks/repository_inventory.py
+COPY benchmarks/synthetic/recursion_benchmarks/repository_flags.py /app/src/recursion_benchmarks/repository_flags.py
+COPY benchmarks/synthetic/recursion_benchmarks/repository_flags_cases.py /app/src/recursion_benchmarks/repository_flags_cases.py
 USER 10001:10001
 
 ENTRYPOINT ["python", "-m", "research.cli"]
+
+FROM cli-runtime AS cli
+COPY benchmarks/synthetic/recursion_benchmarks/repository_confirmation_cases.py /app/src/recursion_benchmarks/repository_confirmation_cases.py
 
 FROM cli AS evaluator
 COPY workers/evaluation/main.py /app/workers/evaluation/main.py
 
 ENTRYPOINT ["python", "/app/workers/evaluation/main.py"]
 
-FROM cli AS research
+FROM cli-runtime AS research
 USER root
 COPY workers/research/requirements.txt /tmp/requirements.txt
 RUN python -m pip install --no-cache-dir --only-binary=:all: -r /tmp/requirements.txt
@@ -42,12 +48,12 @@ USER 10001:10001
 
 ENTRYPOINT ["python", "/app/workers/research/main.py"]
 
-FROM cli AS knowledge
+FROM cli-runtime AS knowledge
 COPY workers/knowledge/main.py /app/workers/knowledge/main.py
 
 ENTRYPOINT ["python", "/app/workers/knowledge/main.py"]
 
-FROM cli AS campaigns
+FROM cli-runtime AS campaigns
 USER root
 ARG INSTALL_DURABLE_RANKING=0
 COPY workers/campaigns/requirements.txt /tmp/requirements.txt
@@ -61,7 +67,7 @@ USER 10001:10001
 
 ENTRYPOINT ["python", "/app/workers/campaigns/main.py"]
 
-FROM cli AS api
+FROM cli-runtime AS api
 USER root
 ARG INSTALL_API_MODEL_RUNTIME=0
 ARG INSTALL_API_DATABASE=0
@@ -112,6 +118,10 @@ ENTRYPOINT ["python", "/app/workers/evaluation/import_private.py", "--local-comp
 
 FROM private-import AS private-evaluator
 COPY workers/evaluation/score_private.py /app/workers/evaluation/score_private.py
+COPY benchmarks/synthetic/recursion_benchmarks/repository_inventory.py /app/src/recursion_benchmarks/repository_inventory.py
+COPY benchmarks/synthetic/recursion_benchmarks/repository_flags.py /app/src/recursion_benchmarks/repository_flags.py
+COPY benchmarks/synthetic/recursion_benchmarks/repository_flags_cases.py /app/src/recursion_benchmarks/repository_flags_cases.py
+COPY benchmarks/synthetic/recursion_benchmarks/repository_confirmation_cases.py /app/src/recursion_benchmarks/repository_confirmation_cases.py
 ENTRYPOINT ["python", "/app/workers/evaluation/score_private.py", "--local-compose"]
 
 FROM private-import AS report-publisher

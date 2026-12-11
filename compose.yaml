@@ -247,6 +247,8 @@ services:
         condition: service_completed_successfully
     environment:
       RECURSION_API_MODE: durable
+      RECURSION_ENABLE_REPOSITORY_FIXTURE: ${RECURSION_ENABLE_REPOSITORY_FIXTURE:-0}
+      RECURSION_ENABLE_QUEUED_REPOSITORY_INTAKE: ${RECURSION_ENABLE_QUEUED_REPOSITORY_INTAKE:-0}
       RECURSION_API_REPORT_CATALOG_DSN: ${RECURSION_API_REPORT_CATALOG_DSN:-}
       RECURSION_API_JWT_SECRET: ${RECURSION_API_JWT_SECRET:-}
       RECURSION_API_JWT_ISSUER: ${RECURSION_API_JWT_ISSUER:-https://idp.local/realms/recursion}
@@ -260,6 +262,32 @@ services:
       timeout: 3s
       retries: 6
       start_period: 10s
+
+  repository-fixture:
+    profiles: [repository-fixture]
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile
+      target: api
+      args:
+        INSTALL_API_DATABASE: "1"
+    networks: [data, storage]
+    read_only: true
+    cap_drop: [ALL]
+    cpus: 1
+    mem_limit: 256m
+    restart: "on-failure:3"
+    stop_grace_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      RECURSION_API_REPORT_CATALOG_DSN: ${RECURSION_REPOSITORY_FIXTURE_DSN:-}
+      RECURSION_ENABLE_QUEUED_REPOSITORY_INTAKE: ${RECURSION_ENABLE_QUEUED_REPOSITORY_INTAKE:-0}
+      RECURSION_API_S3_ENDPOINT: http://object-store:9000
+      RECURSION_API_S3_ACCESS_KEY: ${RECURSION_REPOSITORY_FIXTURE_S3_ACCESS_KEY:-}
+      RECURSION_API_S3_SECRET_KEY: ${RECURSION_REPOSITORY_FIXTURE_S3_SECRET_KEY:-}
+    command: [--repository-fixture-worker, --workspace-id, "${RECURSION_WORKER_WORKSPACE_ID:-}", --project-id, "${RECURSION_WORKER_PROJECT_ID:-}"]
 
   migrate:
     profiles: [tools]
@@ -339,6 +367,7 @@ services:
         condition: service_healthy
     environment:
       RECURSION_PRIVATE_EVALUATOR_DSN: ${RECURSION_PRIVATE_EVALUATOR_DSN:-}
+      RECURSION_ENABLE_REPOSITORY_FIXTURE: ${RECURSION_ENABLE_REPOSITORY_FIXTURE:-0}
       RECURSION_EVALUATOR_S3_ENDPOINT: http://object-store:9000
       RECURSION_EVALUATOR_S3_ACCESS_KEY: ${RECURSION_EVALUATOR_S3_ACCESS_KEY:-}
       RECURSION_EVALUATOR_S3_SECRET_KEY: ${RECURSION_EVALUATOR_S3_SECRET_KEY:-}

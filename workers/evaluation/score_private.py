@@ -21,8 +21,10 @@ from research.evaluation.holdout_reservation import refresh_holdout_downloads, r
 from research.evaluation.private_confirmation import confirm_private_campaign
 from research.evaluation.private_validation import evaluator_cursor, score_private_validation
 from research.persistence.worker_health import WorkerHealth, worker_stop_event
+from research.persistence.experiment_slot import experiment_slot
 from research.persistence.staged_assets import StagedAssets
 from research.evaluation.registered_validation import score_pending_validation
+from research.evaluation.repository_confirmation import work_repository_confirmation
 from research.experiments.candidate import OpenSearchCandidateRanker
 from research.experiments.local_word_vectors import load_local_word_vectors
 from research.experiments.opensearch import OpenSearchOperator
@@ -101,6 +103,86 @@ def main() -> None:
                                             staging=staging),
                     "validation": partial(score_pending_validation, connection, s3, scope=scope),
                 }
+                if os.environ.get("RECURSION_ENABLE_RESTRICTED_EVALUATION") == "1":
+                    from research.evaluation.restricted_execution_worker import RestrictedEvaluationPoller
+                    from research.experiments.python_workspace import validate_python_image
+                    from research.persistence.restricted_transport import RestrictedTransport
+
+                    python_image = os.environ.get("RECURSION_RESTRICTED_PYTHON_IMAGE")
+                    python_digest = validate_python_image(python_image) if python_image else None
+                    restricted = RestrictedTransport(partial(
+                        psycopg.connect, os.environ["RECURSION_PRIVATE_EVALUATOR_DSN"],
+                        autocommit=True, connect_timeout=10,
+                    ), scope)
+                    operations["restricted comparison"] = RestrictedEvaluationPoller(
+                        restricted, scope=scope, worker_id=worker_id, python_image_digest=python_digest,
+                    )
+                if os.environ.get("RECURSION_ENABLE_NUMERIC_RESEARCH") == "1":
+                    from research.evaluation.numeric_execution_worker import work_numeric_evaluation
+                    from research.experiments.python_workspace import validate_python_image
+                    from research.persistence.numeric_execution import NumericTransport
+
+                    if "restricted comparison" not in operations:
+                        raise ValueError("Numeric research requires the explicitly enabled restricted evaluator")
+                    approved_digest = validate_python_image(os.environ["RECURSION_RESTRICTED_PYTHON_IMAGE"])
+                    numeric = NumericTransport(partial(
+                        psycopg.connect, os.environ["RECURSION_PRIVATE_EVALUATOR_DSN"],
+                        autocommit=True, connect_timeout=10,
+                    ), scope)
+                    operations["numeric research"] = partial(
+                        work_numeric_evaluation, numeric, scope=scope, worker_id=worker_id, python_image_digest=approved_digest,
+                    )
+                if os.environ.get("RECURSION_ENABLE_OBJECT_RESEARCH") == "1":
+                    from research.api.bootstrap import build_s3_client
+                    from research.api.object_storage import MinioObjectStorage
+                    from research.evaluation.object_research_worker import work_object_evaluation
+                    from research.experiments.python_workspace import validate_python_image
+                    from research.persistence.object_result_transport import ObjectResultTransport
+
+                    if "restricted comparison" not in operations:
+                        raise ValueError("Object research requires the explicitly enabled restricted evaluator")
+                    prediction_key = os.environ["RECURSION_OBJECT_PREDICTION_ACCESS_KEY"]
+                    prediction_secret = os.environ["RECURSION_OBJECT_PREDICTION_SECRET_KEY"]
+                    if (not prediction_key or not prediction_secret or
+                            prediction_key in (os.environ["RECURSION_EVALUATOR_S3_ACCESS_KEY"], source_key)):
+                        raise ValueError("Object predictions require a separate scoped read identity")
+                    prediction_store = MinioObjectStorage(build_s3_client(
+                        endpoint, prediction_key, prediction_secret, read_timeout=4, max_attempts=1))
+                    objects = ObjectResultTransport(partial(
+                        psycopg.connect, os.environ["RECURSION_PRIVATE_EVALUATOR_DSN"],
+                        autocommit=True, connect_timeout=10), scope)
+                    from research.experiments.microsandbox_local import _VERSION
+
+                    approved_digest = validate_python_image(os.environ["RECURSION_RESTRICTED_PYTHON_IMAGE"])
+                    object_eval = partial(work_object_evaluation, objects, scope=scope,
+                        worker_id=worker_id, prediction_store=prediction_store, case_store=MinioObjectStorage(s3),
+                        python_image_digest=approved_digest)
+                    v2_ready_until = 0.0
+
+                    def poll_object_evaluation():
+                        nonlocal v2_ready_until
+                        now = time.monotonic()
+                        if now >= v2_ready_until:
+                            ready = prediction_store.service_ready()
+                            wrote = objects.record_object_readiness(evaluating=True, ready=ready,
+                                              runtime_version=_VERSION, image_digest=approved_digest)
+                            if not ready or wrote is not True:
+                                return False
+                            v2_ready_until = now + 5
+                        try:
+                            return object_eval()
+                        except Exception:
+                            v2_ready_until = 0.0
+                            objects.record_object_readiness(evaluating=True, ready=False,
+                                              runtime_version=_VERSION, image_digest=approved_digest)
+                            raise
+
+                    operations["object research"] = poll_object_evaluation
+                if os.environ.get("RECURSION_ENABLE_REPOSITORY_FIXTURE") == "1":
+                    def confirm_repository():
+                        with experiment_slot(connection) as acquired:
+                            return acquired and work_repository_confirmation(connection, scope=scope, worker_id=worker_id)
+                    operations["repository confirmation"] = confirm_repository
                 if source_s3 is not None:
                     operations["development"] = partial(work_development_review, connection, s3, source_s3, scope,
                                                          ranker=development_ranker)
@@ -126,6 +208,9 @@ def main() -> None:
                     health.record("degraded" if failures else "ready")
                     if not worked:
                         stop.wait(1)
+                if "object research" in operations:
+                    objects.record_object_readiness(evaluating=True, ready=False,
+                                                     runtime_version=_VERSION, image_digest=approved_digest)
                 return
             elif args.campaign_id is not None:
                 finalization = confirm_private_campaign(connection, s3, scope=scope, campaign_id=args.campaign_id,

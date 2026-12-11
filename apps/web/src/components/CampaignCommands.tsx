@@ -61,6 +61,7 @@ export function CampaignCommands({ campaign, streamStale, onOpenReport }: Campai
   const busy = pending !== null;
 
   const execute = async (command: CampaignCommand) => {
+    if (disabledReason(command)) return;
     setConfirming(null);
     await run(command, campaign);
   };
@@ -170,6 +171,7 @@ export function CampaignCommands({ campaign, streamStale, onOpenReport }: Campai
             <Button onClick={() => setConfirming(null)}>Keep campaign</Button>
             <Button
               variant={confirming === "cancel" ? "danger" : "primary"}
+              disabled={!confirming || disabledReason(confirming) !== null}
               onClick={() => confirming && void execute(confirming)}
             >
               {confirming === "cancel" ? "Cancel campaign" : "Start campaign"}
@@ -178,6 +180,9 @@ export function CampaignCommands({ campaign, streamStale, onOpenReport }: Campai
         }
       >
         <p className="text-sm text-muted">{confirm?.body}</p>
+        {confirming && disabledReason(confirming) && <p role="status" className="mt-2 text-sm text-muted">
+          {disabledReason(confirming)}
+        </p>}
       </Dialog>
     </section>
   );

@@ -4,7 +4,7 @@ type Variant = "primary" | "default" | "ghost" | "danger";
 
 const VARIANTS: Record<Variant, string> = {
   primary:
-    "bg-brand text-onbrand border-brand font-semibold hover:brightness-95",
+    "bg-[var(--primary)] text-onbrand border-[var(--primary)] font-semibold hover:bg-[var(--primary-hover)]",
   default: "bg-panel text-ink border-line hover:bg-hover hover:border-control",
   ghost: "bg-transparent text-muted border-transparent hover:bg-hover hover:text-ink",
   danger: "bg-panel text-failure border-failure hover:bg-hover",

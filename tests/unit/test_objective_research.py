@@ -1,0 +1,524 @@
+import json
+import tempfile
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from threading import Barrier
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from research.intelligence.model_runtime import build_local_objective_runtime, load_model_runtime_config
+from research.intelligence.gateway_errors import ObjectiveModelBudgetExceeded, OperationUncertainError, PolicyDeniedError, RejectedModelResponse
+from research.intelligence.usage import UsageLedger
+from research.kernel import Scope
+from research.evaluation.decision_rules import DecisionBenchmark, evaluate_decision_rule
+from research.experiments.workspace import ExperimentalWorkspace
+from research.api.settings import local_objective_models_enabled
+from research.knowledge.public_references import collect_public_references
+from research.orchestration.objective_research import checkpointed_objective_study, conduct_objective_study, ObjectiveProposal, SpecialistResult, WorkspaceSpecialistResult, prioritize_hypotheses
+from research.persistence.objective_model_calls import ObjectiveModelCalls
+
+
+class ObjectiveResearchTests(unittest.TestCase):
+    def test_checkpointed_objective_reuses_reference_snapshot_and_terminal_receipt(self):
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        checkpointer = InMemorySaver()
+        thread = str(uuid4())
+        source = {"id": "immutable-article", "excerpt": "Pinned evidence"}
+        collect = Mock(return_value=([source], []))
+        observed = []
+
+        def investigate(**kwargs):
+            observed.append(kwargs["collect_public"]())
+            if len(observed) == 1:
+                raise RuntimeError("interrupted investigation")
+            return {"collected_public_sources": [source], "research_status": "reviewed"}
+
+        with patch("research.orchestration.objective_research.conduct_objective_study", side_effect=investigate):
+            with self.assertRaisesRegex(RuntimeError, "interrupted investigation"):
+                checkpointed_objective_study(checkpointer, thread, collect_public=collect, alive=lambda: True)
+            receipt = checkpointed_objective_study(checkpointer, thread, collect_public=collect, alive=lambda: True)
+            self.assertEqual(receipt, checkpointed_objective_study(checkpointer, thread, collect_public=collect, alive=lambda: True))
+
+        self.assertEqual(receipt["collected_public_sources"], [source])
+        self.assertEqual(observed, [([source], []), ([source], [])])
+        collect.assert_called_once()
+
+    def test_scoped_evidence_is_checkpointed_before_specialist_and_revalidated_on_resume(self):
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        saver = InMemorySaver()
+        source = {"id": "chunk-one", "version_id": str(uuid4()), "excerpt": "Pinned content"}
+        gather = Mock(return_value=[source])
+        validate = Mock(return_value=True)
+        seen = []
+
+        def investigate(**kwargs):
+            seen.append(kwargs["gather"]("0", "What evidence is in the source?"))
+            if len(seen) == 1:
+                raise RuntimeError("worker interrupted after resolving evidence")
+            return {"evidence": seen[-1]}
+
+        with patch("research.orchestration.objective_research.conduct_objective_study", side_effect=investigate):
+            kwargs = {"gather": gather, "validate_project_evidence": validate, "alive": lambda: True}
+            with self.assertRaisesRegex(RuntimeError, "worker interrupted"):
+                checkpointed_objective_study(saver, "scoped-test", **kwargs)
+            validate.return_value = False
+            with self.assertRaisesRegex(PermissionError, "no longer available"):
+                checkpointed_objective_study(saver, "scoped-test", **kwargs)
+            validate.return_value = True
+            result = checkpointed_objective_study(saver, "scoped-test", **kwargs)
+        self.assertEqual(result, {"evidence": [source]})
+        self.assertEqual(seen, [[source], [source]])
+        gather.assert_called_once_with("0", "What evidence is in the source?")
+        self.assertEqual(validate.call_count, 3)
+
+    def test_shorter_retry_can_recover_or_skip_without_losing_another_specialist(self):
+        runtime = SimpleNamespace(plan_route_id="planner", model_profiles={"research": "research"},
+                                  specialist_route_by_logical_model={"research": "specialist"})
+        proposal = ObjectiveProposal.model_validate({
+            "title": "Compare plans", "interpretation": "Compare the tradeoffs.", "questions": ["Which fits?"],
+            "success_criteria": ["Measure the cost"], "specialists": [
+                {"role": "Reviewer", "question": "Compare the first option", "profile": "research"},
+                {"role": "Analyst", "question": "Compare the second option", "profile": "research"},
+            ],
+        })
+        finding = SpecialistResult.model_validate({"open_questions": [], "approaches": [
+            {"title": "A", "hypothesis": "Lower fixed cost", "proposed_test": "Measure cost", "claims": []},
+        ]})
+        for retry_succeeds in (True, False):
+            with self.subTest(retry_succeeds=retry_succeeds):
+                calls = []
+
+                def call(route, operation, request):
+                    payload = json.loads(request.structured_input)
+                    if route == "planner":
+                        return proposal
+                    if payload["specialist"]["role"] == "Reviewer":
+                        calls.append(operation)
+                        if not operation.endswith(":concise"):
+                            raise RejectedModelResponse("output_truncated")
+                        self.assertIn("shortest valid JSON", payload["response_instruction"])
+                        if not retry_succeeds:
+                            raise RejectedModelResponse("invalid_json")
+                    return finding
+
+                result = conduct_objective_study(plan_id=uuid4(), plan={"objective": "Compare cost"}, runtime=runtime,
+                    call=call, gather=lambda *_: [], alive=lambda: True, budget=SimpleNamespace(max_calls=None, max_iterations=0))
+                self.assertEqual(calls, [calls[0], calls[0] + ":concise"])
+                self.assertEqual(len(result["specialists"]), 2 if retry_succeeds else 1)
+                self.assertEqual(result["research_status"], "reviewed" if retry_succeeds else "partial")
+                if not retry_succeeds:
+                    self.assertEqual(result["specialist_failures"][0]["status"], "skipped")
+                    self.assertEqual(result["model_limits"][0]["reason"], "invalid_json")
+
+    def test_budget_stop_retains_public_evidence_without_fabricating_a_plan(self):
+        source = {"id": "doc", "url": "https://docs.example.com/", "excerpt": "Prior work"}
+        call = Mock(side_effect=ObjectiveModelBudgetExceeded("Approval required"))
+        result = conduct_objective_study(plan_id=uuid4(), plan={"objective": "Compare cost"},
+            runtime=SimpleNamespace(plan_route_id="planner"), call=call, gather=lambda *_: [],
+            alive=lambda: True, collect_public=lambda: ([source], []))
+        self.assertEqual(result["research_status"], "awaiting_guidance")
+        self.assertEqual(result["collected_public_sources"], [source])
+        self.assertEqual(result["model_limits"], [{"reason": "model_budget_reached", "stage": "planning"}])
+        self.assertIsNone(result["proposal"])
+        self.assertIsNone(result["experiment_selection"])
+        call.assert_called_once()
+
+    def test_repeated_planner_rejection_stops_and_unknown_outcome_is_never_retried(self):
+        runtime = SimpleNamespace(plan_route_id="planner")
+        args = {"plan_id": uuid4(), "plan": {"objective": "Compare cost"}, "runtime": runtime,
+                "gather": lambda *_: [], "alive": lambda: True}
+        rejected = Mock(side_effect=[RejectedModelResponse("output_truncated"), RejectedModelResponse("invalid_json")])
+        result = conduct_objective_study(**args, call=rejected)
+        self.assertEqual([entry.args[1] for entry in rejected.call_args_list], ["plan", "plan:concise"])
+        self.assertEqual(result["research_status"], "awaiting_guidance")
+        self.assertEqual(result["model_limits"][0]["reason"], "invalid_json")
+        uncertain = Mock(side_effect=OperationUncertainError("Unknown outcome"))
+        with self.assertRaises(OperationUncertainError):
+            conduct_objective_study(**args, call=uncertain)
+        uncertain.assert_called_once()
+
+    def test_public_discovery_with_no_reference_starts_only_at_approved_hosts(self):
+        with patch("research.knowledge.public_references._fetch", return_value=("Public source excerpt", [])) as fetch:
+            sources, issues = collect_public_references([], {"docs.example.com"}, objective="Estimate maintenance effort")
+        fetch.assert_called_once_with("https://docs.example.com/", {"docs.example.com"})
+        self.assertEqual([source["url"] for source in sources], ["https://docs.example.com/"])
+        self.assertEqual(issues, [])
+
+    def test_hypothesis_ranking_keeps_the_stronger_evidence_and_preserves_related_proposals(self):
+        result = SpecialistResult.model_validate({"open_questions": [], "approaches": [
+            {"title": "A", "hypothesis": "Isolated test sessions preserve reproducible browser outcomes", "proposed_test": "Measure repeat runs", "claims": []},
+            {"title": "B", "hypothesis": "Isolated test sessions preserve reproducible browser outcomes", "proposed_test": "Measure repeat runs", "claims": []},
+        ]})
+        ranked = prioritize_hypotheses([("agent", None, [], result, [{"matching_quotes": 0}, {"matching_quotes": 1}])], ["Repeatable tests"])
+        self.assertEqual([item["title"] for item in ranked], ["B"])
+        self.assertEqual(ranked[0]["variant_titles"], ["A"])
+        self.assertEqual(ranked[0]["verification"], "unverified_hypothesis")
+
+    def test_workspace_records_portable_files_and_stable_lineage_without_execution(self):
+        design = {"entrypoint": "src/merge.py", "metric": "Exact output agreement", "baseline": "In-memory sort",
+                  "acceptance_criterion": "All public cases agree", "representative_inputs": "Empty, duplicate and large chunks",
+                  "files": [{"path": "src/merge.py", "kind": "source", "content": "raise RuntimeError('never execute')"},
+                            {"path": "tests/check.py", "kind": "test", "content": "assert True"}]}
+        workspace = ExperimentalWorkspace.model_validate(design)
+        original = workspace.manifest()
+        self.assertEqual(ExperimentalWorkspace.verify_manifest(original, expected_version=original["version_sha256"]), workspace)
+        for changed in (
+            original | {"format_version": True},
+            original | {"parent_sha256": "a" * 64},
+            original | {"files": [original["files"][0] | {"content": "modified"}, *original["files"][1:]]},
+            original | {"files": [original["files"][0] | {"sha256": "b" * 64}, *original["files"][1:]]},
+        ):
+            with self.subTest(changed=changed.keys()), self.assertRaises(ValueError):
+                ExperimentalWorkspace.verify_manifest(changed, expected_version=original["version_sha256"])
+        with self.assertRaises(ValueError):
+            ExperimentalWorkspace.verify_manifest(original, expected_version="c" * 64)
+        reordered = ExperimentalWorkspace.model_validate(design | {"files": list(reversed(design["files"]))})
+        self.assertEqual(reordered.manifest(), original)
+        self.assertEqual(reordered.manifest(original["version_sha256"])["workspace_sha256"], original["workspace_sha256"])
+        self.assertNotEqual(reordered.manifest(original["version_sha256"])["version_sha256"], original["version_sha256"])
+        for path in ("../secret", "src/NUL.py", "src/merge.py/tests.py", "SRC/MERGE.PY"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                ExperimentalWorkspace.model_validate(design | {"files": [*design["files"],
+                    {"path": path, "kind": "development_data", "content": "test"}]})
+
+    def test_greenfield_versions_are_persistable_and_parent_is_pinned_for_followup(self):
+        runtime = SimpleNamespace(plan_route_id="planner", model_profiles={"research": "review"},
+                                  specialist_route_by_logical_model={"review": "specialist"})
+        parents = []
+
+        def call(route, operation, request):
+            payload = json.loads(request.structured_input)
+            if route == "planner":
+                return ObjectiveProposal.model_validate({"title": "Deduplicate logs", "interpretation": "Compare merge behavior",
+                    "questions": ["How should runs be merged?"], "success_criteria": ["Keep duplicate counts exact"],
+                    "specialists": [{"role": "Merge designer", "question": "Compare streaming alternatives", "profile": "research"}]})
+            self.assertIs(request.structured_contract, WorkspaceSpecialistResult)
+            parent = payload["parent_workspace"]
+            parents.append(parent)
+            return WorkspaceSpecialistResult.model_validate({"open_questions": [], "approaches": [{
+                "title": "Merge prototype", "hypothesis": "A bounded buffer preserves ordering", "proposed_test": "Check two sorted partitions",
+                "claims": [], "workspace": {"entrypoint": "merge.py", "metric": "Exact records", "baseline": "In-memory merge",
+                    "acceptance_criterion": "No missing rows", "representative_inputs": "Empty and multi-run inputs",
+                    "files": [{"path": "merge.py", "kind": "source", "content": "# version " + str(len(parents))}]}}]})
+
+        receipt = conduct_objective_study(plan_id=uuid4(), plan={"objective": "Compare stream merge implementations",
+            "generate_workspace": True}, runtime=runtime, call=call, gather=lambda *_: [], alive=lambda: True)
+        first, followup = receipt["experimental_workspaces"]
+        self.assertIsNone(parents[0])
+        self.assertEqual(parents[1], first)
+        self.assertEqual(followup["parent_sha256"], first["version_sha256"])
+        self.assertNotEqual(followup["workspace_sha256"], first["workspace_sha256"])
+        self.assertEqual(followup["execution_status"], "awaiting_isolated_runner")
+        self.assertIsNone(receipt["experiment_selection"])
+
+    def test_local_routes_require_native_development_and_never_require_a_rate_card(self):
+        env = {"RECURSION_ENVIRONMENT": "development", "RECURSION_COMPOSE_PROJECT": "recursion-dev",
+               "RECURSION_ENABLE_LOCAL_OBJECTIVE_MODELS": "1", "OPENAI_API_KEY": "test-key",
+               **{f"RECURSION_{role}_MODEL": "openai/exact-model" for role in ("PLANNER", "RESEARCH", "REASONING")}}
+        dsn = "host=127.0.0.1 port=15432 dbname=recursion"
+        self.assertFalse(local_objective_models_enabled({}, dsn))
+        with patch("research.api.settings.Path.exists", return_value=False):
+            self.assertTrue(local_objective_models_enabled(env, dsn))
+            with self.assertRaises(ValueError):
+                local_objective_models_enabled({**env, "RECURSION_COMPOSE_PROJECT": "recursion-v1-pilot"}, dsn)
+            with self.assertRaises(ValueError):
+                local_objective_models_enabled({**env, "RECURSION_ENVIRONMENT": "container"}, dsn)
+        transport = Mock(return_value={"model": "exact-model", "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            "choices": [{"message": {"content": json.dumps({"title": "Compare", "interpretation": "Compare policies.",
+                "questions": ["Which policy works?"], "success_criteria": ["Improve accuracy"],
+                "specialists": [{"role": "Policy reviewer", "question": "Which variables matter?", "profile": "research"}]})}}]})
+        runtime = build_local_objective_runtime(env, completion_fn=transport)
+        self.assertEqual([route.model for route in runtime.config.routes], ["openai/exact-model"] * 3)
+        from research.intelligence.gateway import GatewayRequest
+
+        request = GatewayRequest(kind="plan", structured_input="Compare allowed policies.",
+                                 structured_contract=ObjectiveProposal, max_output_tokens=1000)
+        scope = Scope(workspace_id=uuid4(), project_id=uuid4())
+        with self.assertRaisesRegex(PolicyDeniedError, "durable objective admission"):
+            runtime.gateway.invoke(runtime.plan_route_id, request, scope=scope, operation_key="plan")
+        transport.assert_not_called()
+        admit = Mock()
+        result = runtime.gateway.invoke(runtime.plan_route_id, request, scope=scope, operation_key="plan", admit_operation=admit)
+        self.assertIsNone(admit.call_args.args[1])
+        self.assertIsNone(admit.call_args.args[4])
+        self.assertIsNone(result.cost_micros)
+        self.assertEqual(result.usage.total_tokens, 120)
+        self.assertEqual(transport.call_args.kwargs["model"], "openai/exact-model")
+        self.assertEqual(transport.call_args.kwargs["fallbacks"], [])
+
+    def test_decision_code_rejects_non_arithmetic_capabilities(self):
+        benchmark = DecisionBenchmark.model_validate({
+            "baseline": {"feature": "available", "minimum": 20, "at_or_above": False},
+            "cases": [{"features": {"available": i, "demand": 2}, "expected": i < 2} for i in range(4)],
+        })
+        result = evaluate_decision_rule(benchmark, "available < demand")
+        self.assertEqual((result["baseline_correct"], result["candidate_correct"]), (2, 4))
+        self.assertEqual(result["operator"], "decision_expression_v1")
+        for source in ("open('x')", "available.__class__", "x < 3", "2 ** available", "2 // 0 > 0", "available"):
+            with self.subTest(source=source):
+                self.assertEqual(evaluate_decision_rule(benchmark, source)["status"], "invalid_expression")
+
+    def test_model_budget_and_unknown_prior_result_deny_before_transport(self):
+        cursor, transport = Mock(), Mock()
+
+        @contextmanager
+        def transaction():
+            yield cursor
+
+        gateway = Mock()
+        gateway.operation_digest.return_value = "a" * 64
+
+        def invoke(route_id, request, *, scope, operation_key, admit_operation):
+            admit_operation(SimpleNamespace(charge_class="verified_zero"), Mock(), None, 100, 0)
+            return transport()
+
+        gateway.invoke.side_effect = invoke
+        runtime = SimpleNamespace(gateway=gateway, ledger=UsageLedger())
+        scope = Scope(workspace_id=uuid4(), project_id=uuid4())
+        job = SimpleNamespace(id=uuid4(), fencing_token=7)
+        calls = ObjectiveModelCalls(SimpleNamespace(_transaction=transaction), scope, uuid4(), job, "worker", runtime)
+        cursor.fetchone.side_effect = [None, ({"model_execution": "verified_free"}, "running"), (6, 1000, 0)]
+        with self.assertRaisesRegex(PolicyDeniedError, "budget is exhausted"):
+            calls.invoke("approved", "plan", object())
+        self.assertTrue(all("INSERT" not in statement.args[0] for statement in cursor.execute.call_args_list))
+        transport.assert_not_called()
+        gateway.invoke.reset_mock()
+        cursor.fetchone.side_effect = [("a" * 64, None)]
+        with self.assertRaises(OperationUncertainError):
+            calls.invoke("approved", "plan", object())
+        cursor.fetchone.side_effect = [("a" * 64, {"assignment": None, "output": None, "failure_reason": "invalid_json"})]
+        with self.assertRaisesRegex(RejectedModelResponse, "invalid_json"):
+            calls.invoke("approved", "plan", object())
+        gateway.invoke.assert_not_called()
+
+    def test_metered_route_requires_worker_opt_in_and_sufficient_positive_budget(self):
+        cursor, transport = Mock(), Mock()
+
+        @contextmanager
+        def transaction():
+            yield cursor
+
+        gateway = Mock()
+        gateway.operation_digest.return_value = "a" * 64
+        card = Mock(version="exact-card")
+        route = SimpleNamespace(charge_class="metered")
+
+        def invoke(route_id, request, *, scope, operation_key, admit_operation):
+            admit_operation(route, card, None, 100, 50)
+            return transport()
+
+        gateway.invoke.side_effect = invoke
+        runtime = SimpleNamespace(gateway=gateway, ledger=UsageLedger())
+        scope = Scope(workspace_id=uuid4(), project_id=uuid4())
+        job = SimpleNamespace(id=uuid4(), fencing_token=7)
+        budget = {"model_execution": "approved_budget", "model_budget": {"max_spend_micros": 100}}
+        with (
+            patch("research.persistence.objective_model_calls.require_metered_objective_rate", return_value=(uuid4(), 500)),
+            patch("research.persistence.objective_model_calls.price_quote", return_value=110),
+        ):
+            for enabled, reason in ((False, "no authorization"), (True, "remaining authorized budget")):
+                cursor.fetchone.side_effect = [None, (budget, "running"), (0, 0, 0)]
+                calls = ObjectiveModelCalls(SimpleNamespace(_transaction=transaction), scope, uuid4(), job, "worker", runtime,
+                                            metered_enabled=enabled)
+                with self.assertRaisesRegex(PolicyDeniedError, reason):
+                    calls.invoke("paid-route", "plan", SimpleNamespace(output_allowance=200))
+        transport.assert_not_called()
+        self.assertTrue(all("INSERT" not in statement.args[0] for statement in cursor.execute.call_args_list))
+
+    def test_paid_receipt_reserves_before_transport_and_accounts_for_reported_usage(self):
+        cursor, gateway, ledger = Mock(rowcount=1), Mock(), UsageLedger()
+        gateway.operation_digest.return_value = "a" * 64
+        result = Mock()
+        result.model_dump.return_value = {"summary": "candidate"}
+        route = SimpleNamespace(charge_class="metered", provider="account")
+        card = Mock(version="card-v1")
+
+        @contextmanager
+        def transaction():
+            yield cursor
+
+        def invoke(route_id, request, *, scope, operation_key, admit_operation):
+            admit_operation(route, card, None, 100, 45)
+            inserts = [call.args[1] for call in cursor.execute.call_args_list
+                       if "INSERT INTO ar.objective_model_calls" in call.args[0]]
+            self.assertEqual([receipt[7:9] for receipt in inserts], [(700, 80)])
+            ledger.record("plan", "paid-model", 100, 20, "provider", provider_charge_micros=35)
+            return SimpleNamespace(result=result)
+
+        gateway.invoke.side_effect = invoke
+        scope = Scope(workspace_id=uuid4(), project_id=uuid4())
+        budget = {"model_execution": "approved_budget", "model_budget": {"max_spend_micros": 100}}
+        cursor.fetchone.side_effect = [None, (budget, "running"), (8, 1400, 0)]
+        calls = ObjectiveModelCalls(
+            SimpleNamespace(_transaction=transaction), scope, uuid4(), SimpleNamespace(id=uuid4(), fencing_token=7),
+            "worker", SimpleNamespace(gateway=gateway, ledger=ledger), metered_enabled=True,
+        )
+        with (
+            patch("research.persistence.objective_model_calls.require_metered_objective_rate", return_value=(uuid4(), 500)),
+            patch("research.persistence.objective_model_calls.price_quote", side_effect=[80, 32]),
+            patch("research.persistence.objective_model_calls.lock_request_token_windows", return_value=()),
+        ):
+            self.assertIs(calls.invoke("paid-route", "plan", SimpleNamespace(output_allowance=200)), result)
+        settlements = [call.args[1] for call in cursor.execute.call_args_list
+                       if "UPDATE ar.objective_model_calls" in call.args[0]]
+        self.assertEqual([receipt[:4] for receipt in settlements], [(120, 35, 35, "provider")])
+        self.assertFalse(any("INSERT INTO ar.provider_route_suspensions" in call.args[0]
+                             for call in cursor.execute.call_args_list))
+
+    def test_public_reference_does_not_connect_to_a_private_resolution_or_redirect(self):
+        approved = frozenset({"public.example"})
+        with (
+            patch("research.knowledge.public_references.socket.getaddrinfo",
+                  return_value=[(None, None, None, None, ("127.0.0.1", 443))]),
+            patch("research.knowledge.public_references._PinnedConnection") as connection,
+        ):
+            evidence, errors = collect_public_references(
+                ["https://public.example/page", "https://elsewhere.example/page", "https://public.example/?token=probe"], approved)
+            self.assertEqual(len(errors), 3)
+            self.assertEqual(evidence, [])
+            connection.assert_not_called()
+        response = Mock(status=302)
+        response.headers.get_content_type.return_value = "text/html"
+        with (
+            patch("research.knowledge.public_references.socket.getaddrinfo",
+                  return_value=[(None, None, None, None, ("8.8.8.8", 443))]),
+            patch("research.knowledge.public_references._PinnedConnection") as connection,
+        ):
+            connection.return_value.__enter__.return_value.getresponse.return_value = response
+            evidence, errors = collect_public_references(["https://public.example/page"], approved)
+            self.assertEqual((len(evidence), len(errors)), (0, 1))
+            connection.assert_called_once()
+            response.read.assert_not_called()
+
+    def test_public_discovery_follows_only_relevant_same_host_links(self):
+        host = "public.example"
+        seed, link = f"https://{host}/guide", f"https://{host}/scheduling"
+        with patch("research.knowledge.public_references._fetch") as fetch:
+            fetch.side_effect = [
+                ("A guide to scheduling policies.", [("/scheduling", "Scheduling policy"), ("/unrelated", "Unrelated"),
+                                                    ("https://other.example/scheduling", "Scheduling elsewhere")]),
+                ("Focused evidence about scheduling.", []),
+            ]
+            evidence, unresolved = collect_public_references([seed], frozenset({host, "other.example"}), objective="Compare scheduling policies")
+        self.assertEqual([call.args[0] for call in fetch.call_args_list], [seed, link])
+        self.assertEqual([item["url"] for item in evidence], [seed, link])
+        self.assertEqual(unresolved, [])
+
+    def test_parallel_specialists_use_scoped_evidence_and_admit_one_gap_followup(self):
+        runtime = SimpleNamespace(plan_route_id="planner", model_profiles={"research": "search", "reasoning": "reason"},
+                                  specialist_route_by_logical_model={"search": "investigate", "reason": "explain"})
+        source = {"id": "project-source", "name": "Public design notes", "excerpt": "Stable ordering preserves the first appearance."}
+        workload = DecisionBenchmark.model_validate({
+            "baseline": {"feature": "priority", "minimum": 20, "at_or_above": True},
+            "cases": [{"features": {"priority": i}, "expected": i >= 2} for i in range(4)],
+        })
+        seen = []
+        barrier = Barrier(2, timeout=5)
+
+        def call(route, operation, request):
+            seen.append((route, operation))
+            payload = json.loads(request.structured_input)
+            self.assertNotIn("cases", payload["experiment"])
+            if route == "planner":
+                return ObjectiveProposal.model_validate({
+                    "title": "Compare scheduling policies", "interpretation": "Evaluate feasible ordering choices.",
+                    "questions": ["What does ordering preserve?"], "success_criteria": ["Document trade-offs"],
+                    "specialists": [
+                        {"role": "Ordering reviewer", "question": "Review stable ordering", "profile": "research"},
+                        {"role": "Scheduling reviewer", "question": "Review fair scheduling", "profile": "reasoning"},
+                    ],
+                })
+            role = payload["specialist"]["role"]
+            if role != "Follow-up reviewer":
+                barrier.wait()
+            self.assertEqual(payload["evidence"], [source])
+            return SpecialistResult.model_validate({
+                "approaches": [{"title": role, "hypothesis": "Preserve input order", "proposed_test": "Compare ordering",
+                                "decision_rule": {"feature": "priority", "minimum": 2 if role == "Follow-up reviewer" else 1,
+                                                  "at_or_above": True},
+                                "claims": [{"claim": "Order is stable", "evidence_id": "project-source",
+                                            "quote": ("Stable ordering preserves the first appearance." if role == "Follow-up reviewer"
+                                                      else "Fabricated sentence absent from the source.")}]}],
+                "open_questions": ["Can this scale?"],
+                "followup": {"role": "Follow-up reviewer", "question": "Verify the original quotation", "profile": "reasoning"},
+            })
+
+        receipt = conduct_objective_study(plan_id=uuid4(), plan={"objective": "Compare scheduling policies",
+            "decision_benchmark": workload.model_dump()},
+            runtime=runtime, call=call, gather=lambda *_: [source], alive=lambda: True)
+        self.assertEqual(len(seen), 4)
+        self.assertEqual({row[0] for row in seen}, {"planner", "investigate", "explain"})
+        self.assertEqual([row["matching_quotes"] for row in receipt["citation_audit"]], [0, 0, 1])
+        self.assertTrue(all(audit["experiment_executed"] for audit in receipt["citation_audit"]))
+        self.assertEqual([(item["experiment"]["baseline_correct"], item["experiment"]["candidate_correct"])
+                          for item in receipt["citation_audit"]], [(2, 3), (2, 3), (2, 4)])
+        self.assertEqual(receipt["adaptive_decision"]["role"], "Follow-up reviewer")
+
+    def test_measured_failure_creates_a_specialist_without_a_model_suggestion(self):
+        runtime = SimpleNamespace(plan_route_id="planner", model_profiles={"research": "search"},
+                                  specialist_route_by_logical_model={"search": "investigate"})
+        source = {"id": "notes", "excerpt": "Capacity is measured in whole units."}
+        seen = []
+
+        def call(route, operation, request):
+            payload = json.loads(request.structured_input)
+            self.assertFalse({"cases", "validation_cases", "holdout_cases"} & payload["experiment"].keys())
+            if route == "planner":
+                return ObjectiveProposal.model_validate({
+                    "title": "Capacity decisions", "interpretation": "Find a better cutoff.",
+                    "questions": ["Which cutoff fits?"], "success_criteria": ["Improve against the baseline."],
+                    "specialists": [{"role": "Capacity analyst", "question": "Propose a cutoff", "profile": "research"}],
+                })
+            role = payload["specialist"]["role"]
+            seen.append(role)
+            if role == "Experimental follow-up":
+                self.assertEqual(payload["earlier_audit"][0]["experiment"]["status"], "no_development_gain")
+            return SpecialistResult.model_validate({
+                "open_questions": [],
+                "approaches": [{"title": role, "hypothesis": "Improve accuracy", "proposed_test": "Count correct cases",
+                    "decision_rule": {"feature": "capacity", "minimum": 2 if len(seen) == 2 else 3, "at_or_above": True},
+                    "claims": [{"claim": "Integer capacity", "evidence_id": "notes", "quote": source["excerpt"]}]}],
+            })
+
+        receipt = conduct_objective_study(plan_id=uuid4(), plan={"objective": "Improve capacity decisions",
+            "decision_benchmark": {"baseline": {"feature": "capacity", "minimum": 3, "at_or_above": True},
+                "cases": [{"features": {"capacity": i}, "expected": i >= 2} for i in range(4)],
+                "validation_cases": [{"features": {"capacity": i}, "expected": i >= 2} for i in (-4, -3, 5, 6)],
+                "holdout_cases": [{"features": {"capacity": i}, "expected": i >= 2} for i in (-6, -5, 7, 8)]}},
+            runtime=runtime, call=call, gather=lambda *_: [source], alive=lambda: True)
+        self.assertEqual(seen, ["Capacity analyst", "Experimental follow-up"])
+        self.assertEqual([entry["experiment"]["candidate_correct"] for entry in receipt["citation_audit"]], [3, 4])
+        self.assertEqual(receipt["experiment_selection"]["selected_approach"], "Experimental follow-up")
+        self.assertEqual(receipt["experiment_selection"]["candidate_sha256"],
+                         receipt["citation_audit"][-1]["experiment"]["candidate_sha256"])
+        self.assertEqual(receipt["experiment_selection"]["status"], "no_qualifying_candidate")
+        self.assertEqual(receipt["experiment_selection"]["validation"]["status"], "no_development_gain")
+        self.assertNotIn("holdout", receipt["experiment_selection"])
+
+        seen.clear()
+        def partition(zone):
+            return [{"features": {"capacity": i, "zone": zone}, "expected": i >= 2} for i in range(4)]
+
+        confirmed = conduct_objective_study(plan_id=uuid4(), plan={"objective": "Improve capacity decisions",
+            "decision_benchmark": {"baseline": {"feature": "capacity", "minimum": 3, "at_or_above": True},
+                "cases": partition(1), "validation_cases": partition(2), "holdout_cases": partition(3)}},
+            runtime=runtime, call=call, gather=lambda *_: [source], alive=lambda: True)
+        selected = confirmed["experiment_selection"]
+        self.assertEqual(selected["status"], "confirmed_decision_improvement")
+        self.assertEqual(selected["holdout"]["candidate_correct"], 4)
+        self.assertEqual(len({selected["cohort_sha256"], selected["validation"]["cohort_sha256"],
+                              selected["holdout"]["cohort_sha256"]}), 3)
+
+    def test_runtime_uses_only_supported_model_placeholders_and_requires_a_value(self):
+        data = {"routes": [{"model": "${RECURSION_PLANNER_MODEL}"}]}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "model.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Set RECURSION_PLANNER_MODEL"):
+                load_model_runtime_config(path, environ={})
+            with self.assertRaisesRegex(ValueError, "invalid model runtime config fields"):
+                load_model_runtime_config(path, environ={"RECURSION_PLANNER_MODEL": "example/approved"})

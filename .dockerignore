@@ -23,6 +23,7 @@
 !workers/evaluation/
 !workers/evaluation/main.py
 !workers/evaluation/import_private.py
+!workers/evaluation/score_private.py
 !workers/research/
 !workers/research/main.py
 !workers/research/requirements.txt
@@ -31,6 +32,7 @@
 !workers/api/requirements.txt
 !workers/campaigns/
 !workers/campaigns/main.py
+!workers/campaigns/publish_report.py
 !workers/campaigns/requirements.txt
 !workers/knowledge/
 !workers/knowledge/main.py
@@ -38,3 +40,7 @@
 !benchmarks/synthetic/
 !benchmarks/synthetic/recursion_benchmarks/
 !benchmarks/synthetic/recursion_benchmarks/smoke_fixture.json
+!benchmarks/synthetic/recursion_benchmarks/repository_inventory.py
+!benchmarks/synthetic/recursion_benchmarks/repository_flags.py
+!benchmarks/synthetic/recursion_benchmarks/repository_flags_cases.py
+!benchmarks/synthetic/recursion_benchmarks/repository_confirmation_cases.py

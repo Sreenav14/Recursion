@@ -15,7 +15,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import UUID, uuid4
 
 from fastapi.testclient import TestClient
@@ -38,6 +38,7 @@ from research.experiments.opensearch import OpenSearchError, OpenSearchOperator
 from research.knowledge.embeddings import LiteLLMEmbedder
 from research.knowledge.opensearch import OpenSearchKnowledgeIndex
 from research.knowledge.embeddings import EmbeddingError
+from research.kernel.research_contracts import GlobalResearchSearchHit, ResearchSearchHit, ResearchSearchResults
 
 SECRET = "test-secret"
 ISSUER = "https://idp.local/realms/recursion"
@@ -178,6 +179,48 @@ class TestDurableKnowledge(unittest.TestCase):
         self.assertEqual(client.get(status_url, headers=headers).json(), result.json())
         self.assertEqual(client.get(status_url, headers=_headers("outsider", (workspace,))).status_code, 404)
         self.assertEqual(client.get(base + "/dataset-imports", headers=headers).json(), [result.json()])
+
+    def test_numeric_dataset_upload_is_scoped_and_fails_closed(self):
+        workspace, project, dataset, operation = (uuid4() for _ in range(4))
+        path = f"/api/v1/workspaces/{workspace}/projects/{project}/datasets/development-inputs"
+        catalog = Mock(spec=PostgresReportCatalog)
+        catalog.content = Mock(spec=PostgresContentCatalog)
+        catalog.project.side_effect = lambda scope, who: (
+            ProjectView(id=project, workspace_id=workspace, name="Durable", durable=True)
+            if (scope.workspace_id, scope.project_id, who.subject) == (workspace, project, "alice") else None
+        )
+        queued = DatasetImportView(id=operation, dataset_id=dataset, name="Forecast", status="queued")
+        catalog.content.queue_development_inputs.return_value = queued
+        catalog.content.numeric_import_ready.return_value = True
+        client = TestClient(create_app(Hs256Verifier(SECRET, ISSUER, AUDIENCE), report_catalog=catalog))
+        content = json.dumps({
+            "source": {"origin": "synthetic", "reference": "test rows", "license": "CC0-1.0",
+                       "source_sha256": "a"*64},
+            "feature_schema": {"items": "candidate identifiers"},
+            "features": [{"items": ["item-a", "item-b"]}],
+            "development_cases": [{"sample_id":"test", "candidate_ids":["item-a","item-b"],
+                                   "target":{"item-b":1}}],
+        }).encode()
+        data = {"name": "Forecast"}
+        headers = {**_headers(), "Idempotency-Key": "forecast-1"}
+        files = {"file": ("forecast.json", content)}
+        with patch.dict("os.environ", {"RECURSION_ENABLE_NUMERIC_IMPORT": "0"}):
+            self.assertIs(client.get(path, headers=headers).json(), False)
+            self.assertEqual(client.post(path, headers=headers, data=data, files=files).status_code, 409)
+        with patch.dict("os.environ", {"RECURSION_ENABLE_NUMERIC_IMPORT": "1"}):
+            self.assertIs(client.get(path, headers=headers).json(), True)
+            self.assertEqual(client.post(path, headers=_headers("outsider"), data=data, files=files).status_code, 404)
+            self.assertEqual(client.post(path, headers=headers, data=data,
+                                         files={"file": ("bad.json", b"[]")}).status_code, 422)
+            result = client.post(path, headers=headers, data=data, files=files)
+            self.assertEqual(result.status_code, 202, result.text)
+        self.assertEqual(result.json(), queued.model_dump(mode="json"))
+        args, kwargs = catalog.content.queue_development_inputs.call_args
+        self.assertEqual((args[0].workspace_id, args[0].project_id, args[1].subject, args[2]),
+                         (workspace, project, "alice", "forecast-1"))
+        self.assertEqual(kwargs["spec"]["source_sha256"], sha256_hex(content))
+        self.assertEqual(kwargs["content"], content)
+        catalog.content.queue_development_inputs.assert_called_once()
 
     def test_durable_project_upload_and_freeze_use_existing_browser_routes(self):
         workspace, project, source, version, corpus = (uuid4() for _ in range(5))
@@ -371,6 +414,22 @@ class TestDurableKnowledge(unittest.TestCase):
 
 
 class TestPublishedCampaignRoutes(ApiTestCase):
+    def test_workspace_removal_and_restore_are_scoped_and_require_authentication(self):
+        catalog = Mock(spec=PostgresReportCatalog)
+        workspace = WorkspaceView(id=uuid4(), name="Research", durable=True)
+        catalog.workspace_lifecycle.side_effect = lambda ws, who, action: ws == workspace.id and who.subject == "alice"
+        catalog.workspaces.return_value = [(workspace, "owner")]
+        client = TestClient(create_app(Hs256Verifier(SECRET, ISSUER, AUDIENCE), report_catalog=catalog))
+        path = f"/api/v1/workspaces/{workspace.id}/lifecycle"
+        self.assertEqual(client.patch(path, json={"action": "remove"}).status_code, 401)
+        self.assertEqual(client.patch(path, headers=_headers("bob", [workspace.id]), json={"action": "remove"}).status_code, 404)
+        self.assertEqual(client.patch(path, headers=self.headers, json={"action": "purge"}).status_code, 422)
+        self.assertEqual(client.patch(path, headers=self.headers, json={"action": "remove"}).status_code, 204)
+        removed = client.get("/api/v1/workspaces?removed=true", headers=self.headers)
+        self.assertEqual(removed.json()["items"], [workspace.model_dump(mode="json")])
+        self.assertTrue(catalog.workspaces.call_args.kwargs["removed"])
+        self.assertEqual(client.patch(path, headers=self.headers, json={"action": "restore"}).status_code, 204)
+
     def test_workspace_discovery_and_creation_use_durable_membership(self):
         catalog = Mock(spec=PostgresReportCatalog)
         workspace_id, project_id = uuid4(), uuid4()
@@ -1332,6 +1391,77 @@ class TestSourcesAndArtifacts(ApiTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual([p["id"] for p in response.json()["items"]], [self.pr_id])
         self.assertIsNone(response.json()["next_cursor"])
+
+
+class TestResearchSearch(unittest.TestCase):
+    def test_search_returns_only_scoped_summaries_and_requires_authentication(self):
+        catalog = Mock(spec=PostgresReportCatalog)
+        workspace_id, project_id, plan_id = uuid4(), uuid4(), uuid4()
+        catalog.search_research.return_value = ResearchSearchResults(
+            items=[ResearchSearchHit(id=plan_id, project_id=project_id, project_name="Capacity",
+                                     objective="Measure throughput", revision=2)],
+            has_more=False,
+        )
+        client = TestClient(create_app(Hs256Verifier(SECRET, ISSUER, AUDIENCE), report_catalog=catalog))
+        route = f"/api/v1/workspaces/{workspace_id}/research/search"
+        self.assertEqual(client.get(route, params={"q": "throughput"}).status_code, 401)
+        catalog.search_research.assert_not_called()
+        response = client.get(route, headers=_headers(), params={"q": " throughput ", "limit": 3})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {"items": [{"id": str(plan_id), "project_id": str(project_id),
+            "project_name": "Capacity", "objective": "Measure throughput", "revision": 2}], "has_more": False})
+        call = catalog.search_research.call_args.args
+        self.assertEqual((call[0], call[1].subject, call[2], call[3]), (workspace_id, "alice", "throughput", 3))
+        catalog.search_research.return_value = None
+        self.assertEqual(client.get(route, headers=_headers("bob"), params={"q": "throughput"}).status_code, 404)
+        self.assertEqual(client.get(route, headers=_headers(), params={"q": "  "}).status_code, 422)
+
+    def test_catalog_uses_workspace_authorization_and_limits_literal_matches(self):
+        from contextlib import nullcontext
+        catalog = PostgresReportCatalog(Mock())
+        cursor = Mock()
+        workspace, actor = uuid4(), uuid4()
+        caller = Mock()
+        catalog._authorized = Mock(return_value=nullcontext((cursor, actor)))
+        now = datetime.now(timezone.utc)
+        cursor.fetchall.return_value = [(uuid4(), uuid4(), "One", "Test 50%_done", 1, now),
+                                        (uuid4(), uuid4(), "Two", "50%_done", 3, now)]
+        results = catalog.search_research(workspace, caller, "50%_", 1)
+        catalog._authorized.assert_called_once_with(workspace, caller)
+        sql, params = cursor.execute.call_args.args
+        self.assertIn("i.workspace_id = %s", sql)
+        self.assertIn("strpos", sql)
+        self.assertEqual(params, (workspace, "50%_", "50%_", 2))
+        self.assertTrue(results.has_more)
+        self.assertEqual([result.project_name for result in results.items], ["One"])
+        cursor.reset_mock()
+        catalog._authorized.return_value = nullcontext(None)
+        self.assertIsNone(catalog.search_research(workspace, caller, "50%_", 1))
+        cursor.execute.assert_not_called()
+
+    def test_global_search_ranks_authorized_results_and_skips_revoked_workspaces(self):
+        catalog = PostgresReportCatalog(Mock())
+        scope_a, scope_b, revoked = [WorkspaceView(id=uuid4(), name=name, durable=True)
+                                     for name in ("First", "Second", "Revoked")]
+        catalog.workspaces = Mock(return_value=[(scope_a, "viewer"), (scope_b, "owner"), (revoked, "viewer")])
+        first, second = [ResearchSearchHit(id=uuid4(), project_id=uuid4(), project_name=name, objective="Query", revision=1)
+                         for name in ("One", "Two")]
+        old = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        new = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        catalog._research_search_rows = Mock(side_effect=[[(old, first)], [(new, second)], None])
+        client = TestClient(create_app(Hs256Verifier(SECRET, ISSUER, AUDIENCE), report_catalog=catalog))
+        route = "/api/v1/research/search"
+        self.assertEqual(client.get(route, params={"q": "query"}).status_code, 401)
+        self.assertEqual(client.get(route, headers=_headers(), params={"q": " "}).status_code, 422)
+        result = client.get(route, headers=_headers(), params={"q": "query", "limit": 1})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json(), {"has_more": True, "items": [
+            GlobalResearchSearchHit(**second.model_dump(), workspace_id=scope_b.id,
+                                    workspace_name=scope_b.name).model_dump(mode="json"),
+        ]})
+        calls = catalog._research_search_rows.call_args_list
+        self.assertEqual([(call.args[0], call.args[1].subject, call.args[2:]) for call in calls],
+                         [(workspace.id, "alice", ("query", 2)) for workspace in (scope_a, scope_b, revoked)])
 
 
 class TestOpenApiSnapshot(unittest.TestCase):

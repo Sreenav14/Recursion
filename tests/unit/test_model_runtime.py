@@ -19,13 +19,14 @@ from research.agents.contracts import (
 )
 from research.cli import main as cli_main
 from research.intelligence.gateway import (
-    OperationUncertainError, PolicyDeniedError, ProviderDispatchError, QuotaExhausted,
+    GatewayRequest, OperationUncertainError, PolicyDeniedError, ProviderDispatchError, QuotaExhausted,
     RouteIneligibleError, UnexpectedChargeError,
 )
 from research.intelligence.litellm_adapter import LiteLLMRateLimitError
 from research.intelligence.model_runtime import (
     ModelRuntimeConfig, build_model_runtime, load_model_runtime_config,
 )
+from research.orchestration.objective_research import ObjectiveProposal
 
 NOW = datetime(2026, 1, 15, tzinfo=timezone.utc)
 KEY_ENV = "RECURSION_TEST_API_KEY"
@@ -234,6 +235,26 @@ class ConfigValidationTests(unittest.TestCase):
 
 
 class CallableTests(unittest.TestCase):
+    def test_objective_plan_passes_the_typed_contract_and_replays_through_litellm(self):
+        reply = {"title": "Scheduling study", "interpretation": "Compare policies for fair scheduling.",
+                 "questions": ["Which policy avoids starvation?"], "success_criteria": ["Measure wait time"],
+                 "specialists": [{"role": "Scheduling researcher", "question": "Compare fairness", "profile": "research"}]}
+        completion = mock.Mock(side_effect=lambda **kwargs: SimpleNamespace(
+            model=kwargs["model"], choices=[SimpleNamespace(message=SimpleNamespace(content=json.dumps(reply)))],
+            usage=SimpleNamespace(prompt_tokens=100, completion_tokens=50)))
+        runtime = build(completion)
+        request = GatewayRequest(kind="plan", structured_input='{"objective":"Compare scheduling policies"}',
+                                 structured_contract=ObjectiveProposal, max_output_tokens=512)
+        result = runtime.gateway.invoke(PLAN_ROUTE, request, scope=scope(), operation_key="objective-plan")
+        replay = runtime.gateway.invoke(PLAN_ROUTE, request, scope=scope(), operation_key="objective-plan")
+        self.assertEqual(result.result, ObjectiveProposal.model_validate(reply))
+        self.assertIs(replay, result)
+        self.assertEqual(result.cost_micros, 0)
+        completion.assert_called_once()
+        kwargs = completion.call_args.kwargs
+        self.assertIs(kwargs["response_format"], ObjectiveProposal)
+        self.assertEqual((kwargs["max_tokens"], kwargs["num_retries"], kwargs["fallbacks"]), (512, 0, []))
+
     def test_plan_callable_records_gateway_result(self):
         fake = FakeCompletion()
         runtime = build(fake)

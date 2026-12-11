@@ -1,17 +1,34 @@
-"""Serve the FastAPI BFF (M6) — the only published-port process.
-
-The verifier is the local HS256 implementation behind the API's
-TokenVerifier interface (see research.api.auth); a real OIDC provider
-(Keycloak per the V1 plan) replaces it at the M6 integration gate.
-Issuer/audience defaults match the API package's local-development
-values. The JWT secret has no default: without it the process refuses
-to start rather than serve with an unverifiable or empty secret.
-"""
+"""Serve the FastAPI BFF (M6) or scoped API worker loops."""
 
 import argparse
+from contextlib import nullcontext
 import logging
 import os
-from uuid import uuid4
+from uuid import UUID, uuid4
+
+
+def _poll_knowledge_projects(stop, scopes, process_project, *, shared: bool) -> None:
+    """Poll one bounded work unit per project; never busy-loop across a shared workspace."""
+    while not stop.is_set():
+        worked = False
+        try:
+            for scope in scopes():
+                if stop.is_set():
+                    return
+                try:
+                    worked = process_project(scope) or worked
+                except Exception as error:
+                    if not shared:
+                        raise
+                    logging.warning("Knowledge project %s needs recovery (%s).",
+                                    scope.project_id, type(error).__name__)
+        except Exception as error:
+            if not shared:
+                raise
+            logging.warning("Knowledge worker scope discovery needs recovery (%s).",
+                            type(error).__name__)
+        if shared or not worked:
+            stop.wait(2)
 
 
 def main() -> None:
@@ -20,120 +37,378 @@ def main() -> None:
     mode.add_argument("--knowledge-worker", action="store_true")
     mode.add_argument("--reconcile-embedding", metavar="OPERATION_SHA256")
     mode.add_argument("--research-worker", action="store_true")
+    mode.add_argument("--repository-fixture-worker", action="store_true")
     mode.add_argument("--reconcile-research", metavar="OPERATION_KEY")
     parser.add_argument("--workspace-id")
     parser.add_argument("--project-id")
+    parser.add_argument("--shared-projects", action="store_true", help="Serve active projects in the assigned workspace")
     parser.add_argument("--campaign-id")
     parser.add_argument("--confirmed-tokens", type=int)
     parser.add_argument("--confirmed-cost-micros", type=int)
     args = parser.parse_args()
     knowledge_mode = args.knowledge_worker or args.reconcile_embedding is not None
     research_mode = args.research_worker or args.reconcile_research is not None
-    worker_mode = knowledge_mode or research_mode
-    if worker_mode and not (args.workspace_id and args.project_id):
+    fixture_mode = args.repository_fixture_worker
+    worker_mode = knowledge_mode or research_mode or fixture_mode
+    if args.shared_projects and (
+        not (fixture_mode or args.knowledge_worker) or not args.workspace_id or args.project_id
+    ):
+        parser.error("Shared project discovery requires the repository research or knowledge worker "
+                     "and a workspace ID only.")
+    if worker_mode and not (args.workspace_id and (args.project_id or args.shared_projects)):
         parser.error("Supply the workspace and project IDs for scoped workers and reconciliation.")
-    from research.api.runtime_mode import ApiMode, validate_api_environment
 
-    if worker_mode:
-        environment = os.environ
-    else:
+    from research.api.bootstrap import (
+        build_configured_application,
+        build_role_connector,
+        build_s3_client,
+        build_scoped_connector,
+    )
+    from research.development.primary_profile import (
+        DATABASE, REGULAR_NEW_PROJECTS_SINCE, regular_knowledge_workspace,
+    )
+    from research.api.runtime_mode import ApiMode, validate_api_environment
+    from research.api.settings import load_settings
+
+    if not worker_mode:
         try:
             api_mode = validate_api_environment(os.environ)
         except ValueError as error:
             parser.error(str(error))
-        environment = os.environ if api_mode is ApiMode.DURABLE else {}
-    verifier_key = os.environ.get("RECURSION_API_JWT_SECRET", "")
-    issuer = os.environ.get("RECURSION_API_JWT_ISSUER", "https://idp.local/realms/recursion")
-    audience = os.environ.get("RECURSION_API_JWT_AUDIENCE", "recursion-api")
+        import uvicorn
 
-    import uvicorn
+        settings = load_settings(os.environ if api_mode is ApiMode.DURABLE else {
+            **os.environ,
+            "RECURSION_API_MODE": ApiMode.DEMO.value,
+        }, use_dotenv=False)
+        try:
+            app = build_configured_application(settings, env=os.environ)
+        except (KeyError, ValueError) as error:
+            parser.error(str(error))
+        uvicorn.run(app, host=settings.api_host, port=settings.api_port)
+        return
 
-    from research.api import Hs256Verifier, Store, create_app
-    from research.campaigns import CampaignService
-    from research.experiments.candidate import OpenSearchCandidateRanker
+    fresh_knowledge_workspace = regular_knowledge_workspace(os.environ)
+    if fresh_knowledge_workspace is not None:
+        from psycopg.conninfo import conninfo_to_dict
+        from research.evaluation.registered_decision_contract import LAB_WORKSPACE_ID
+
+        fresh_dsn = os.environ.get(
+            "RECURSION_KNOWLEDGE_DSN" if knowledge_mode else "RECURSION_API_REPORT_CATALOG_DSN", ""
+        )
+        target = conninfo_to_dict(fresh_dsn)
+        if (not args.shared_projects or str(args.workspace_id) != LAB_WORKSPACE_ID
+                or target.get("host") != "127.0.0.1" or target.get("dbname") != DATABASE
+                or target.get("port") in (None, "15432", "25432")):
+            parser.error("Promoted knowledge requires the canonical shared worker and primary database.")
+
+    if fixture_mode:
+        environment = {"RECURSION_API_REPORT_CATALOG_DSN": os.environ.get("RECURSION_API_REPORT_CATALOG_DSN", "")}
+        if os.environ.get("RECURSION_ENABLE_QUEUED_REPOSITORY_INTAKE") == "1":
+            if not (intake_endpoint := os.environ.get("RECURSION_API_S3_ENDPOINT")):
+                parser.error("Configure RECURSION_API_S3_ENDPOINT for background repository intake.")
+            environment["RECURSION_API_S3_ENDPOINT"] = intake_endpoint
+    else:
+        environment = os.environ
+
+    from research.api import Store
     from research.experiments.local_word_vectors import load_local_word_vectors
     from research.experiments.opensearch import OpenSearchOperator
 
     store = Store()
     if endpoint := environment.get("RECURSION_API_S3_ENDPOINT"):
-        from boto3 import client
-        from botocore.config import Config
-
         from research.api.object_storage import MinioObjectStorage
 
         access_key = os.environ.get("RECURSION_API_S3_ACCESS_KEY", "")
         secret_key = os.environ.get("RECURSION_API_S3_SECRET_KEY", "")
         if not access_key or not secret_key:
             raise SystemExit("Configure the scoped RECURSION_API_S3_ACCESS_KEY and RECURSION_API_S3_SECRET_KEY.")
-        s3 = client(
-            "s3", endpoint_url=endpoint, region_name="us-east-1",
-            aws_access_key_id=access_key, aws_secret_access_key=secret_key,
-            config=Config(signature_version="s3v4", s3={"addressing_style": "path"},
-                          connect_timeout=5, read_timeout=10),
-        )
-        store = Store(objects=MinioObjectStorage(s3))
-    ranker = None
-    if search_url := environment.get("RECURSION_API_OPENSEARCH_URL"):
-        ranker = OpenSearchCandidateRanker(OpenSearchOperator(
-            search_url, os.environ.get("RECURSION_API_OPENSEARCH_USERNAME", ""),
-            os.environ.get("RECURSION_API_OPENSEARCH_PASSWORD", ""),
-            ca_file=os.environ.get("RECURSION_API_OPENSEARCH_CA_FILE") or None))
-    model_runtime = None
-    report_catalog = None
-    local_vectors = load_local_word_vectors(environment) if not research_mode else None
-    dsn_name = ("RECURSION_RESEARCH_DSN" if research_mode else
-                "RECURSION_KNOWLEDGE_DSN" if knowledge_mode else "RECURSION_API_REPORT_CATALOG_DSN")
-    if report_dsn := environment.get(dsn_name, "").strip():
-        if not endpoint and not research_mode:
-            raise SystemExit("Configure the API MinIO endpoint to serve persisted report downloads.")
-        import psycopg
+        store = Store(objects=MinioObjectStorage(build_s3_client(endpoint, access_key, secret_key)))
 
+    local_vectors = load_local_word_vectors(environment) if not research_mode and not fixture_mode else None
+    dsn_name = (
+        "RECURSION_RESEARCH_DSN"
+        if research_mode
+        else "RECURSION_KNOWLEDGE_DSN"
+        if knowledge_mode
+        else "RECURSION_API_REPORT_CATALOG_DSN"
+    )
+    report_catalog = None
+    connect_reports = None
+    if report_dsn := environment.get(dsn_name, "").strip():
+        if not endpoint and not research_mode and not fixture_mode:
+            raise SystemExit("Configure the API MinIO endpoint to serve persisted report downloads.")
         from research.api.durable_reports import PostgresReportCatalog
 
-        def connect_reports():
-            connection = psycopg.connect(report_dsn, autocommit=True, connect_timeout=5)
-            try:
-                if connection.execute("""
-                    SELECT rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication
-                    FROM pg_roles WHERE rolname = session_user
-                """).fetchone() != (False,):
-                    raise PermissionError("Use a dedicated report catalog login.")
-            except BaseException:
-                connection.close()
-                raise
-            return connection
-
-        report_catalog = PostgresReportCatalog(connect_reports,
-                                                semantic_profile=local_vectors.profile_id if local_vectors else None)
-
-    def connect_as(role):
-        connection = connect_reports()
-        try:
-            connection.execute("SET ROLE ar_research" if role == "research" else "SET ROLE ar_control")
-        except BaseException:
-            connection.close()
-            raise
-        return connection
+        connect_reports = build_scoped_connector(report_dsn)
+        report_catalog = PostgresReportCatalog(
+            connect_reports,
+            semantic_profile=local_vectors.profile_id if local_vectors else None,
+        )
 
     def connect_control():
-        return connect_as("control")
+        if connect_reports is None:
+            raise RuntimeError("PostgreSQL catalog is not configured.")
+        return build_role_connector(connect_reports, "control")()
 
     def connect_tasks():
-        return connect_as("research")
+        if connect_reports is None:
+            raise RuntimeError("PostgreSQL catalog is not configured.")
+        return build_role_connector(connect_reports, "research")()
 
+    if fixture_mode:
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from research.kernel import Scope
+        from research.persistence.experiment_slot import experiment_slot
+        from research.persistence.repository_uploads import work_repository_intake
+        from research.persistence.research_runs import FIXTURE_LANES, PostgresResearchRuns, run_fixture_job
+        from research.persistence.research_worker_scopes import active_project_scopes
+        from research.persistence.restricted_execution import RestrictedExecutions
+        from research.persistence.research_notifications import poll_research_notifications_once
+        from research.persistence.jobs import PostgresJobs
+        from research.persistence.worker_health import WorkerHealth, worker_stop_event
+
+        if report_catalog is None:
+            parser.error("Configure the scoped repository fixture database login.")
+        from research.development.python_commissioning import active_commissioned_python_scopes, commissioned_python_scopes
+
+        fixed_scope = None if args.shared_projects else Scope.parse(args.workspace_id, args.project_id)
+        workspace_id = UUID(args.workspace_id)
+        # Validate configured authority at startup without discovering or provisioning a project.
+        commissioned_python_scopes(os.environ, dsn=report_dsn)
+        public_hosts = frozenset(item.strip().lower() for item in os.environ.get(
+            "RECURSION_OBJECTIVE_PUBLIC_HOSTS", "").split(",") if item.strip())
+        objective_runtime = knowledge_index = None
+        runtime_path = os.environ.get("RECURSION_API_MODEL_RUNTIME_CONFIG", "").strip()
+        from research.api.settings import local_objective_models_enabled, merge_environment
+
+        runtime_env = merge_environment()
+        local_models = local_objective_models_enabled(runtime_env, report_dsn)
+        if local_models or (os.environ.get("RECURSION_MODEL_MODE") == "litellm" and runtime_path):
+            from research.intelligence.model_runtime import build_local_objective_runtime, build_model_runtime, load_model_runtime_config
+            from research.intelligence.postgres_quota import PostgresQuotaWindows
+            from research.knowledge.opensearch import OpenSearchKnowledgeIndex
+
+            if local_models:
+                objective_runtime = build_local_objective_runtime(runtime_env)
+            else:
+                config = load_model_runtime_config(runtime_path, environ=runtime_env)
+                objective_runtime = build_model_runtime(config, environ=runtime_env,
+                                                        quota_windows=PostgresQuotaWindows(connect_control))
+            objective_runtime.validate_provider()
+            if search_url := os.environ.get("RECURSION_KNOWLEDGE_OPENSEARCH_URL"):
+                knowledge_index = OpenSearchKnowledgeIndex(OpenSearchOperator(search_url,
+                    os.environ["RECURSION_KNOWLEDGE_OPENSEARCH_USERNAME"],
+                    os.environ["RECURSION_KNOWLEDGE_OPENSEARCH_PASSWORD"],
+                    ca_file=os.environ.get("RECURSION_KNOWLEDGE_OPENSEARCH_CA_FILE") or None),
+                    fresh_knowledge_workspace=fresh_knowledge_workspace)
+        stop = worker_stop_event()
+        owner = f"repository-fixture:{uuid4()}"
+        wakeup = Event()
+        checkpoint_dsn = os.environ.get("RECURSION_RESEARCH_CHECKPOINT_DSN", "").strip()
+        if checkpoint_dsn and objective_runtime is not None:
+            from research.orchestration.checkpoints import postgres_checkpointer
+
+            try:
+                with postgres_checkpointer(checkpoint_dsn):
+                    pass
+            except Exception as error:
+                parser.error(f"The configured research checkpoint store is unavailable ({type(error).__name__}).")
+        kafka_config = None
+        if args.shared_projects:
+            from research.api.settings import repo_root
+            from research.persistence.research_kafka import KafkaSettings
+
+            try:
+                kafka_config = KafkaSettings.from_environment(os.environ, root=repo_root())
+            except ValueError as error:
+                parser.error(str(error))
+        regular_workspace = None
+        if args.shared_projects and os.environ.get("RECURSION_ENABLE_PROMOTED_REGULAR_RESEARCH") == "1":
+            from psycopg.conninfo import conninfo_to_dict
+            from research.development.primary_profile import DATABASE, REGULAR_NEW_PROJECTS_SINCE, REGULAR_WORKSPACE
+            from research.evaluation.registered_decision_contract import LAB_WORKSPACE_ID
+
+            target = conninfo_to_dict(report_dsn)
+            if (str(workspace_id) == LAB_WORKSPACE_ID and target.get("host") == "127.0.0.1"
+                    and target.get("dbname") == DATABASE):
+                regular_workspace = UUID(REGULAR_WORKSPACE)
+
+        def scopes():
+            if fixed_scope:
+                yield fixed_scope
+                return
+            yield from active_project_scopes(connect_control, workspace_id)
+            if regular_workspace is not None:
+                yield from active_project_scopes(
+                    connect_control, regular_workspace, created_since=REGULAR_NEW_PROJECTS_SINCE,
+                )
+
+        from research.development.scoped_lab_python import manifest_store_resolver
+        from research.persistence.execution_manifest_publisher import (
+            build_candidate_manifest_control_registrar, register_next_published_candidate,
+        )
+
+        manifest_registrar = build_candidate_manifest_control_registrar(
+            control_connect=connect_control,
+            resolve_manifest_reader=manifest_store_resolver(os.environ, role="manifest-reader"),
+        )
+
+        automatic_runs = PostgresResearchRuns(
+            None, connect_control, initiation_outbox=(
+                os.environ.get("RECURSION_RESEARCH_INITIATION_OUTBOX") == "1"
+                or os.environ.get("KAFKA_ENABLED", "").strip().lower() in ("1", "true")
+            ),
+        )
+        from research.intelligence.model_runtime import automatic_python_model_pin
+
+        local_model_pin = automatic_python_model_pin(objective_runtime)
+        local_authorization_pin = local_model_pin
+        if local_model_pin is None:
+            local_authorization_pin = automatic_python_model_pin(objective_runtime, accept_metered_usage=True)
+            if local_authorization_pin is not None:
+                from research.kernel import fingerprint
+
+                local_model_pin = fingerprint(objective_runtime.config.model_dump(mode="json"))
+
+        def poll(lane):
+            while not stop.is_set():
+                try:
+                    worked = False
+                    python_scopes = (active_commissioned_python_scopes(connect_control, os.environ, dsn=report_dsn)
+                                     if lane == "restricted_admission" else frozenset())
+                    for scope in scopes():
+                        if stop.is_set():
+                            return
+                        try:
+                            if scope.workspace_id != workspace_id and lane == "restricted_admission" and scope not in python_scopes:
+                                continue
+                            if lane == "health":
+                                transaction = PostgresJobs(connect_control, scope)._transaction
+                                WorkerHealth(transaction, scope, "objective_review").record("ready")
+                                if objective_runtime is not None:
+                                    WorkerHealth(transaction, scope, "objective_model").record("ready")
+                            elif lane == "experiment":
+                                with connect_control() as connection, experiment_slot(connection) as acquired:
+                                    if acquired:
+                                        worked = run_fixture_job(connect_control, scope, owner, lane) or worked
+                            elif lane == "restricted_admission":
+                                from research.evaluation.registered_decision_contract import LAB_WORKSPACE_ID
+
+                                phase1_python = scope in python_scopes
+                                lab_restricted = str(scope.workspace_id) == LAB_WORKSPACE_ID
+                                if phase1_python:
+                                    worked = register_next_published_candidate(
+                                        connect_control, scope, manifest_registrar,
+                                    ) or worked
+                                with PostgresJobs(connect_control, scope)._transaction() as cursor:
+                                    if phase1_python and local_model_pin is not None:
+                                        worked = automatic_runs.resume_authorized_python(
+                                            cursor, scope, model_runtime_sha256=local_model_pin,
+                                            authorization_sha256=local_authorization_pin,
+                                        ) or worked
+                                    restricted = RestrictedExecutions(connect_control)
+                                    admitted = restricted.admit_next_automatic(cursor, scope) if lab_restricted else None
+                                    if admitted is None and lab_restricted:
+                                        admitted = restricted.admit_next_successor(cursor, scope)
+                                    if admitted is None and phase1_python:
+                                        from research.persistence.object_result_transport import ObjectResearchExecutions
+                                        admitted = True if ObjectResearchExecutions(connect_control).admit_next_approved(cursor, scope) else None
+                                    worked = admitted is not None or worked
+                                if phase1_python and admitted is None:
+                                    from research.persistence.object_model_feedback import admit_next_successor
+                                    worked = admit_next_successor(connect_control, scope) or worked
+                                if checkpoint_dsn and admitted is None:
+                                    from research.orchestration.checkpoints import postgres_checkpointer
+                                    from research.persistence.restricted_feedback import work_restricted_feedback
+                                    from research.persistence.restricted_final_feedback import work_restricted_final_feedback
+
+                                    if lab_restricted:
+                                        with PostgresJobs(connect_control, scope)._transaction() as cursor:
+                                            worked = work_restricted_feedback(
+                                                cursor, scope, lambda: postgres_checkpointer(checkpoint_dsn),
+                                            ) or worked
+                                        with PostgresJobs(connect_control, scope)._transaction() as cursor:
+                                            worked = work_restricted_final_feedback(
+                                                cursor, scope, lambda: postgres_checkpointer(checkpoint_dsn),
+                                            ) or worked
+                                    if phase1_python and objective_runtime is not None:
+                                        from research.persistence.object_model_feedback import work_object_model_feedback
+                                        worked = work_object_model_feedback(
+                                            connect_control, scope, owner, lambda: postgres_checkpointer(checkpoint_dsn),
+                                            objective_runtime=objective_runtime, metered_enabled=False,
+                                        ) or worked
+                                    if lab_restricted and os.environ.get("RECURSION_ENABLE_REGISTERED_RESTRICTED_CONTRACTS") == "1":
+                                        from research.persistence.registered_model_feedback import work_registered_model_feedback
+                                        worked = work_registered_model_feedback(
+                                            connect_control, scope, owner, lambda: postgres_checkpointer(checkpoint_dsn),
+                                            objective_runtime=objective_runtime,
+                                            metered_enabled=os.environ.get("RECURSION_ENABLE_METERED_OBJECTIVE_RESEARCH") == "1",
+                                        ) or worked
+                            elif lane == "intake":
+                                worked = work_repository_intake(connect_control, scope, owner, store.objects) or worked
+                            else:
+                                worked = run_fixture_job(connect_control, scope, owner, lane,
+                                    objective_runtime=objective_runtime, knowledge_index=knowledge_index,
+                                    metered_enabled=os.environ.get("RECURSION_ENABLE_METERED_OBJECTIVE_RESEARCH") == "1",
+                                    public_hosts=public_hosts, checkpoint_dsn=checkpoint_dsn) or worked
+                        except Exception as error:
+                            logging.warning("Repository worker %s needs recovery for project %s (%s).",
+                                            lane, scope.project_id, type(error).__name__)
+                    if worked and not args.shared_projects:
+                        continue
+                except Exception as error:
+                    logging.warning("Repository worker scope discovery needs recovery (%s).", type(error).__name__)
+                if lane == "investigation" and kafka_config:
+                    wakeup.wait(2)
+                    wakeup.clear()
+                else:
+                    stop.wait(10 if lane == "health" else 2)
+
+        def poll_notifications(publish, receive):
+            while not stop.is_set():
+                try:
+                    if poll_research_notifications_once(connect_control, scopes, owner, publish, receive, stop):
+                        stop.wait(2)
+                except Exception as error:
+                    logging.warning("Research notification delivery needs recovery (%s).", type(error).__name__)
+                    stop.wait(2)
+
+        lanes = (*FIXTURE_LANES, "health", "restricted_admission", *(("intake",) if endpoint else ()))
+        transport = nullcontext()
+        if kafka_config:
+            from research.persistence.research_kafka import initiation_transport
+
+            transport = initiation_transport(
+                kafka_config, workspace_id, wakeup,
+                additional_workspaces=(regular_workspace,) if regular_workspace is not None else (),
+            )
+        with transport as notifications, ThreadPoolExecutor(max_workers=len(lanes) + bool(kafka_config)) as pool:
+            try:
+                for lane in lanes:
+                    pool.submit(poll, lane)
+                if notifications:
+                    pool.submit(poll_notifications, *notifications)
+                stop.wait()
+            except KeyboardInterrupt:
+                stop.set()
+        return
+
+    model_runtime = None
     runtime_config = environment.get("RECURSION_API_MODEL_RUNTIME_CONFIG", "").strip()
     if runtime_config and args.reconcile_research is None and not knowledge_mode:
         from research.intelligence.model_runtime import build_model_runtime, load_model_runtime_config
         from research.intelligence.postgres_quota import PostgresQuotaWindows
+        from research.api.settings import merge_environment
 
         quota = PostgresQuotaWindows(connect_control) if report_catalog is not None else None
-        model_config = load_model_runtime_config(runtime_config)
+        model_config = load_model_runtime_config(runtime_config, environ=merge_environment())
         if model_config.spend_mode != "free_only":
             parser.error("Local campaign model routes require free_only spend mode.")
-        model_runtime = build_model_runtime(model_config, quota_windows=quota)
-    if research_mode:
-        from uuid import UUID
+        model_runtime = build_model_runtime(model_config, quota_windows=quota, environ=merge_environment())
 
+    if research_mode:
         from research.kernel import Scope
         from research.persistence.research_calls import PostgresResearchCalls
 
@@ -142,19 +417,30 @@ def main() -> None:
         scope = Scope.parse(args.workspace_id, args.project_id)
 
         if args.reconcile_research is not None:
-            if (not args.campaign_id or not args.reconcile_research.startswith("research:")
-                    or args.confirmed_cost_micros is None or not 0 <= args.confirmed_cost_micros <= 10**12
-                    or args.confirmed_tokens is not None and not 0 <= args.confirmed_tokens <= 10**12):
+            if (
+                not args.campaign_id
+                or not args.reconcile_research.startswith("research:")
+                or args.confirmed_cost_micros is None
+                or not 0 <= args.confirmed_cost_micros <= 10**12
+                or args.confirmed_tokens is not None
+                and not 0 <= args.confirmed_tokens <= 10**12
+            ):
                 parser.error("Supply the campaign ID and the confirmed cost in USD micros.")
             calls = PostgresResearchCalls(connect_control, scope, UUID(args.campaign_id), model_runtime)
-            if not calls.settle(args.reconcile_research, args.confirmed_cost_micros, verified=True, uncertain_only=True,
-                                confirmed_tokens=args.confirmed_tokens):
+            if not calls.settle(
+                args.reconcile_research,
+                args.confirmed_cost_micros,
+                verified=True,
+                uncertain_only=True,
+                confirmed_tokens=args.confirmed_tokens,
+            ):
                 parser.error("Select an uncertain reservation and provide confirmed tokens for durable operations.")
             print("Research reservation reconciled.")
             return
         if model_runtime is None:
             parser.error("Configure the approved research model routes.")
         from research.orchestration.durable_draft import work_draft_research
+        from research.orchestration.checkpoints import postgres_checkpointer
         from research.persistence.jobs import PostgresJobs
         from research.persistence.worker_health import WorkerHealth, worker_stop_event
 
@@ -165,27 +451,37 @@ def main() -> None:
             password = environment.get("RECURSION_RESEARCH_OPENSEARCH_PASSWORD")
             if not password:
                 parser.error("Configure the project-scoped read-only OpenSearch identity for research.")
-            research_index = OpenSearchKnowledgeIndex(OpenSearchOperator(
-                research_search, "recursion_research", password,
-                ca_file=environment.get("RECURSION_RESEARCH_OPENSEARCH_CA_FILE") or None,
-            ))
+            research_index = OpenSearchKnowledgeIndex(
+                OpenSearchOperator(
+                    research_search,
+                    "recursion_research",
+                    password,
+                    ca_file=environment.get("RECURSION_RESEARCH_OPENSEARCH_CA_FILE") or None,
+                )
+            )
             research_index.check_ready()
         report_catalog.check_ready()
         health = WorkerHealth(PostgresJobs(connect_control, scope)._transaction, scope, "research")
         stop = worker_stop_event()
         failures = 0
+        checkpoint_dsn = environment.get("RECURSION_RESEARCH_CHECKPOINT_DSN", "").strip()
         try:
+            if checkpoint_dsn:
+                # Verify driver, connectivity and schema before advertising readiness.
+                with postgres_checkpointer(checkpoint_dsn):
+                    pass
             while not stop.is_set():
                 try:
-                    worked = work_draft_research(connect_control, connect_tasks, scope, model_runtime,
-                                                 knowledge_index=research_index)
+                    with (postgres_checkpointer(checkpoint_dsn) if checkpoint_dsn else nullcontext()) as saver:
+                        worked = work_draft_research(connect_control, connect_tasks, scope, model_runtime,
+                                                     knowledge_index=research_index, checkpointer=saver)
                     health.record("ready")
                 except Exception as error:
                     failures += 1
                     logging.warning("Draft research needs recovery (%s).", type(error).__name__)
                     if failures >= 5:
                         raise
-                    stop.wait(2 ** failures)
+                    stop.wait(2**failures)
                 else:
                     failures = 0
                     if not worked:
@@ -193,6 +489,7 @@ def main() -> None:
         except KeyboardInterrupt:
             pass
         return
+
     knowledge_index = None
     embedding_meter = None
     knowledge_url = environment.get("RECURSION_KNOWLEDGE_OPENSEARCH_URL", "").strip()
@@ -205,27 +502,36 @@ def main() -> None:
 
         embedder = local_vectors
         if hosted_embeddings or args.reconcile_embedding is not None:
-            from research.knowledge.embeddings import LiteLLMEmbedder
             from research.knowledge.embedding_usage import ApprovedEmbeddingRoute, EmbeddingLimits, PostgresEmbeddingMeter
+            from research.knowledge.embeddings import LiteLLMEmbedder
 
             if not embedding_model:
                 parser.error("Configure the exact hosted embedding model.")
             try:
-                approval = (None if args.reconcile_embedding is not None
-                            else ApprovedEmbeddingRoute.from_environment(environment))
+                approval = (
+                    None
+                    if args.reconcile_embedding is not None
+                    else ApprovedEmbeddingRoute.from_environment(environment)
+                )
                 limits = EmbeddingLimits.from_environment(environment)
             except (KeyError, ValueError):
                 parser.error("Configure the hosted embedding approval and limits.")
-            embedder = LiteLLMEmbedder(embedding_model, api_base=environment.get("RECURSION_EMBEDDING_API_BASE") or None,
-                                      api_key=environment.get("RECURSION_EMBEDDING_API_KEY") or None,
-                                      response_model=approval.response_model if approval else None)
+            embedder = LiteLLMEmbedder(
+                embedding_model,
+                api_base=environment.get("RECURSION_EMBEDDING_API_BASE") or None,
+                api_key=environment.get("RECURSION_EMBEDDING_API_KEY") or None,
+                response_model=approval.response_model if approval else None,
+            )
             embedding_meter = PostgresEmbeddingMeter(connect_control, embedder, limits, approval=approval)
         knowledge_index = OpenSearchKnowledgeIndex(
             OpenSearchOperator(
-                knowledge_url, os.environ.get("RECURSION_KNOWLEDGE_OPENSEARCH_USERNAME", ""),
+                knowledge_url,
+                os.environ.get("RECURSION_KNOWLEDGE_OPENSEARCH_USERNAME", ""),
                 os.environ.get("RECURSION_KNOWLEDGE_OPENSEARCH_PASSWORD", ""),
-                ca_file=os.environ.get("RECURSION_KNOWLEDGE_OPENSEARCH_CA_FILE") or None),
+                ca_file=os.environ.get("RECURSION_KNOWLEDGE_OPENSEARCH_CA_FILE") or None,
+            ),
             embedder,
+            fresh_knowledge_workspace=fresh_knowledge_workspace,
         )
 
     if knowledge_mode:
@@ -233,17 +539,25 @@ def main() -> None:
             parser.error("Configure OpenSearch and the scoped knowledge database login.")
         from research.kernel import Scope
         from research.knowledge.durable_findings import deliver_finding
+        from functools import lru_cache
         from research.knowledge.durable_worker import run_knowledge_job
         from research.persistence.jobs import PostgresJobs
+        from research.persistence.research_worker_scopes import active_project_scopes
         from research.persistence.worker_health import WorkerHealth, worker_stop_event
 
-        scope = Scope.parse(args.workspace_id, args.project_id)
+        fixed_scope = None if args.shared_projects else Scope.parse(args.workspace_id, args.project_id)
+        workspace_id = UUID(args.workspace_id)
         if args.reconcile_embedding is not None:
+            assert fixed_scope is not None  # Reconciliation never accepts shared discovery.
             key = args.reconcile_embedding
-            if (len(key) != 64 or any(char not in "0123456789abcdef" for char in key)
-                    or args.confirmed_tokens is None or args.confirmed_cost_micros is None):
+            if (
+                len(key) != 64
+                or any(char not in "0123456789abcdef" for char in key)
+                or args.confirmed_tokens is None
+                or args.confirmed_cost_micros is None
+            ):
                 parser.error("Supply the operation digest and confirmed token and cost values.")
-            if not embedding_meter.reconcile(scope, key, args.confirmed_tokens, args.confirmed_cost_micros):
+            if not embedding_meter.reconcile(fixed_scope, key, args.confirmed_tokens, args.confirmed_cost_micros):
                 parser.error("The selected operation is absent or already settled.")
             print("Embedding reservation reconciled.")
             return
@@ -256,35 +570,46 @@ def main() -> None:
             return store.objects.read(ObjectRef(*ref)).decode("utf-8")
 
         owner = f"knowledge:{uuid4()}"
-        health = WorkerHealth(PostgresJobs(connect_control, scope)._transaction, scope, "knowledge")
-        stop = worker_stop_event()
+
+        def scopes():
+            if fixed_scope is not None:
+                yield fixed_scope
+                return
+            yield from active_project_scopes(connect_control, workspace_id)
+            if fresh_knowledge_workspace is not None:
+                yield from active_project_scopes(
+                    connect_control, fresh_knowledge_workspace, created_since=REGULAR_NEW_PROJECTS_SINCE,
+                )
+
+        @lru_cache(maxsize=256)
+        def project_health(scope):
+            return WorkerHealth(PostgresJobs(connect_control, scope)._transaction, scope, "knowledge")
+
+        def process_project(scope):
+            if scope.workspace_id not in (workspace_id, fresh_knowledge_workspace):
+                raise PermissionError("Discovered knowledge project escaped its assigned workspace.")
+            health = project_health(scope)
+            indexed = delivered = False
+            degraded = False
+            try:
+                indexed = run_knowledge_job(
+                    connect_control, scope, owner, knowledge_index, report_catalog, read_text, embedding_meter
+                )
+            except Exception as error:
+                degraded = True
+                logging.warning("Knowledge job needs recovery (%s).", type(error).__name__)
+            try:
+                delivered = deliver_finding(connect_control, scope, knowledge_index)
+            except Exception as error:
+                degraded = True
+                logging.warning("Finding delivery needs recovery (%s).", type(error).__name__)
+            health.record("degraded" if degraded else "ready")
+            return indexed or delivered
+
         try:
-            while not stop.is_set():
-                indexed = delivered = False
-                degraded = False
-                try:
-                    indexed = run_knowledge_job(connect_control, scope, owner, knowledge_index,
-                                                report_catalog, read_text, embedding_meter)
-                except Exception as error:
-                    degraded = True
-                    logging.warning("Knowledge job needs recovery (%s).", type(error).__name__)
-                try:
-                    delivered = deliver_finding(connect_control, scope, knowledge_index)
-                except Exception as error:
-                    degraded = True
-                    logging.warning("Finding delivery needs recovery (%s).", type(error).__name__)
-                health.record("degraded" if degraded else "ready")
-                if indexed or delivered:
-                    continue
-                stop.wait(2)
+            _poll_knowledge_projects(worker_stop_event(), scopes, process_project, shared=args.shared_projects)
         except KeyboardInterrupt:
             pass
-        return
-    app = create_app(Hs256Verifier(verifier_key, issuer, audience), store=store,
-                     service=CampaignService(candidate_ranker=ranker, publish_report=store.publish_report),
-                     run_in_background=True, model_runtime=model_runtime, report_catalog=report_catalog,
-                     knowledge_index=knowledge_index, embedding_meter=embedding_meter, runtime_mode=api_mode)
-    uvicorn.run(app, host="0.0.0.0" if api_mode is ApiMode.DURABLE else "127.0.0.1", port=8000)
 
 
 if __name__ == "__main__":

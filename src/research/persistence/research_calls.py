@@ -197,7 +197,7 @@ class PostgresResearchCalls:
             with self._jobs._transaction() as cursor:
                 cursor.execute("""
                     SELECT c.status, c.budget_limit_micros - c.reserved_micros - c.spent_micros,
-                           r.status, p.status, r.control_version, r.max_rounds
+                           r.status, p.status, r.control_version, r.max_rounds, r.work_deadline <= clock_timestamp()
                     FROM ar.campaigns c
                     JOIN ar.draft_research r ON (r.workspace_id, r.project_id, r.campaign_id) =
                         (c.workspace_id, c.project_id, c.id)
@@ -211,6 +211,8 @@ class PostgresResearchCalls:
                     self._control_version is not None and available[4] != self._control_version
                 ):
                     raise DraftResearchStopped("research_paused")
+                if available[6]:
+                    raise DraftResearchStopped("wall_time_limit")
                 if available[1] < 0:
                     raise DraftResearchStopped("campaign_budget_exhausted")
                 cursor.execute("""

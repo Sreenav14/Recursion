@@ -21,11 +21,12 @@ from ..knowledge.project_evidence import search_project_findings, search_project
 from ..persistence.jobs import PostgresJobs
 from ..persistence.research_calls import DraftResearchStopped, PostgresResearchCalls
 from ..persistence.tasks import PostgresResearchTasks
-from .checkpoints import thread_config
+from .checkpoints import invoke_or_resume, thread_config
+from .research_coordinator import work_stop_reason
 from .research import build_research_graph
 
 
-def work_draft_research(connect, connect_tasks, scope, runtime, *, knowledge_index=None):
+def work_draft_research(connect, connect_tasks, scope, runtime, *, knowledge_index=None, checkpointer=None):
     """Serialize research runs per project while allowing API and evaluator progress."""
     ids = scope.workspace_id, scope.project_id
     lock = f"draft-research:{ids[0]}:{ids[1]}"
@@ -34,6 +35,7 @@ def work_draft_research(connect, connect_tasks, scope, runtime, *, knowledge_ind
             return False
         jobs = PostgresJobs(connect, scope)
         with jobs._transaction() as cursor:
+            _expire_draft_research(cursor, ids)
             cursor.execute("""
                 SELECT c.id, c.objective, c.row_version, c.baseline_experiment_id,
                     p.operator_version, p.minimum_gain, c.max_experiments - c.experiments_admitted,
@@ -54,7 +56,8 @@ def work_draft_research(connect, connect_tasks, scope, runtime, *, knowledge_ind
             row = cursor.fetchone()
         if row is None:
             return False
-        _advance(jobs, connect, connect_tasks, scope, runtime, row, knowledge_index=knowledge_index)
+        _advance(jobs, connect, connect_tasks, scope, runtime, row, knowledge_index=knowledge_index,
+                 checkpointer=checkpointer)
         return True
 
 
@@ -78,6 +81,7 @@ def _pin_round(jobs, identity, revision, round_number, control_version, digest):
             WHERE (r.workspace_id, r.project_id, r.campaign_id) = (%s, %s, %s)
                 AND r.status = 'running' AND c.status = 'draft' AND c.row_version = %s
                 AND r.rounds_completed = %s AND r.control_version = %s
+                AND (r.work_deadline IS NULL OR r.work_deadline > clock_timestamp())
             FOR UPDATE OF c, r
         """, (*identity, revision, round_number, control_version))
         current = cursor.fetchone()
@@ -94,7 +98,7 @@ def _pin_round(jobs, identity, revision, round_number, control_version, digest):
         return True
 
 
-def _advance(jobs, connect, connect_tasks, scope, runtime, row, *, knowledge_index=None):
+def _advance(jobs, connect, connect_tasks, scope, runtime, row, *, knowledge_index=None, checkpointer=None):
     (campaign, objective, revision, baseline_id, operator, minimum_gain, remaining,
      run, number, maximum, status, review, control_version, previous_rounds) = row
     identity = scope.workspace_id, scope.project_id, campaign
@@ -109,8 +113,10 @@ def _advance(jobs, connect, connect_tasks, scope, runtime, row, *, knowledge_ind
     if target_met:
         _stop(jobs, identity, control_version, "development_target_met")
         return
-    if number >= maximum or remaining <= 0:
-        _stop(jobs, identity, control_version, "round_limit" if number >= maximum else "candidate_limit")
+    limit = work_stop_reason(used=number, limit=maximum, limit_reason="round_limit") or (
+        work_stop_reason(used=0, limit=remaining, limit_reason="candidate_limit"))
+    if limit:
+        _stop(jobs, identity, control_version, limit)
         return
 
     research_scope = ResearchScope(workspace_id=scope.workspace_id, project_id=scope.project_id, campaign_id=campaign)
@@ -206,12 +212,16 @@ def _advance(jobs, connect, connect_tasks, scope, runtime, row, *, knowledge_ind
             scope=research_scope, run_id=round_id, objective=prompt, baseline=evidence,
             plan_research=plan, run_specialist=specialist, model_profiles=runtime.model_profiles,
             allowed_tools=allowed_tools, specialist_max_tokens=specialist_max_tokens,
-            plan_token_budget=plan_token_budget, task_store=tasks,
+            plan_token_budget=plan_token_budget, task_store=tasks, checkpointer=checkpointer,
         )
-        computed = graph.invoke({"results": {}}, {**thread_config(round_id), "max_concurrency": 3})["results"]
+        computed = invoke_or_resume(graph, thread_config(round_id), {"results": {}})["results"]
         followup = _followup(tasks, research_scope, round_id, computed, runtime.model_profiles, specialist, evidence)
     except DraftResearchStopped as error:
         if str(error) == "research_paused":
+            return
+        if str(error) == "wall_time_limit":
+            with jobs._transaction() as cursor:
+                _expire_draft_research(cursor, identity[:2], campaign)
             return
         if error.retry_at is not None or str(error) in ("quota_exhausted", "quota_unconfigured"):
             with jobs._transaction() as cursor:
@@ -232,12 +242,17 @@ def _advance(jobs, connect, connect_tasks, scope, runtime, row, *, knowledge_ind
 
     with jobs._transaction() as cursor:
         cursor.execute("""
-            SELECT c.status, c.row_version, r.status, r.control_version FROM ar.campaigns c
+            SELECT c.status, c.row_version, r.status, r.control_version, r.work_deadline <= clock_timestamp()
+            FROM ar.campaigns c
             JOIN ar.draft_research r ON (r.workspace_id, r.project_id, r.campaign_id) =
                 (c.workspace_id, c.project_id, c.id)
             WHERE (c.workspace_id, c.project_id, c.id) = (%s, %s, %s) FOR UPDATE OF c, r
         """, identity)
-        if cursor.fetchone() != ("draft", revision, "running", control_version):
+        current = cursor.fetchone()
+        if current is None or current[:4] != ("draft", revision, "running", control_version):
+            return
+        if current[4]:
+            _expire_draft_research(cursor, identity[:2], campaign)
             return
         inserted = 0
         for task_id, finding in sorted(computed.items()):
@@ -370,12 +385,33 @@ def _followup(store, scope, round_id, results, profiles, specialist, evidence):
 def queue_review(cursor, identity, revision):
     cursor.execute("""
         INSERT INTO ar.development_reviews (workspace_id, project_id, campaign_id, revision, status)
-        VALUES (%s, %s, %s, %s, 'queued') ON CONFLICT DO NOTHING
+        SELECT r.workspace_id, r.project_id, r.campaign_id, c.row_version, 'queued'
+        FROM ar.draft_research r JOIN ar.campaigns c
+          ON (c.workspace_id, c.project_id, c.id) = (r.workspace_id, r.project_id, r.campaign_id)
+        WHERE (r.workspace_id, r.project_id, r.campaign_id) = (%s, %s, %s)
+            AND c.row_version = %s AND c.status = 'draft' AND r.status = 'running'
+            AND (r.work_deadline IS NULL OR r.work_deadline > clock_timestamp())
+        FOR SHARE OF c, r
+        ON CONFLICT DO NOTHING
     """, (*identity, revision))
+
+
+def _expire_draft_research(cursor, scope_ids, campaign=None):
+    cursor.execute("""
+        UPDATE ar.draft_research SET status = 'completed', stop_reason = 'wall_time_limit', wait_reason = NULL,
+            next_eligible_at = NULL, control_version = control_version + 1
+        WHERE (workspace_id, project_id) = (%s, %s)
+            AND (%s::uuid IS NULL OR campaign_id = %s)
+            AND work_deadline <= clock_timestamp() AND status IN ('running', 'paused')
+        RETURNING campaign_id, control_version
+    """, (*scope_ids, campaign, campaign))
+    for expired, version in cursor.fetchall():
+        cursor.execute("SELECT ar.cancel_draft_tasks(%s, %s, %s, %s)", (*scope_ids, expired, version))
 
 
 def _stop(jobs, identity, control_version, reason, *, failed=False):
     with jobs._transaction() as cursor:
+        _expire_draft_research(cursor, identity[:2], identity[2])
         cursor.execute("""
             UPDATE ar.draft_research SET status = %s, stop_reason = %s, wait_reason = NULL, next_eligible_at = NULL
             WHERE (workspace_id, project_id, campaign_id) = (%s, %s, %s)

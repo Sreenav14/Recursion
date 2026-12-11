@@ -1,16 +1,19 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { ArrowRight, FlaskConical } from "lucide-react";
+import { ArrowRight, FlaskConical, GitBranch } from "lucide-react";
 import { useState } from "react";
-import { refreshAfterMutation, useMe, useWorkspaces } from "../api/queries";
+import { refreshAfterMutation, useMe, useRemovedWorkspaces, useWorkspaces } from "../api/queries";
 import { useSession } from "../api/session";
 import { ApiError } from "../lib/problem";
 import { useIdempotentAction } from "../lib/idempotency";
 import { Link, navigate } from "../lib/router";
 import { Button, buttonClass } from "../components/ui/Button";
 import { EmptyState } from "../components/ui/EmptyState";
-import { Field, Input } from "../components/ui/Input";
+import { Field, Input, Textarea } from "../components/ui/Input";
 import { ProblemNotice } from "../components/ui/Notice";
 import { SkeletonRows } from "../components/ui/Skeleton";
+import { ResearchScopePicker } from "./research/ResearchScopePicker";
+import { researchPath, type ResearchDraft } from "../lib/research";
+import type { ProjectScope } from "../lib/types";
 
 /**
  * Home. First-run (no accessible workspace) explains the value, offers
@@ -18,7 +21,9 @@ import { SkeletonRows } from "../components/ui/Skeleton";
  * workspace (handoff §5). Returning users get their workspaces.
  *
  */
-export function Home() {
+export function Home({ projectsOnly = false, onContinue }: {
+  projectsOnly?: boolean; onContinue?: (draft: ResearchDraft) => void;
+}) {
   const { client } = useSession();
   const me = useMe();
   const queryClient = useQueryClient();
@@ -26,8 +31,23 @@ export function Home() {
   const action = useIdempotentAction();
   const [name, setName] = useState("");
   const [createError, setCreateError] = useState<unknown>(null);
+  const [scope, setScope] = useState<ProjectScope>({ workspaceId: "", projectId: "" });
+  const [objective, setObjective] = useState("");
+  const [showRemoved, setShowRemoved] = useState(false);
+  const removed = useRemovedWorkspaces(projectsOnly && showRemoved);
+  const restore = useMutation({
+    mutationFn: (workspaceId: string) => client.changeWorkspaceLifecycle(workspaceId, "restore"),
+    onSuccess: async (_, workspaceId) => {
+      queryClient.removeQueries({ queryKey: ["workspace", workspaceId] });
+      await Promise.all([refreshAfterMutation(queryClient, ["workspaces"]), refreshAfterMutation(queryClient, ["me"])]);
+    },
+  });
 
   const workspaces = catalog.data?.items ?? [];
+  const writable = workspaces.filter(workspace => {
+    const role = me.data?.workspace_roles?.[workspace.id];
+    return role === "owner" || role === "developer";
+  });
 
   const createWorkspace = useMutation({
     mutationFn: () =>
@@ -40,21 +60,48 @@ export function Home() {
       setCreateError(null);
       navigate(`/w/${workspace.id}`);
     },
-    onError: (err) => setCreateError(err),
+    onError: (err) => setCreateError(err instanceof ApiError && err.status === 403 && err.code === "LAB_ACTION_DISABLED"
+      ? new ApiError({
+        ...err.problem,
+        title: "Workspace creation is disabled in this local setup",
+        detail: "Use an existing workspace where you have permission to create projects. Your data was not changed.",
+      })
+      : err),
   });
 
   const fieldErrors = createError instanceof ApiError ? createError.fieldErrors() : {};
 
   return (
-    <div className="grid gap-8">
-      <div>
-        <h1 className="text-[29px] font-semibold tracking-tight">
-          {me.data?.display_name ? `Welcome back, ${me.data.display_name}` : "Research workspace"}
-        </h1>
-        <p className="mt-1 max-w-prose text-muted">
-          Compare retrieval configurations and inspect their development scores.
-        </p>
-      </div>
+    <div className="mx-auto grid max-w-5xl gap-7">
+      {projectsOnly ? <h1 className="workspace-title">Projects</h1> :
+        <section className="research-hero grid gap-5 rounded-xl border border-line p-5 sm:p-9">
+          <div className="space-y-3">
+            <h1 className="text-3xl font-semibold tracking-tight sm:text-5xl">What do you want to discover?</h1>
+            <p className="max-w-2xl text-muted">Describe an improvement or question. Recursion helps you scope the work, compare experiments and inspect the evidence.</p>
+          </div>
+          <form className="grid gap-4 rounded-lg border border-control bg-bg/80 p-4 sm:p-5" onSubmit={event => {
+            event.preventDefault();
+            if (!objective.trim() || !scope.projectId || !writable.some(workspace => workspace.id === scope.workspaceId)) return;
+            onContinue?.({ ...scope, objective: objective.trim() });
+            navigate(researchPath(scope));
+          }}>
+            <Field label="Research objective" htmlFor="home-objective">
+              <Textarea id="home-objective" required rows={3} maxLength={1000} value={objective}
+                placeholder="For example, reduce inventory export latency while preserving row order."
+                onChange={event => setObjective(event.target.value)} />
+            </Field>
+            <ResearchScopePicker scope={scope} onChange={setScope} workspaces={writable} writeable />
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="flex items-center gap-2 text-sm text-muted"><GitBranch size={16} aria-hidden /> Attach repository source during setup.</p>
+              <Button type="submit" variant="primary" className="min-h-11" disabled={!objective.trim() || !scope.projectId}>
+                Continue to setup <ArrowRight size={16} aria-hidden />
+              </Button>
+            </div>
+            {catalog.data && !writable.length && <p className="text-sm text-muted">
+              Create a project in a workspace you can edit to prepare a research plan.
+            </p>}
+          </form>
+        </section>}
 
       {me.isError ? <ProblemNotice error={me.error} /> : null}
 
@@ -81,13 +128,24 @@ export function Home() {
       ) : (
         <EmptyState
           title="Start with a workspace"
-          description="A workspace holds your projects, sources and campaigns. Create one to begin — or explore the read-only sample first to see what a verified result looks like. The sample needs no setup and changes nothing."
+          description="Create a workspace to organize projects, research plans and evidence."
           action={
             <Link to="/sample" className={buttonClass()}><FlaskConical size={15} aria-hidden /> Explore the sample</Link>
           }
         />
       )}
 
+      {projectsOnly && <details onToggle={event => setShowRemoved(event.currentTarget.open)} className="rounded-lg border border-line p-4">
+        <summary className="cursor-pointer text-sm font-semibold">Removed workspaces</summary>
+        {showRemoved && <div className="mt-3 grid gap-2">
+          {removed.isPending ? <SkeletonRows rows={1} /> : removed.isError ? <ProblemNotice error={removed.error} /> : (
+            removed.data.items.length ? removed.data.items.map(workspace => <div key={workspace.id} className="flex flex-wrap items-center justify-between gap-2 text-sm">
+              <span>{workspace.name}</span><Button disabled={restore.isPending} onClick={() => restore.mutate(workspace.id)} aria-label={`Restore ${workspace.name}`}>Restore</Button>
+            </div>) : <p className="text-sm text-muted">No removed workspaces.</p>
+          )}
+          {restore.error && <ProblemNotice error={restore.error} />}
+        </div>}
+      </details>}
       <section aria-label="Create workspace" className="rounded-lg border border-line bg-panel p-5">
         <h2 className="text-[15px] font-semibold">Create a workspace</h2>
         <form
@@ -103,7 +161,7 @@ export function Home() {
               id="workspace-name"
               value={name}
               onChange={(event) => setName(event.target.value)}
-              placeholder="e.g. Retrieval research"
+              placeholder="e.g. Product research"
               maxLength={120}
             />
           </Field>

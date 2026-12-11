@@ -1,0 +1,143 @@
+import { render, screen, within } from "@testing-library/react";
+import { expect, it } from "vitest";
+import type { ResearchRun } from "../../lib/research";
+import { RunJourney } from "./RunJourney";
+
+it("explains a pending setup without inventing execution or a score", () => {
+  render(<RunJourney run={null} path="/research/test" experimentRequested modelBlocked
+    review={{ status: "pending", reason: null, requested_at: "", decided_at: null, project_has_review_profile: false }} />);
+  expect(screen.getByRole("heading", { name: "Evaluation setup blocked" })).toBeVisible();
+  const stages = screen.getByRole("list", { name: "Research stages" });
+  expect(within(stages).getByText("Needs an approved dataset and baseline")).toBeVisible();
+  expect(within(stages).getByText("No sandbox run recorded")).toBeVisible();
+  expect(within(stages).getByText("No verified score yet")).toBeVisible();
+  expect(screen.queryByLabelText("Recorded run metrics")).not.toBeInTheDocument();
+});
+
+it("counts only independently verified iterations and never calls scoring complete early", () => {
+  const lane = { status: "succeeded", attempt: 1, evidence: null, error: null } as const;
+  const run: ResearchRun = {
+    plan_id: "test", plan_sha256: "a".repeat(64), control_state: "running", control_revision: 1,
+    investigation: lane, experiment: lane,
+    experiment_history: { iterations: [
+      { iteration: 1, candidate_version_sha256: "b".repeat(64), status: "completed",
+        result: { cases: 16, baseline_correct: 11, candidate_correct: 9,
+          baseline_receipt_sha256: "c".repeat(64), candidate_receipt_sha256: "d".repeat(64) } },
+      { iteration: 2, candidate_version_sha256: "e".repeat(64), status: "scoring" },
+    ] },
+  };
+  render(<RunJourney run={run} path="/research/test" experimentRequested />);
+  expect(screen.getByRole("heading", { name: "Independent score in progress" })).toBeVisible();
+  expect(screen.getByRole("link", { name: "Follow independent score" })).toHaveAttribute("href", "/research/test?view=experiments");
+  expect(screen.getByRole("heading", { name: "Stage journal" })).toBeVisible();
+  const stages = screen.getByRole("list", { name: "Research stages" });
+  const currentStage = stages.querySelector('[aria-current="step"]');
+  expect(currentStage).toHaveTextContent("Independent score");
+  expect(within(stages).getAllByRole("listitem")).toHaveLength(5);
+  expect(screen.getByText("Experiment admission recorded")).toBeVisible();
+  expect(screen.getByText("1 / 2")).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Latest verified comparison · Iteration 1" })).toBeVisible();
+  const comparisonHeading = screen.getByRole("heading", { name: "Latest verified comparison · Iteration 1" });
+  const stageHeading = screen.getByRole("heading", { name: "Stage journal" });
+  expect(comparisonHeading.compareDocumentPosition(stageHeading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  const scores = within(screen.getByLabelText("Latest verified scores"));
+  expect(scores.getByText("11 / 16")).toBeVisible();
+  expect(scores.getByText("9 / 16")).toBeVisible();
+  expect(screen.getByRole("link", { name: "View experiment evidence" })).toHaveAttribute("href", "/research/test?view=experiments");
+});
+
+it.each([
+  ["paused", "Run paused", "Paused"],
+  ["cancelled", "Run canceled", "Stopped"],
+] as const)("does not show active work in a %s run", (control_state, heading, stageLabel) => {
+  const lane = { status: "running", attempt: 1, evidence: null, error: null } as const;
+  const run: ResearchRun = {
+    plan_id: "test", plan_sha256: "a".repeat(64), control_state, control_revision: 2,
+    investigation: lane, experiment: { ...lane, status: "succeeded" },
+    experiment_history: { iterations: [
+      { iteration: 1, candidate_version_sha256: "b".repeat(64), status: "scoring" },
+    ] },
+  };
+  render(<RunJourney run={run} path="/research/test" experimentRequested />);
+  expect(screen.getByRole("heading", { name: heading })).toBeVisible();
+  const stages = screen.getByRole("list", { name: "Research stages" });
+  expect(within(stages).queryByText("In progress")).not.toBeInTheDocument();
+  expect(stages.querySelector('[aria-current="step"]')).toBeNull();
+  expect(screen.queryByRole("link", { name: /^(Follow|Inspect) / })).not.toBeInTheDocument();
+  expect(within(stages).getAllByText(stageLabel)).toHaveLength(2);
+  expect(within(stages).getByText("Last recorded: Worker is active")).toBeVisible();
+  expect(within(stages).getByText("Last recorded: Evaluator is processing results")).toBeVisible();
+  expect(within(stages).getByText("Execution recorded")).toBeVisible();
+});
+
+it("only displays numeric outcomes when independently verified, retaining the newest valid iteration", () => {
+  const lane = { status: "succeeded", attempt: 1, evidence: null, error: null } as const;
+  const result = { metric: "mae", k: null, samples: 8, baseline_score: 4.25, candidate_score: 2.5,
+    direction: "minimize", candidate_minus_baseline: -1.75, baseline_receipt_sha256: "c".repeat(64),
+    candidate_receipt_sha256: "d".repeat(64) } as const;
+  const run: ResearchRun = { plan_id: "test", plan_sha256: "a".repeat(64), control_state: "running",
+    control_revision: 1, investigation: lane, experiment: lane, experiment_history: { iterations: [
+      { iteration: 3, candidate_version_sha256: "e".repeat(64), status: "completed",
+        numeric_result: { ...result, candidate_receipt_sha256: result.baseline_receipt_sha256 } },
+      { iteration: 1, candidate_version_sha256: "b".repeat(64), status: "completed", numeric_result: result },
+    ] } };
+  const { rerender } = render(<RunJourney run={run} path="/research/test" experimentRequested />);
+  const scores = within(screen.getByLabelText("Latest verified scores"));
+  expect(screen.getByRole("heading", { name: "Latest verified comparison · Iteration 1" })).toBeVisible();
+  const comparisonHeading = screen.getByRole("heading", { name: "Latest verified comparison · Iteration 1" });
+  const stageHeading = screen.getByRole("heading", { name: "Stage journal" });
+  expect(comparisonHeading.compareDocumentPosition(stageHeading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(screen.getByText("MAE · 8 samples · Lower is better")).toBeVisible();
+  expect(scores.getByText("4.25")).toBeVisible();
+  expect(scores.getByText("2.5")).toBeVisible();
+  rerender(<RunJourney run={{ ...run, experiment_history: { iterations: run.experiment_history!.iterations.slice(0, 1) } }}
+    path="/research/test" experimentRequested />);
+  expect(screen.queryByLabelText("Latest verified scores")).not.toBeInTheDocument();
+});
+it.each([
+  ["objective_workspace_incomplete", "No executable candidate admitted", "No generated candidate passed the pre-sandbox checks."],
+  ["object_candidate_missing", "No executable candidate admitted", "The investigation did not produce executable code."],
+  ["object_evaluation_proposal_missing", "Evaluation proposal missing", "The investigation did not produce a valid evaluation proposal. No sandbox experiment was queued."],
+  ["object_evaluation_review_required", "Independent approval required", "The exact comparison is not approved for execution. No sandbox experiment was queued."],
+  ["object_review_candidate_unapproved", "Waiting for independent approval", "The sandbox has not started. Independent approval is required before execution."],
+] as const)("distinguishes a successful investigation from a pre-sandbox blocker (%s)", (reason_code, heading, detail) => {
+  const lane = { status: "succeeded", attempt: 1, evidence: null, error: null } as const;
+  const run: ResearchRun = { plan_id: "test", plan_sha256: "a".repeat(64), control_state: "running",
+    control_revision: 1, investigation: lane, experiment: lane, restricted_execution: { status: "blocked", reason_code } };
+  render(<RunJourney run={run} path="/research/test" experimentRequested
+    review={{ status: "approved", reason: null, requested_at: "", decided_at: null }} />);
+  expect(screen.getByRole("heading", { name: heading })).toBeVisible();
+  expect(screen.getByText("Evaluator approved this plan")).toBeVisible();
+  expect(screen.getByText(detail)).toBeVisible();
+  expect(screen.getByRole("link", { name: "Inspect sandbox run" })).toHaveAttribute("href", "/research/test?view=sandboxes");
+  expect(screen.getByText("No verified score yet")).toBeVisible();
+  expect(screen.queryByText(/recorded an approved model limit/)).not.toBeInTheDocument();
+});
+
+it("reports a model limit only when recorded, without claiming it caused candidate rejection", () => {
+  const lane = { status: "succeeded", attempt: 1, evidence: null, error: null } as const;
+  const run: ResearchRun = { plan_id: "test", plan_sha256: "a".repeat(64), control_state: "running",
+    control_revision: 1, investigation: { ...lane, evidence: { model_limits: [{ reason: "model_budget_reached" }] } },
+    experiment: lane, restricted_execution: { status: "blocked", reason_code: "objective_workspace_incomplete" } };
+  render(<RunJourney run={run} path="/research/test" experimentRequested />);
+  expect(screen.getByText("No generated candidate passed the pre-sandbox checks. The investigation also recorded an approved model limit.")).toBeVisible();
+});
+it("shows the verified terminal experiment instead of a later wall limit, but not for an active successor", () => {
+  const lane = { status: "succeeded", attempt: 1, evidence: null, error: null } as const;
+  const result = { metric: "mae", k: null, samples: 8, baseline_score: 4.25, candidate_score: 2.5,
+    direction: "minimize", candidate_minus_baseline: -1.75, baseline_receipt_sha256: "c".repeat(64),
+    candidate_receipt_sha256: "d".repeat(64) } as const;
+  const first = { iteration: 1, candidate_version_sha256: "b".repeat(64), status: "completed", numeric_result: result,
+    stopping_reason: "development_improvement_threshold_met" } as const;
+  const run: ResearchRun = { plan_id: "test", plan_sha256: "a".repeat(64), control_state: "running",
+    control_revision: 1, investigation: lane, experiment: lane, stop_reason: "wall_time_limit",
+    registered_experiment_pending: false, experiment_history: { iterations: [first] } };
+  const { rerender } = render(<RunJourney run={run} path="/research/test" experimentRequested />);
+  expect(screen.getByRole("heading", { name: "Experiment complete" })).toBeVisible();
+  expect(screen.getByText(/verified score and a recorded decision to stop/)).toBeVisible();
+  rerender(<RunJourney run={{ ...run, registered_experiment_pending: true,
+    experiment_history: { iterations: [first, { iteration: 2, candidate_version_sha256: "e".repeat(64), status: "scoring" }] } }}
+    path="/research/test" experimentRequested />);
+  expect(screen.getByRole("heading", { name: "Independent score in progress" })).toBeVisible();
+  expect(screen.queryByRole("heading", { name: "Experiment complete" })).toBeNull();
+});

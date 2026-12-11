@@ -83,3 +83,16 @@ describe("EventLog replay semantics", () => {
     expect(log.cursor).toBe(6);
   });
 });
+
+it("rejects malformed SSE payloads without throwing or adopting an invalid reset cursor", () => {
+  for (const data of ["null", "[]", '"event"', "7"]) {
+    expect(parseFrame({ id: "1", event: "campaign.updated", data })).toBeNull();
+  }
+  for (const data of ["{}", '{"event_sequence": -1}', '{"event_sequence": 1.5}', '{"event_sequence": "3"}',
+    '{"event_sequence": 9007199254740992}']) {
+    expect(parseFrame({ event: "snapshot_reset", data })).toBeNull();
+  }
+  expect(parseFrame({ event: "snapshot_reset", data: '{"event_sequence": 0}' }))
+    .toEqual({ kind: "snapshot_reset", view: { event_sequence: 0 } });
+  expect(parseFrame({ event: "campaign.updated", data: '{"sequence":9007199254740992}' })).toBeNull();
+});

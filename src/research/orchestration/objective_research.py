@@ -1,0 +1,952 @@
+"""Run an evidence-scoped objective study with bounded model specialists."""
+
+import json
+import re
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
+from hashlib import sha256
+from typing import Annotated, Literal, TypedDict
+from uuid import uuid5
+
+from pydantic import Field, StringConstraints, model_validator
+
+from ..agents.resource_allocation import AgentResources, SpecialistRequirement, allocate_agent_resources, pack_agent_context
+from ..evaluation.decision_rules import DecisionBenchmark, DecisionRule, evaluate_decision_rule
+from ..evaluation.python_contract_proposal import PythonEvaluationProposal
+from ..evaluation.restricted_feedback import RestrictedDevelopmentResult
+from ..experiments.workspace import ExperimentalWorkspace
+from ..intelligence.gateway import GatewayRequest, STRUCTURED_SPECIALIST_MAX_OUTPUT_TOKENS
+from ..intelligence.gateway_errors import (
+    GatewayError, ObjectiveModelBudgetExceeded, ProviderDispatchError, ProviderRateLimit,
+    QuotaExhausted, RejectedModelResponse, RETRYABLE_RESPONSE_REASONS,
+)
+from ..intelligence.litellm_adapter import LiteLLMRequestError
+from ..kernel import fingerprint
+from ..knowledge.project_evidence import ProjectEvidenceUnavailable
+from ..kernel.contracts import Contract
+from ..kernel.research_contracts import ObjectiveModelBudget, PlannedScalarReference
+from .objective_completeness import (
+    ObjectiveRequirement, ObjectiveRequirements, approved_python_resource_requirements, assess_objective_workspace,
+    objective_requirements_receipt,
+)
+
+Short = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
+Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1200)]
+
+
+class SpecialistProposal(Contract):
+    role: Short
+    question: Text
+    profile: Literal["research", "reasoning"]
+
+
+class ObjectiveProposal(Contract):
+    title: Short
+    interpretation: Text
+    questions: Annotated[list[Short], Field(min_length=1, max_length=5)]
+    success_criteria: Annotated[list[Short], Field(min_length=1, max_length=6)]
+    specialists: Annotated[list[SpecialistProposal], Field(min_length=1, max_length=3)]
+
+
+class ObjectiveExecutionProposal(ObjectiveProposal):
+    execution_requirements: ObjectiveRequirements
+
+
+class ObjectivePythonDraftProposal(ObjectiveExecutionProposal):
+    python_evaluation_proposal: PythonEvaluationProposal | None
+
+
+class ApprovedPythonWorkspacePlan(ObjectiveProposal):
+    """A compact model draft; trusted package rows are joined by the control plane."""
+
+    specialists: Annotated[list[SpecialistProposal], Field(min_length=1, max_length=1)]
+    uses_approved_package: bool
+    workspace_requirements: Annotated[list[ObjectiveRequirement], Field(max_length=15)]
+    no_dependency_reason: Short | None
+
+
+def _expand_approved_python_plan(draft, selector, approved_requirements):
+    package = PythonEvaluationProposal.model_validate({**selector, "workload": "Approved development cohort"})
+    reserved_ids = {item.id for item in approved_requirements}
+    if any(item.id in reserved_ids for item in draft.workspace_requirements):
+        raise ValueError("Generated workspace requirements cannot replace approved package bindings.")
+    eval_requirement = next(item for item in approved_requirements if item.category == "evaluation")
+    requirements = ObjectiveRequirements(
+        requirements=[*draft.workspace_requirements, *approved_requirements],
+        evaluation={"metric": package.metric, "baseline": package.reference_baseline,
+                    "workload": package.workload, "direction": "lower" if package.k is None else "higher",
+                    "acceptance": eval_requirement.expectation},
+        no_dependency_reason=draft.no_dependency_reason,
+    )
+    return ObjectivePythonDraftProposal(
+        **draft.model_dump(exclude={"uses_approved_package", "workspace_requirements", "no_dependency_reason"}),
+        execution_requirements=requirements, python_evaluation_proposal=package,
+    )
+
+
+class ReasoningRequestSize(Contract):
+    model_tokens: Annotated[int, Field(ge=1, le=250_000)]
+    model_calls: Annotated[int, Field(ge=1, le=2)]
+    context_bytes: Annotated[int, Field(ge=1, le=72_000)]
+
+    def resources(self):
+        return AgentResources(self.model_tokens, self.model_calls, 0, 0, self.context_bytes, 0)
+
+
+class ReasoningGrantRequest(Contract):
+    priority: Annotated[int, Field(ge=1, le=10)]
+    minimum: ReasoningRequestSize
+    requested: ReasoningRequestSize
+
+    @model_validator(mode="after")
+    def validate_range(self):
+        if any(a > b for a, b in zip(self.minimum.resources().quantities(),
+                                     self.requested.resources().quantities(), strict=True)):
+            raise ValueError("A reasoning minimum exceeds the corresponding request.")
+        return self
+
+
+class AllocatedSpecialistProposal(SpecialistProposal):
+    resource_request: ReasoningGrantRequest
+
+
+class ObjectiveAllocationProposal(ObjectiveProposal):
+    specialists: Annotated[list[AllocatedSpecialistProposal], Field(min_length=1, max_length=3)]
+
+
+class ObjectiveAllocationExecutionProposal(ObjectiveAllocationProposal):
+    execution_requirements: ObjectiveRequirements
+
+
+class ObjectiveAllocationPythonDraftProposal(ObjectiveAllocationExecutionProposal):
+    python_evaluation_proposal: PythonEvaluationProposal | None
+
+
+def reasoning_task_id(plan_id, index):
+    return str(uuid5(plan_id, f"objective-specialist:{index}"))
+
+
+def eligible_objective_specialists(proposal, runtime):
+    specs, seen = [], set()
+    for spec in proposal.specialists if proposal else []:
+        key = spec.role.casefold(), spec.question.casefold()
+        if key not in seen and spec.profile in runtime.model_profiles:
+            seen.add(key)
+            specs.append(spec)
+    return specs, seen
+
+
+def reasoning_budget(budget):
+    policy = budget.specialist_budget
+    context = policy.max_context_bytes or 72_000
+    calls = min(budget.max_calls or 14, 2 + 2 * (3 + budget.max_iterations))
+    return (
+        AgentResources(budget.max_tokens, calls, 0, 0, context * (3 + budget.max_iterations), 0),
+        AgentResources(policy.max_tokens, min(2, policy.max_calls), 0, 0, context, 0),
+        policy.max_active or 3,
+    )
+
+
+def allocate_reasoning_wave(budget, *, committed, entries):
+    campaign, per_agent, max_active = reasoning_budget(budget)
+    reserved = AgentResources(*(sum(values) for values in zip(
+        *(resource.quantities() for resource in committed), strict=True,
+    )))
+    return allocate_agent_resources(
+        campaign=campaign, per_agent=per_agent, max_active=max_active, already_reserved=reserved,
+        requirements=[SpecialistRequirement(
+            key, request.priority, request.minimum.resources(), request.requested.resources(),
+        ) for key, request in entries],
+    )
+
+
+class CitationClaim(Contract):
+    claim: Text
+    evidence_id: Short
+    quote: Short
+
+
+class ProposedApproach(Contract):
+    title: Short
+    hypothesis: Text
+    proposed_test: Text
+    claims: Annotated[list[CitationClaim], Field(max_length=4)]
+
+
+class CandidateApproach(ProposedApproach):
+    prototype: Annotated[str, StringConstraints(min_length=1, max_length=4000)] | None = None
+    decision_rule: DecisionRule | None = None
+    decision_expression: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=400)] | None = None
+
+
+class SpecialistResult(Contract):
+    approaches: Annotated[list[CandidateApproach], Field(min_length=1, max_length=2)]
+    open_questions: Annotated[list[Short], Field(max_length=4)]
+    followup: SpecialistProposal | None = None
+
+
+class WorkspaceApproach(ProposedApproach):
+    workspace: ExperimentalWorkspace
+
+
+class WorkspaceSpecialistResult(SpecialistResult):
+    approaches: Annotated[list[WorkspaceApproach], Field(min_length=1, max_length=1)]
+
+
+def audit_approach(approach, sources):
+    by_id = {source["id"]: source["excerpt"] for source in sources}
+    matches = []
+    for claim in approach.claims:
+        source = by_id.get(claim.evidence_id)
+        quote = " ".join(claim.quote.split())
+        matches.append({"claim": claim.claim, "evidence_id": claim.evidence_id, "quote": quote,
+                        "quote_matched": bool(source and len(quote) >= 16 and quote in " ".join(source.split()))})
+    return {
+        "claims": matches, "matching_quotes": sum(item["quote_matched"] for item in matches),
+        "unverified_citations": sum(not item["quote_matched"] for item in matches),
+        "verification": "quotation_audit_only", "experiment_executed": False,
+    }
+
+
+def prioritize_hypotheses(runs, criteria):
+    """Group near-equivalent proposals and explain ranking without claiming verification."""
+    def terms(value):
+        return set(re.findall(r"[a-z0-9]{4,}", value.lower()))
+
+    goals = terms(" ".join(criteria))
+    groups = []
+    for agent, _, _, finding, audits in runs:
+        for candidate, audit in zip(finding.approaches, audits, strict=True):
+            words = terms(candidate.hypothesis)
+            proposed = candidate.model_dump(exclude={"workspace", "prototype"})
+            proposed.update(agent_id=agent, matching_quotes=audit["matching_quotes"],
+                measurable=bool(getattr(candidate, "workspace", None) or candidate.decision_expression or candidate.decision_rule),
+                criterion_overlap=len(goals & terms(f"{candidate.hypothesis} {candidate.proposed_test}")))
+            group = next((group for group in groups if words == group[0] or (
+                len(words & group[0]) >= 4 and len(words & group[0]) / len(words | group[0]) >= 0.75)), None)
+            if group:
+                group[1].append(proposed)
+            else:
+                groups.append((words, [proposed]))
+
+    def rank(item):
+        return (item["matching_quotes"], item["measurable"], item["criterion_overlap"])
+
+    prioritized = []
+    for _, variants in groups:
+        first = max(variants, key=rank)
+        prioritized.append(first | {"variant_titles": [item["title"] for item in variants if item is not first],
+                                    "verification": "unverified_hypothesis"})
+    return sorted(prioritized, key=rank, reverse=True)
+
+
+def model_stop_reason(error):
+    if isinstance(error, ObjectiveModelBudgetExceeded):
+        return "model_budget_reached"
+    if isinstance(error, (QuotaExhausted, ProviderRateLimit)):
+        return "provider_rate_limited"
+    if isinstance(error, RejectedModelResponse):
+        return error.reason
+    if isinstance(error, ProviderDispatchError) and isinstance(error.__cause__, LiteLLMRequestError):
+        return error.__cause__.reason
+    return None
+
+
+class ObjectiveGraphState(TypedDict, total=False):
+    public_sources: list
+    unresolved_references: list
+    receipt: dict
+
+
+class ProjectEvidenceState(TypedDict, total=False):
+    assignment: str
+    question: str
+    excerpts: list
+
+
+def checkpointed_objective_study(checkpointer, thread_id, *, collect_public=None, validate_project_evidence=None,
+                                 **study):
+    """Use durable evidence snapshots with the existing fenced model operation ledger."""
+    from langgraph.graph import END, START, StateGraph
+
+    from .checkpoints import invoke_or_resume
+
+    def check_lease():
+        if not study["alive"]():
+            raise RuntimeError("The objective lease is no longer active.")
+
+    def collect(_state):
+        check_lease()
+        sources, unresolved = collect_public() if collect_public else ([], [])
+        check_lease()
+        return {"public_sources": sources, "unresolved_references": unresolved}
+
+    def resolve_project_evidence(state):
+        check_lease()
+        excerpts = study["gather"](state["assignment"], state["question"])
+        check_lease()
+        return {"excerpts": excerpts}
+
+    def gather(assignment, question):
+        # The scoped caller owns tool authorization. The model supplies search
+        # text, not a capability, a URL or an artifact binding.
+        check_lease()
+        lookup_id = f"{thread_id}:evidence:{fingerprint([assignment, question])}"
+        snapshot = invoke_or_resume(evidence_graph, {"configurable": {"thread_id": lookup_id}},
+                                    {"assignment": assignment, "question": question})
+        excerpts = snapshot["excerpts"]
+        if not validate_project_evidence(excerpts):
+            # Do not replay with newly retrieved context under an already used
+            # model operation identity, or expose a retired project source.
+            raise ProjectEvidenceUnavailable("A pinned project source is no longer available to this research scope.")
+        check_lease()
+        return excerpts
+
+    if validate_project_evidence is not None:
+        evidence = StateGraph(ProjectEvidenceState)
+        evidence.add_node("resolve_project_evidence", resolve_project_evidence)
+        evidence.add_edge(START, "resolve_project_evidence").add_edge("resolve_project_evidence", END)
+        evidence_graph = evidence.compile(checkpointer=checkpointer)
+
+    def investigate(state):
+        check_lease()
+        callbacks = {"gather": gather} if validate_project_evidence is not None else {}
+        receipt = conduct_objective_study(**(study | callbacks), collect_public=lambda: (
+            state["public_sources"], state["unresolved_references"]))
+        check_lease()
+        return {"receipt": receipt}
+
+    builder = StateGraph(ObjectiveGraphState)
+    builder.add_node("collect_public_references", collect)
+    builder.add_node("investigate", investigate)
+    builder.add_edge(START, "collect_public_references")
+    builder.add_edge("collect_public_references", "investigate").add_edge("investigate", END)
+    graph = builder.compile(checkpointer=checkpointer)
+    check_lease()
+    config = {"configurable": {"thread_id": thread_id}}
+    return invoke_or_resume(graph, config, {"public_sources": [], "unresolved_references": []})["receipt"]
+
+
+class RestrictedFeedbackGraphState(TypedDict, total=False):
+    input_sha256: str
+    decision: dict
+
+
+def checkpointed_restricted_feedback(
+    checkpointer, *, objective_thread_id: str, result: RestrictedDevelopmentResult,
+    current_iteration: int, iteration_limit: int, remaining_proposals: int, alive,
+):
+    """Decide the next objective-development step without reopening investigation.
+
+    Call only with the independently committed development evaluation and its
+    persisted budget snapshot. The caller owns the exclusive run lease, live
+    budget admission, idempotent job insertion and finalization.
+    """
+    from langgraph.graph import END, START, StateGraph
+
+    from .checkpoints import invoke_or_resume
+
+    if not isinstance(objective_thread_id, str) or not objective_thread_id.strip():
+        raise ValueError("An objective thread ID is required")
+    if any(type(value) is not int for value in (current_iteration, iteration_limit, remaining_proposals)):
+        raise ValueError("Restricted feedback budgets must be integers")
+    if not 1 <= current_iteration <= iteration_limit or remaining_proposals < 0:
+        raise ValueError("Invalid restricted feedback budget")
+    if not isinstance(result, RestrictedDevelopmentResult):
+        raise TypeError("Restricted feedback requires a verified development aggregate")
+    if (
+        any(type(value) is not int for value in (result.cases, result.baseline_correct, result.candidate_correct))
+        or result.cases <= 0
+        or not 0 <= result.baseline_correct <= result.cases
+        or not 0 <= result.candidate_correct <= result.cases
+        or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in
+               (result.baseline_receipt_sha256, result.candidate_receipt_sha256))
+        or result.baseline_receipt_sha256 == result.candidate_receipt_sha256
+    ):
+        raise ValueError("Invalid restricted development aggregate")
+
+    def check_lease():
+        if not alive():
+            raise RuntimeError("The objective lease is no longer active.")
+
+    objective_digest = sha256(objective_thread_id.encode()).hexdigest()
+    inputs = {
+        "current_iteration": current_iteration,
+        "iteration_limit": iteration_limit,
+        "remaining_proposals": remaining_proposals,
+        "cases": result.cases,
+        "baseline_correct": result.baseline_correct,
+        "candidate_correct": result.candidate_correct,
+        "baseline_receipt_sha256": result.baseline_receipt_sha256,
+        "candidate_receipt_sha256": result.candidate_receipt_sha256,
+    }
+    input_digest = sha256(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    def decide(state):
+        check_lease()
+        if state.get("input_sha256") != input_digest:
+            raise ValueError("Restricted feedback checkpoint input changed")
+        action = result.next_step(current_iteration=current_iteration, iteration_limit=iteration_limit)
+        if action == "seal_candidate_for_confirmation":
+            reason = "development_improved"
+        elif action == "retain_baseline":
+            reason = "iteration_limit_reached"
+        elif remaining_proposals == 0:
+            action, reason = "retain_baseline", "proposal_budget_exhausted"
+        else:
+            reason = "development_not_improved"
+        check_lease()
+        return {"decision": {
+            "action": action, "reason": reason,
+            "next_iteration": current_iteration + 1 if action == "propose_revision" else None,
+        }}
+
+    builder = StateGraph(RestrictedFeedbackGraphState)
+    builder.add_node("decide_restricted_feedback", decide)
+    builder.add_edge(START, "decide_restricted_feedback").add_edge("decide_restricted_feedback", END)
+    graph = builder.compile(checkpointer=checkpointer)
+    config = {"configurable": {"thread_id": f"objective-restricted-feedback-v1:{objective_digest}:{current_iteration}"}}
+    check_lease()
+    state = graph.get_state(config)
+    if state.metadata and state.values.get("input_sha256") != input_digest:
+        raise ValueError("Restricted feedback checkpoint input changed")
+    completed = invoke_or_resume(graph, config, {"input_sha256": input_digest})
+    check_lease()
+    if completed.get("input_sha256") != input_digest:
+        raise ValueError("Restricted feedback checkpoint input changed")
+    return completed["decision"]
+
+
+def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budget=None, collect_public=None):
+    budget = budget or ObjectiveModelBudget()
+    specialist_policy = getattr(budget, "specialist_budget", None)
+    local_pool, per_agent, max_active = reasoning_budget(budget) if specialist_policy is not None else (None, None, 3)
+    durable_grants = specialist_policy is not None and specialist_policy.durable_grants
+    planner_reserved = AgentResources(0, 0, 0, 0, 0, 0)
+    grants, deferred, demands, local_requests = {}, [], {}, {}
+
+    def assignment_id(index):
+        return reasoning_task_id(plan_id, index)
+
+    def reserve_reasoning(entries):
+        if not entries:
+            return []
+        ordered_keys = {key: index for key, index, _ in entries}
+        for key, _, request in entries:
+            demands[key] = request
+        outcome = allocate_reasoning_wave(budget, committed=(planner_reserved, *grants.values()),
+                                          entries=[(key, request) for key, _, request in entries])
+        grants.update(outcome.grants)
+        deferred.extend(outcome.deferred)
+        return sorted(ordered_keys[key] for key, _ in outcome.grants)
+    generate_workspace = plan.get("generate_workspace") is True
+    strict_completeness = generate_workspace and plan.get("require_objective_completeness") is True
+    python_draft = plan.get("python_evaluation_draft") is True
+    selector = plan.get("approved_python_package_selector") if python_draft else None
+    approved_requirements = approved_python_resource_requirements(selector)
+    scalar_reference = None
+    if selector is not None and plan.get("python_scalar_reference") is not None:
+        scalar_reference = PlannedScalarReference.model_validate(plan["python_scalar_reference"])
+        if scalar_reference.metric != selector.get("metric") or selector.get("k") is not None:
+            raise ValueError("The planned scalar input protocol does not match the approved evaluation.")
+    compact_approved_plan = selector is not None and specialist_policy is None
+    approved_requirements_context = [
+        item.model_dump(mode="json", include={"id", "category", "expectation"}) for item in approved_requirements
+    ]
+    if python_draft and (not strict_completeness or plan.get("restricted_contract") or plan.get("decision_benchmark")):
+        raise ValueError("Python evaluation drafting requires an isolated complete-workspace objective.")
+    registered = None
+    if plan.get("restricted_contract") is not None:
+        from ..evaluation.registered_decision_contract import require_registered_descriptor
+        registered = require_registered_descriptor(plan["restricted_contract"])
+        if not generate_workspace or strict_completeness:
+            raise ValueError("Registered conditions require the closed decision workspace contract.")
+    workspace_versions = []
+    completeness_checks = {}
+    assignments = {}
+    response_retries = {}
+    benchmark = DecisionBenchmark.model_validate(plan["decision_benchmark"]) if plan.get("decision_benchmark") else None
+    experiment_context = benchmark.proposal_context() if benchmark else None
+    def ask(kind, route, operation, payload, contract, cap, *, assignment=None, record_sources=None):
+        grant = grants.get(assignment["id"]) if assignment is not None else None
+        call_cap = min(grant.model_calls, grant.model_tokens) if grant is not None else None
+        # Leave room for approved provider input when the same grant bounds
+        # both input and output; the ledger still independently reserves the
+        # complete provider maximum and can deny an envelope that cannot fit.
+        output_divisor = (call_cap * (2 if durable_grants else 1)) if grant is not None else None
+        max_output = min(cap, max(1, grant.model_tokens // output_divisor)) if grant is not None else cap
+
+        def request(text):
+            return GatewayRequest(kind=kind, structured_input=text, structured_contract=contract,
+                                  max_output_tokens=max_output, research_assignment=assignment)
+
+        def send(key, instructions):
+            nonlocal planner_reserved
+            if not alive():
+                raise RuntimeError("The objective lease is no longer active.")
+            if kind == "plan" and specialist_policy is not None:
+                new_calls = planner_reserved.model_calls + 1
+                new_tokens = planner_reserved.model_tokens + max_output
+                if new_calls > local_pool.model_calls or new_tokens > local_pool.model_tokens:
+                    raise ObjectiveModelBudgetExceeded("No remaining local reasoning budget for the planner.")
+                planner_reserved = AgentResources(new_tokens, new_calls, 0, 0, 0, 0)
+            if grant is not None:
+                used = local_requests.get(assignment["id"], 0)
+                if used >= call_cap:
+                    raise ObjectiveModelBudgetExceeded("No remaining specialist model calls in its reasoning grant.")
+                measure = getattr(getattr(runtime, "gateway", None), "operation_context_bytes", None)
+                try:
+                    instructions = pack_agent_context(instructions, max_bytes=grant.context_bytes,
+                        max_text_chars=18_000, measure_bytes=(
+                            (lambda text: measure(route, request(text))) if callable(measure) else None
+                        ))
+                except ValueError as error:
+                    raise ObjectiveModelBudgetExceeded("Specialist context exceeds its approved reasoning grant.") from error
+                local_requests[assignment["id"]] = used + 1
+            if record_sources is not None:
+                record_sources(instructions["evidence"])
+            return call(route, key, request(json.dumps(instructions, ensure_ascii=False)))
+
+        try:
+            return send(operation, payload)
+        except GatewayError as error:
+            reason = model_stop_reason(error)
+            if reason not in RETRYABLE_RESPONSE_REASONS:
+                raise
+        # A new scoped operation requests a smaller response; any uncertain attempt stays untouched.
+        response_retries[operation] = {"operation_id": operation, "reason": reason, "status": "attempted"}
+        compact = {"response_instruction": "Return the shortest valid JSON. Give one result, use short fields, and omit optional details."} | payload
+        if kind == "plan":
+            compact["task"] += " Assign just one specialist and provide one evaluation criterion."
+        else:
+            compact["evidence"] = compact["evidence"][:2]
+            if "workspace_request" in compact:
+                compact["workspace_request"] += " Use only the essential source and test files, no more than 25 lines total."
+        result = send(f"{operation}:concise", compact)
+        response_retries[operation]["status"] = "succeeded"
+        return result
+
+    with ThreadPoolExecutor(max_workers=1) as sources_worker:
+        references = sources_worker.submit(collect_public) if collect_public and alive() else None
+        prior = plan.get("prior_evidence") or {}
+        plan_payload = {
+            "task": "Interpret this objective and propose distinct specialists with testable success criteria. "
+                    "Use objective-specific roles. Treat unsupplied external sources as gaps." + (
+                        " Propose objective-specific implementation alternatives and measurable evaluation." if generate_workspace else ""),
+            "objective": plan["objective"], "constraints": plan.get("constraints", []), "experiment": experiment_context,
+            "prior_outcome": {field: prior[field] for field in ("outcome", "evidence", "receipt_sha256") if field in prior} or None,
+        }
+        if registered is not None:
+            plan_payload["registered_development_contract"] = registered
+            plan_payload["task"] += (
+                " For this registered decision experiment, select at most two specialists, including one "
+                "who will propose a bounded Boolean decision expression; explain applicable features and testable limitations."
+            )
+        if strict_completeness:
+            plan_payload["execution_requirements_instruction"] = (
+                "From this objective derive functions, concrete algorithm steps, datasets, dependencies, resource "
+                "bounds, deliverables, and an independent evaluation design with metric, baseline, workload, direction "
+                "and acceptance. Use stable IDs. A function, algorithm, or deliverable needs the planned workspace "
+                "file and, where useful, a top-level Python symbol. Prefer at most three distinct workspace paths "
+                "across all requirements; share a file for related requirements. State why a dataset or dependency is unnecessary "
+                "if omitting it. Do not infer data access, installed dependencies, resources or evaluation approval."
+            )
+        if python_draft:
+            plan_payload["python_evaluation_draft_instruction"] = (
+                "If the objective fits an independent numerical Python workload, propose a typed "
+                "python_evaluation_proposal with descriptive dataset, reference_baseline and resource_profile slugs; "
+                "choose MAE/RMSE with no cutoff or Recall@K/NDCG@K with an explicit cutoff. Request only what "
+                "the objective needs. Do not supply labels or claim that any resource is available. Use null "
+                "if the objective cannot be interpreted as one of these metrics."
+            )
+        if selector is not None:
+            plan_payload["approved_python_package_selector"] = selector
+            plan_payload["approved_resource_requirements"] = approved_requirements_context
+            plan_payload["execution_requirements_instruction"] += (
+                " Copy each approved_resource_requirements item verbatim into execution_requirements.requirements; "
+                "state additional unmet prerequisites separately. An approved selector does not authorize dependencies. "
+                "Use only Python .py source and optional .py tests for guest workspace paths. Keep final reports "
+                "and measured conclusions outside the workspace; they follow independent evaluation."
+            )
+            plan_payload["python_evaluation_draft_instruction"] += (
+                " If this objective fits, use these exact approved development selector values. "
+                "Do not replace the baseline, dataset, resource profile, metric, cutoff or threshold. "
+                "If the package does not address the objective, use null and explain the blocker."
+            )
+        proposal_contract = ObjectiveExecutionProposal if strict_completeness else ObjectiveProposal
+        if specialist_policy is not None:
+            proposal_contract = ObjectiveAllocationExecutionProposal if strict_completeness else ObjectiveAllocationProposal
+            plan_payload["reasoning_request_instruction"] = (
+                "Assign each specialist priority 1–10 and a minimum and requested reasoning envelope for model_tokens, "
+                "model_calls, and context_bytes. Matching the signed ceilings is not required. Set a genuine minimum "
+                "and account for the serialized response schema overhead. These are planning requests, not permission "
+                "to use tools, storage, data, or execution."
+            )
+            plan_payload["per_specialist_reasoning_ceilings"] = {
+                "model_tokens": per_agent.model_tokens, "model_calls": per_agent.model_calls,
+                "context_bytes": per_agent.context_bytes, "max_active": max_active,
+            }
+        if python_draft:
+            proposal_contract = (ObjectiveAllocationPythonDraftProposal if specialist_policy is not None
+                                 else ObjectivePythonDraftProposal)
+        if compact_approved_plan:
+            # The reviewed input/metric rules are already known. Don't force a
+            # provider to echo them or an entire duplicate schema under its cap.
+            plan_payload.pop("execution_requirements_instruction", None)
+            plan_payload.pop("python_evaluation_draft_instruction", None)
+            plan_payload.pop("approved_resource_requirements", None)
+            plan_payload["task"] = (
+                "Decide whether the exact approved development package fits this objective. If yes, assign one "
+                "builder and provide only the concrete function, algorithm and deliverable requirements for the "
+                "executable workspace. Each needs a .py path; reuse one file where practical. "
+                "Use short requirements, one success criterion and one question. List only extra prerequisites; "
+                "do not repeat the supplied package requirements or request Markdown/report files in the guest. "
+                "State briefly why no extra dependencies are needed, or list them. The application writes the final report."
+            )
+            proposal_contract = ApprovedPythonWorkspacePlan
+        planning_stop = None
+        try:
+            proposal = ask("plan", runtime.plan_route_id, "plan", plan_payload, proposal_contract, 1800)
+            if compact_approved_plan:
+                if proposal.uses_approved_package:
+                    try:
+                        proposal = _expand_approved_python_plan(proposal, selector, approved_requirements)
+                    except ValueError:
+                        planning_stop, proposal = "objective_requirements_missing", None
+                else:
+                    planning_stop, proposal = "approved_python_package_not_selected", None
+        except GatewayError as error:
+            planning_stop = model_stop_reason(error)
+            if not planning_stop:
+                raise
+            proposal = None
+        public_sources, unresolved = references.result() if references else ([], [])
+    execution_requirements = proposal.execution_requirements if strict_completeness and proposal else None
+    requirement_receipt = objective_requirements_receipt(execution_requirements) if execution_requirements else None
+    specs, seen = eligible_objective_specialists(proposal, runtime)
+    if specialist_policy is None and budget.max_calls is not None:
+        specs = specs[:budget.max_calls - 1]
+    if not specs and proposal:
+        raise ValueError("The objective plan has no eligible specialists.")
+    initial_indices = (list(range(len(specs))) if specialist_policy is None else reserve_reasoning([
+        (assignment_id(index), index, spec.resource_request) for index, spec in enumerate(specs)
+    ]))
+
+    def investigate(index, spec, feedback=(), parent=None, *, parent_agent=None, reason=None, iteration=0):
+        task_id = assignment_id(index)
+        assignments[task_id] = {"id": task_id, "role": spec.role, "question": spec.question, "profile": spec.profile,
+                                "parent_id": parent_agent, "iteration": iteration,
+                                "creation_reason": reason or "The research plan assigned this investigation."}
+        internal = gather(str(index), spec.question)
+        sources = [*internal[:2 if public_sources else 5], *public_sources]
+        model = runtime.model_profiles[spec.profile]
+        workspace_context = {} if not generate_workspace else {"workspace_request": (
+            "Provide the smallest complete prototype for your specific assignment. Aim for at most three files "
+            "unless the required paths listed below need more. Use at most 65 total lines of code. "
+            "Include a source entrypoint and a public development test. Add dependency or configuration files only if required. "
+            "Pin dependencies explicitly when needed. Include a measurable metric, a comparable baseline, an acceptance threshold and proposed representative workloads. "
+            "Never embed credentials, protected tests, protected inputs, or claims of execution. Keep descriptions short and return a single JSON object. "
+            "If a parent is provided, revise its files and explain the change in the hypothesis."), "parent_workspace": parent}
+        if registered is not None:
+            workspace_context["registered_development_contract"] = registered
+            workspace_context["workspace_request"] = (
+                "Return one workspace containing just one source file named candidate.py. The exact file content "
+                "must be a single Python Boolean expression: comparisons between approved named integer features "
+                "or integer literals combined with and, or or not. No imports, functions, statements, loops, "
+                "arithmetic, dependencies or additional source. Use only the named features. State a concise "
+                "hypothesis, suggested test and assumptions. The evaluator owns the baseline, labels and metrics."
+            )
+        if selector is not None:
+            workspace_context["approved_python_package_selector"] = selector
+            workspace_context["approved_resource_requirements"] = approved_requirements_context
+            workspace_context["workspace_request"] += (
+                " Use the supplied reference, metric and inputs. The evaluator supplies the baseline; do not guess "
+                "its algorithm from the selector or invent data, evaluation answers or approvals. "
+                "Place only Python .py source and optional .py tests in the guest workspace. The entrypoint gets "
+                "the feature, prediction and optional artifact paths as sys.argv[1], sys.argv[2] and sys.argv[3]. "
+                "Write an ordered JSON list with one prediction per development case at the prediction path. "
+                "Do not score the candidate or read protected answers; the independent evaluator owns scoring. "
+                "The optional artifact path is for an approved model artifact, not a report."
+            )
+            if scalar_reference is not None:
+                # The compiler adds this marker for the verified scalar import,
+                # not from a model's proposed input shape. Describe fields only.
+                workspace_context["workspace_request"] += (
+                    " The approved input is JSON with exactly two arrays, training and development. "
+                    "A training row has sample_id, features (ordered numeric list), and target (number). "
+                    "A development row has sample_id and features only; it has no target. "
+                    "Fit on training only and predict in the original development order. "
+                    "Read the numeric feature arrays by position; do not expect named columns or labels. "
+                    "Write a strict UTF-8 JSON array of finite numbers only (not identifiers, null, bool, "
+                    "NaN or infinity), in development-row order."
+                )
+        if requirement_receipt is not None:
+            workspace_context["objective_execution_requirements"] = requirement_receipt["requirements"]
+            workspace_context["required_workspace_paths"] = sorted({
+                item.source_path for item in execution_requirements.requirements if item.source_path is not None
+            })
+            workspace_context["workspace_request"] += (
+                " Include every compatible required workspace path with the requested artifact and top-level symbols. "
+                "Report an incompatible path as a blocker; do not smuggle other file types into the guest. "
+                "Satisfy the objective execution requirements, not just a plausible subroutine. "
+                "Do not simulate missing resources or claim that a declared symbol proves behavior."
+            )
+        selected_evidence = None
+
+        def record_sent_evidence(rows):
+            nonlocal selected_evidence
+            selected_evidence = {source["id"] for source in rows}
+
+        finding = ask("specialist", runtime.specialist_route_by_logical_model[model], task_id, {
+            "task": "Develop competing benign approaches and testable hypotheses. Use exact quotations from "
+                    "supplied evidence. Keep each field concise. Leave prototype null when a decision expression is sufficient. "
+                    "Make gaps explicit. A prototype is inert review text and must not contain "
+                    "exploit code, credential collection, bypass instructions, or network actions.",
+            "objective": plan["objective"], "specialist": spec.model_dump(exclude={"resource_request"}),
+            "criteria": proposal.success_criteria,
+            "constraints": plan.get("constraints", []),
+            "experiment": experiment_context,
+            "experiment_instruction": ("Provide a decision_expression, a single Python boolean expression using only the named integer features, "
+                                       "integer literals, arithmetic, comparison, and/or/not and conditionals. No calls, imports, loops or attributes. "
+                                       "A fixed interpreter compares it with the baseline. Leave decision_rule null when supplying code.") if benchmark else None,
+            "evidence": [{key: value for key, value in source.items() if key != "retrieved_at"}
+                         for source in sources], "earlier_audit": feedback, **workspace_context,
+        }, WorkspaceSpecialistResult if generate_workspace else SpecialistResult,
+            (3500 if registered else STRUCTURED_SPECIALIST_MAX_OUTPUT_TOKENS) if generate_workspace else 2400, assignment=assignments[task_id],
+            record_sources=record_sent_evidence if specialist_policy is not None else None)
+        if selected_evidence is not None:
+            sources = [source for source in sources if source["id"] in selected_evidence]
+        audits = [{"specialist_id": task_id, "approach": item.title, **audit_approach(item, sources)}
+                  for item in finding.approaches]
+        if benchmark and alive():
+            for audit, candidate in zip(audits, finding.approaches):
+                recipe = candidate.decision_expression or candidate.decision_rule
+                if recipe is not None:
+                    audit["experiment"] = evaluate_decision_rule(benchmark, recipe)
+                    audit["experiment_executed"] = "candidate_correct" in audit["experiment"]
+                else:
+                    audit["experiment"] = {"status": "missing_recipe"}
+        return task_id, spec, sources, finding, audits
+
+    def record_workspace(run, parent_sha256=None):
+        if generate_workspace:
+            task_id, spec, _, finding, _ = run
+            approach = finding.approaches[0]
+            manifest = approach.workspace.manifest(parent_sha256)
+            if registered is not None:
+                from ..evaluation.registered_decision_contract import baseline_manifest
+                from ..experiments.restricted_decision import compile_guest_decision, restricted_workspace_source
+                try:
+                    code = restricted_workspace_source(manifest, expected_version=manifest["version_sha256"])
+                    candidate = compile_guest_decision(code, tuple(registered["feature_names"]))
+                    baseline = baseline_manifest()
+                    source = restricted_workspace_source(baseline, expected_version=baseline["version_sha256"])
+                    if candidate == compile_guest_decision(source, tuple(registered["feature_names"])):
+                        return
+                except ValueError:
+                    return
+                if not workspace_versions:
+                    workspace_versions.append(baseline | {"title": "Registered baseline",
+                        "hypothesis": "Reference policy, not generated by the candidate.",
+                        "proposed_test": "Score against the same independent development dataset.",
+                        "specialist_id": task_id, "specialist_role": "Registered comparator"})
+            if strict_completeness:
+                completeness_checks[task_id] = assess_objective_workspace(
+                    requirements=execution_requirements, manifest=manifest, expected_version=manifest["version_sha256"],
+                    approved_requirements=approved_requirements,
+                )
+            workspace_versions.append(manifest | {
+                "title": approach.title, "hypothesis": approach.hypothesis, "proposed_test": approach.proposed_test,
+                "specialist_id": task_id, "specialist_role": spec.role})
+
+    with ThreadPoolExecutor(max_workers=max(1, min(max_active, len(initial_indices)))) as pool:
+        futures = [pool.submit(investigate, index, specs[index]) for index in initial_indices]
+        runs, failures = [], []
+        first_failure = None
+        for index, future in zip(initial_indices, futures, strict=True):
+            try:
+                run = future.result()
+                runs.append(run)
+                record_workspace(run)
+            except GatewayError as error:
+                identity = assignment_id(index)
+                reason = model_stop_reason(error)
+                if not reason:
+                    first_failure = first_failure or error
+                failures.append(assignments[identity] | {"status": "skipped" if reason else "failed",
+                                "error": type(error).__name__, "failure_reason": reason})
+        if not runs and first_failure:
+            raise first_failure
+
+    audits = [item for _, _, _, _, checks in runs for item in checks]
+    decisions = []
+    preceding_round = runs
+    iterations = budget.max_iterations if budget.max_calls is None else min(
+        budget.max_iterations, budget.max_calls - len(runs) - 1)
+    for index in range(iterations if not failures else 0):
+        gaps = [(spec, item) for _, spec, _, _, checks in preceding_round for item in checks
+                if not item["matching_quotes"] or item["unverified_citations"]
+                or item.get("experiment", {}).get("status") in (
+                    "no_development_gain", "invalid_feature", "invalid_expression", "missing_recipe")]
+        structural_gaps = [(spec, item) for _, spec, _, _, checks in preceding_round for item in checks
+                           if completeness_checks.get(item["specialist_id"], {}).get("next_action") == "revise_workspace"]
+        if structural_gaps:
+            gaps = structural_gaps
+        elif strict_completeness:
+            # Never ask a model to invent dataset/evaluator authorization.
+            gaps = [pair for pair in gaps if completeness_checks.get(pair[1]["specialist_id"], {}).get("next_action")
+                    != "request_resources"]
+        review_workspace = not gaps and generate_workspace and not strict_completeness and index == 0
+        if review_workspace:
+            gaps = [(spec, item) for _, spec, _, _, checks in preceding_round for item in checks]
+        if not gaps:
+            break
+        parent_id = gaps[0][1]["specialist_id"]
+        followup = next((result.followup for task_id, _, _, result, _ in preceding_round if result.followup
+                         and (not durable_grants or task_id == parent_id)
+                         and result.followup.profile in runtime.model_profiles
+                         and (result.followup.role.casefold(), result.followup.question.casefold()) not in seen), None)
+        if followup is None and durable_grants:
+            decisions.append({"status": "deferred_no_durable_parent_proposal",
+                              "parent_specialist_id": parent_id, "prior_audit_sha256": fingerprint(audits)})
+            break
+        if followup is None:
+            spec, gap = gaps[0]
+            followup = SpecialistProposal(
+                role="Experimental follow-up" if "experiment" in gap or review_workspace else "Evidence follow-up",
+                question=f"Reassess {gap['approach']} and propose a distinct testable improvement. {spec.question}"[:1200],
+                profile=spec.profile,
+            )
+            if (followup.role.casefold(), followup.question.casefold()) in seen:
+                break
+        seen.add((followup.role.casefold(), followup.question.casefold()))
+        decisions.append({"reason": ("Review the generated workspace and strengthen its proposed tests before isolated execution."
+                                      if review_workspace else "Previous evidence checks found a citation gap or a candidate without a development gain."),
+                          "role": followup.role, "prior_audit_sha256": fingerprint(audits)})
+        if structural_gaps:
+            decisions[-1]["reason"] = "Revise the workspace to address concrete objective completeness findings."
+        feedback = [{name: item[name] for name in ("approach", "matching_quotes", "unverified_citations", "experiment")
+                     if name in item} for item in audits[-4:]]
+        if structural_gaps:
+            check = completeness_checks[gaps[0][1]["specialist_id"]]
+            feedback.append({"objective_completeness_findings": check["findings"]})
+        parent = next((version for version in reversed(workspace_versions)
+                       if version["specialist_id"] == gaps[0][1]["specialist_id"]), None) if generate_workspace else None
+        child_index = len(specs) + index
+        if specialist_policy is not None and not reserve_reasoning([
+            (assignment_id(child_index), child_index, demands[parent_id]),
+        ]):
+            decisions[-1]["status"] = "deferred_reasoning_budget"
+            break
+        try:
+            followup_run = investigate(child_index, followup, feedback, parent,
+                parent_agent=parent_id, reason=decisions[-1]["reason"], iteration=index + 1)
+        except GatewayError as error:
+            identity = assignment_id(child_index)
+            reason = model_stop_reason(error)
+            failures.append(assignments[identity] | {"status": "skipped" if reason else "failed",
+                            "error": type(error).__name__, "failure_reason": reason})
+            break
+        runs.append(followup_run)
+        record_workspace(followup_run, parent["version_sha256"] if parent else None)
+        audits.extend(followup_run[4])
+        preceding_round = [followup_run]
+
+    summaries = []
+    for task_id, spec, sources, result, _ in runs:
+        approaches = []
+        for approach in result.approaches:
+            record = approach.model_dump(exclude={"workspace"})
+            prototype = getattr(approach, "prototype", None)
+            record["prototype_sha256"] = sha256(prototype.encode()).hexdigest() if prototype else None
+            approaches.append(record)
+        summaries.append(assignments[task_id] | {"status": "investigated",
+                          "evidence": sources, "approaches": approaches, "open_questions": result.open_questions})
+    measured = [item for item in audits if item["experiment_executed"]]
+    best = max(measured, key=lambda item: item["experiment"]["candidate_correct"], default=None)
+    experiment_selection = None
+    if best:
+        result = best["experiment"]
+        improved = result["status"] == "development_gain"
+        experiment_selection = {
+            "status": "development_gain" if improved else "no_qualifying_candidate",
+            "selected_approach": best["approach"] if improved else None,
+            "candidate_sha256": result["candidate_sha256"] if improved else None,
+            "cohort_sha256": result["cohort_sha256"],
+        }
+        if improved and benchmark.validation_cases and alive():
+            finalist = next(candidate.decision_expression or candidate.decision_rule
+                            for task_id, _, _, finding, checks in runs for candidate, check in zip(finding.approaches, checks, strict=True)
+                            if task_id == best["specialist_id"] and check is best)
+            validation = evaluate_decision_rule(benchmark, finalist, cases=benchmark.validation_cases)
+            experiment_selection["validation"] = validation
+            if validation["status"] == "development_gain" and alive():
+                holdout = evaluate_decision_rule(benchmark, finalist, cases=benchmark.holdout_cases)
+                experiment_selection["holdout"] = holdout
+                experiment_selection["status"] = ("confirmed_decision_improvement" if holdout["status"] == "development_gain"
+                                                  else "no_qualifying_candidate")
+            elif validation["status"] != "development_gain":
+                experiment_selection["status"] = "no_qualifying_candidate"
+    gaps = []
+    if not public_sources and not any(item["evidence"] for item in summaries):
+        gaps.append("No project excerpts or authorized public references were acquired for this run.")
+    if not measured:
+        gaps.append("No experimental result was measured for this objective.")
+    if generate_workspace:
+        gaps.append("Generated programs require an isolated runner and independent evaluator acceptance.")
+        if registered is None:
+            gaps.append("Evaluator-owned test inputs and an authorized execution target have not been pinned.")
+        elif not workspace_versions:
+            gaps.append("No generated workspace satisfied the registered decision profile.")
+        else:
+            gaps.append("Awaiting independent binding and sandbox results for the registered development contract.")
+    limits = ([{"reason": planning_stop, "stage": "planning"}] if planning_stop else []) + [
+        {"reason": item["failure_reason"], "stage": "specialist", "role": item["role"]}
+        for item in failures if item["failure_reason"]]
+    completeness_receipt = {}
+    if strict_completeness:
+        checks = [{"workspace_version_sha256": manifest["version_sha256"], "specialist_id": manifest["specialist_id"],
+                   **completeness_checks[manifest["specialist_id"]]} for manifest in workspace_versions]
+        preferred_action = next((action for action in ("review_admission", "request_resources", "revise_workspace")
+                                 if any(check["next_action"] == action for check in checks)), "investigate")
+        completeness_receipt["objective_completeness"] = {
+            "version": 1, "next_action": preferred_action, "workspaces": checks, **(requirement_receipt or {}),
+        }
+    reasoning_receipt = {}
+    if specialist_policy is not None:
+        if deferred:
+            gaps.append("One or more specialists were deferred because their reasoning minimums did not fit.")
+        reasoning_receipt["local_reasoning_allocation"] = {
+            "authority": "fenced_ledger_required" if durable_grants else "local_planning_only",
+            "plan_id": str(plan_id),
+            "proposal_sha256": fingerprint(proposal.model_dump(mode="json")) if proposal is not None else None,
+            "policy_sha256": fingerprint(specialist_policy.model_dump(mode="json")),
+            "max_active": min(max_active, len(initial_indices)),
+            "granted": [{"specialist_id": key, **asdict(value), "requests": local_requests.get(key, 0)}
+                        for key, value in sorted(grants.items())],
+            "deferred": sorted(deferred),
+            "planner_output_tokens_reserved": planner_reserved.model_tokens,
+            "planner_requests": planner_reserved.model_calls,
+            "limitations": ["Provider token admissions use the separately approved durable ledger.",
+                            "No workspace, artifact, guest time, or tool authorization is allocated here."],
+        }
+    return {**completeness_receipt, **reasoning_receipt, "review_kind": "live_objective_study",
+            "proposal": proposal.model_dump() if proposal else None,
+            "specialists": summaries, "citation_audit": audits, "iteration_history": decisions,
+            "specialist_failures": failures,
+            "experimental_workspaces": workspace_versions,
+            "hypotheses": prioritize_hypotheses(runs, proposal.success_criteria if proposal else []), "resource_gaps": gaps,
+            "research_status": ("partial" if runs else "awaiting_guidance") if limits or deferred else "reviewed",
+            "model_limits": limits, "response_retries": [response_retries[key] for key in sorted(response_retries)],
+            "collected_public_sources": public_sources,
+            "execution_status": ("measured" if measured else "blocked" if generate_workspace else "unverified"),
+            "experiment_selection": experiment_selection,
+            "model_routes": [{"route_id": route.route_id, "model": route.model, "feature": route.feature}
+                             for route in getattr(getattr(runtime, "config", None), "routes", ())],
+            "public_reference_issues": unresolved,
+            "adaptive_decision": decisions[-1] if decisions else None,
+            "observation": ("Specialists proposed approaches and hypotheses. Quotation checks are recorded separately."
+                            if runs else "Research stopped before specialists could publish approaches. Available evidence was retained."),
+            "limitations": ["An exact citation match verifies the quotation, not the conclusion.",
+                            "Confirmation covers only the supplied validation and holdout cases.",
+                            "Only bounded decision expressions enter the interpreter. General prototype source is inert."]}

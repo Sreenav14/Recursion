@@ -84,7 +84,10 @@ class ArtifactRecord:
 class Store:
     """The API layer's own state. One instance per app; no globals."""
 
-    def __init__(self, objects: ObjectStorage | None = None) -> None:
+    def __init__(
+        self, objects: ObjectStorage | None = None, *, fresh_knowledge_workspace: UUID | None = None,
+    ) -> None:
+        self._fresh_knowledge_workspace = fresh_knowledge_workspace
         self.objects = objects if objects is not None else MemoryObjectStorage()
         self.workspaces: dict[UUID, WorkspaceRecord] = {}
         self.projects: dict[UUID, ProjectRecord] = {}
@@ -143,6 +146,8 @@ class Store:
     def write_blob(self, bucket: str, workspace_id: UUID, project_id: UUID, content: bytes) -> ObjectRef:
         digest = sha256_hex(content)
         key = f"{workspace_id}/{project_id}/{digest}"
+        if bucket == "ar-sources" and workspace_id == self._fresh_knowledge_workspace:
+            key = "project-knowledge-v1/" + key
         version = self.objects.put(bucket, key, content)
         return ObjectRef(bucket, key, version, digest, len(content))
 

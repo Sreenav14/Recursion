@@ -29,9 +29,11 @@ export interface CampaignEvent {
   created_at: string;
 }
 
-export type ParsedFrame =
+type ResetCursor = Pick<CampaignView, "event_sequence">;
+
+type ParsedFrame =
   | { kind: "event"; event: CampaignEvent }
-  | { kind: "snapshot_reset"; view: CampaignView };
+  | { kind: "snapshot_reset"; view: ResetCursor };
 
 /**
  * Ordered, deduplicated event log. `cursor` is the highest *contiguous*
@@ -77,7 +79,7 @@ export class EventLog {
   }
 }
 
-export interface RawFrame {
+interface RawFrame {
   id?: string;
   event?: string;
   data: string;
@@ -108,18 +110,22 @@ export function splitFrames(buffer: string): { frames: RawFrame[]; rest: string 
 }
 
 export function parseFrame(frame: RawFrame): ParsedFrame | null {
-  let data: Record<string, unknown>;
+  let decoded: unknown;
   try {
-    data = JSON.parse(frame.data) as Record<string, unknown>;
+    decoded = JSON.parse(frame.data);
   } catch {
     return null;
   }
+  if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) return null;
+  const data = decoded as Record<string, unknown>;
   if (frame.event === "snapshot_reset") {
-    return { kind: "snapshot_reset", view: data as unknown as CampaignView };
+    const head = data.event_sequence;
+    if (typeof head !== "number" || !Number.isSafeInteger(head) || head < 0) return null;
+    return { kind: "snapshot_reset", view: { event_sequence: head } };
   }
   const sequence =
     typeof data.sequence === "number" ? data.sequence : Number(frame.id);
-  if (!Number.isInteger(sequence) || sequence < 1) return null;
+  if (!Number.isSafeInteger(sequence) || sequence < 1) return null;
   const payload =
     typeof data.payload === "object" && data.payload !== null
       ? (data.payload as Record<string, unknown>)
@@ -138,7 +144,7 @@ export function parseFrame(frame: RawFrame): ParsedFrame | null {
   };
 }
 
-export interface StreamOptions {
+interface StreamOptions {
   url: string;
   /** Bearer credential from the session module (memory only). */
   bearer: string;
@@ -146,7 +152,7 @@ export interface StreamOptions {
   after: number;
   signal: AbortSignal;
   onEvent: (event: CampaignEvent) => void;
-  onSnapshotReset: (view: CampaignView) => void;
+  onSnapshotReset: (view: ResetCursor) => void;
   /** Called once the response is open and streaming. */
   onOpen?: () => void;
 }

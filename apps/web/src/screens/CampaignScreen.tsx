@@ -22,15 +22,17 @@ import { Chip, OutcomeChip, StatusChip } from "../components/ui/Status";
 import { Tabs } from "../components/ui/Tabs";
 import { formatMicros } from "../lib/budget";
 import { ApiError } from "../lib/problem";
-import { navigate } from "../lib/router";
+import { Link, navigate } from "../lib/router";
 import type { CampaignReportView, CampaignScope } from "../lib/types";
+import { ResearchRunHeader } from "./research/ResearchRunHeader";
 
-type CampaignTab = "research" | "experiments" | "agents" | "findings" | "report";
+type CampaignTab = "research" | "experiments" | "agents" | "resources" | "findings" | "report";
 
 const TABS: { id: CampaignTab; label: string }[] = [
-  { id: "research", label: "Research" },
+  { id: "research", label: "Activity" },
   { id: "experiments", label: "Experiments" },
   { id: "agents", label: "Agents" },
+  { id: "resources", label: "Resources" },
   { id: "findings", label: "Findings" },
   { id: "report", label: "Report" },
 ];
@@ -60,7 +62,8 @@ function ReportView({ report, scope }: { report: CampaignReportView; scope: Camp
   const validationBaseline = report.baseline_validation_recall_at_10 ??
     (hasHoldout ? null : report.baseline_recall_at_10);
   return (
-    <div className="grid gap-5">
+    <section className="studio-panel grid gap-5 p-4 sm:p-5" aria-label="Retrieval report">
+      <h2 className="studio-heading">Retrieval report</h2>
       <div className="flex flex-wrap items-center gap-2">
         <OutcomeChip outcome={report.outcome} independentlyEvaluated={report.verification_status === "independently_evaluated"} />
         <span className="text-sm text-muted">
@@ -72,7 +75,7 @@ function ReportView({ report, scope }: { report: CampaignReportView; scope: Camp
         </Button>
       </div>
       {downloadError ? <ProblemNotice error={downloadError} /> : null}
-      <div className="overflow-x-auto">
+      <div className="table-scroll" tabIndex={0} role="region" aria-label="Report score comparison">
         <table className="w-full border-collapse text-sm">
           <caption className="pb-2 text-left text-[13px] font-semibold">
             Recall@10 — the predeclared metric
@@ -158,7 +161,7 @@ function ReportView({ report, scope }: { report: CampaignReportView; scope: Camp
           Development evidence from splits supplied at freeze. Use public or synthetic data in this workspace.
         </p>
       )}
-    </div>
+    </section>
   );
 }
 
@@ -169,8 +172,7 @@ export function CampaignScreen({ scope }: { scope: CampaignScope }) {
   const project = useProject(scope);
   const [tab, setTab] = useState<CampaignTab>(initialTab);
   const view = campaign.data?.view;
-  const published = view?.verification_status === "independently_evaluated";
-  const report = useCampaignReport(scope, (published || tab === "report") && view?.status === "completed");
+  const report = useCampaignReport(scope, (tab === "report" || tab === "findings") && view?.status === "completed");
   const status = view?.status;
   const budget = useCampaignBudget(scope, tab === "research" || view?.durable ? view?.row_version : undefined,
     status === "running" || status === "finalizing" || status === "pausing" || (view?.durable === true && status === "draft"));
@@ -183,7 +185,7 @@ export function CampaignScreen({ scope }: { scope: CampaignScope }) {
   }, [queryClient, scope.workspaceId, scope.projectId, scope.campaignId]);
 
   const stream = useCampaignEvents(scope, reconcile, !!view);
-  const experiments = useCampaignExperiments(scope, view && (tab === "research" || tab === "experiments" || view.durable)
+  const experiments = useCampaignExperiments(scope, view && (tab === "experiments" || (tab === "research" && !view.durable))
     ? view.row_version : undefined);
   useEffect(() => {
     const sync = () => setTab(initialTab());
@@ -198,138 +200,79 @@ export function CampaignScreen({ scope }: { scope: CampaignScope }) {
     navigate(window.location.pathname + (query.size ? `?${query}` : ""));
   };
 
-  return (
-    <div className="grid min-w-0 grid-cols-1 gap-6">
-      <header className="grid gap-2">
-        <p className="font-mono text-xs text-subtle">campaign {scope.campaignId}</p>
-        {campaign.isPending ? (
-          <SkeletonRows rows={2} />
-        ) : campaign.isError ? (
-          <ProblemNotice error={campaign.error} />
-        ) : view ? (
-          <>
-            <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-xl font-semibold">{view.objective}</h1>
-              <span aria-live="polite" aria-atomic="true"><StatusChip status={view.status} /></span>
-              {view.outcome ? <OutcomeChip outcome={view.outcome}
-                independentlyEvaluated={view.verification_status === "independently_evaluated"} /> : null}
-              {view.frozen ? <Chip tone="info">inputs frozen</Chip> : null}
-            </div>
-            <p className="max-w-prose break-words text-sm text-muted">{view.hypothesis}</p>
-            {view.updated_at && <p className="text-xs text-subtle">
-              Updated <time dateTime={view.updated_at}>{new Date(view.updated_at).toLocaleString()}</time>
-            </p>}
-          </>
-        ) : null}
-      </header>
+  if (campaign.isPending) return <SkeletonRows rows={3} />;
+  if (campaign.isError) return <ProblemNotice error={campaign.error} />;
+  if (!view) return null;
 
-      {published ? (
-        report.isPending ? <SkeletonRows rows={4} /> :
-          report.isError ? <ProblemNotice error={report.error} /> :
-          report.data ? <ReportView report={report.data} scope={scope} /> : null
-      ) : view?.durable ? (
-        <section aria-label="Campaign progress" className="grid gap-3">
-          {project.data?.status === "active" && (role === "owner" || role === "developer") && (
-            <CampaignCommands campaign={view} streamStale={stream.stale} onOpenReport={() => openTab("report")} />
-          )}
-          <Notice tone={view.status === "failed" ? "failure" : "info"}>
-            {view.status === "queued" && "Waiting for a worker to start the campaign."}
-            {view.status === "running" && "Experiments are running or awaiting evaluation."}
-            {view.status === "finalizing" && "Checking the result and preparing the report."}
-            {view.status === "awaiting_approval" && "Waiting for a budget decision."}
-            {view.status === "pausing" && "Waiting for active work to settle."}
-            {view.status === "paused" && "Campaign paused."}
-            {view.status === "cancelling" && "Cancelling remaining work."}
-            {view.status === "cancelled" && "Campaign cancelled."}
-            {view.status === "failed" && "Campaign failed."}
-            {view.status === "draft" && "Campaign draft."}
-            {view.status === "completed" && "The report is being published."}
-          </Notice>
-          {view.wait_reason && <p className="text-sm text-muted">{view.wait_reason}</p>}
-          <BudgetCommitment figures={{
-            capMicros: budget.data?.limit_micros ?? view.budget_limit_micros,
-            spentMicros: budget.data?.spent_micros, reservedMicros: budget.data?.reserved_micros,
-            uncertainMicros: budget.data?.uncertain_micros,
-          }} />
-          {budget.isError && <ProblemNotice error={budget.error} />}
-          {project.data?.status === "active" && <BudgetRequest scope={scope} campaign={view} stale={stream.stale} />}
-        </section>
-      ) : view ? (
-        <Tabs tabs={TABS} active={tab} onChange={openTab} label="Campaign sections">
-            <div hidden={tab !== "research"} className={tab === "research" ? "grid min-w-0 gap-6" : "hidden"}>
-              <CampaignCommands campaign={view} streamStale={stream.stale} onOpenReport={() => openTab("report")} />
-              <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(14rem,19rem)]">
-                <div className="min-w-0">
-                  {!view.frozen ? <FreezePanel campaign={view} streamStale={stream.stale} /> :
-                    experiments.isPending ? <SkeletonRows rows={3} /> :
-                    experiments.isError ? <ProblemNotice error={experiments.error} /> :
-                    <ValidationNotebook experiments={experiments.data.items} />}
-                </div>
-                <aside className="grid min-w-0 gap-4 rounded-lg border border-line bg-panel p-4" aria-label="Campaign budget">
-                  <BudgetCommitment figures={{
-                    capMicros: budget.data?.limit_micros ?? view.budget_limit_micros,
-                    spentMicros: budget.data?.spent_micros,
-                    reservedMicros: budget.data?.reserved_micros,
-                    uncertainMicros: budget.data?.uncertain_micros,
-                  }} />
-                  {budget.isError && <ProblemNotice error={budget.error} />}
-                  <BudgetRequest scope={scope} campaign={view} stale={stream.stale} />
-                </aside>
-              </div>
-              <EventStreamPanel
-                events={stream.events}
-                state={stream.state}
-                stale={stream.stale}
-                lastConfirmedStatus={stream.lastConfirmedStatus}
-              />
-            </div>
+  const writable = project.data?.status === "active" && (role === "owner" || role === "developer");
+  const projectPath = `/w/${encodeURIComponent(scope.workspaceId)}/p/${encodeURIComponent(scope.projectId)}`;
+  const reportContent = view.status !== "completed" ? (
+    <Notice tone="info">{view.status === "failed" || view.status === "cancelled"
+      ? "This campaign ended without a report." : "The report will appear after the campaign completes."}</Notice>
+  ) : report.isPending ? <SkeletonRows rows={4} />
+    : report.isError ? (report.error instanceof ApiError && report.error.code === "REPORT_PENDING"
+      ? <Notice tone="info">The report is being published.</Notice>
+      : <section aria-label="Report unavailable" className="studio-panel grid justify-items-start gap-3 p-4">
+          <ProblemNotice error={report.error} />
+          <Button disabled={report.isFetching} onClick={() => void report.refetch()}>Check report again</Button>
+        </section>)
+    : report.data ? <ReportView report={report.data} scope={scope} /> : null;
 
-          {tab === "experiments" ? (
-            experiments.isPending ? <SkeletonRows rows={3} /> :
-              experiments.isError ? <ProblemNotice error={experiments.error} /> :
-              <ExperimentComparison key={scope.campaignId} experiments={experiments.data.items} />
-          ) : null}
+  return <div className="grid min-w-0 gap-5">
+    <ResearchRunHeader scope={scope} label="Research run · Retrieval" objective={view.objective} hypothesis={view.hypothesis}>
+      <div className="flex flex-wrap items-center gap-2">
+        <span aria-live="polite" aria-atomic="true"><StatusChip status={view.status} /></span>
+        {view.outcome && <OutcomeChip outcome={view.outcome}
+          independentlyEvaluated={view.verification_status === "independently_evaluated"} />}
+        {view.frozen && <Chip tone="info">Inputs frozen</Chip>}
+      </div>
+      {view.wait_reason && <p className="text-sm text-muted">{view.wait_reason}</p>}
+      {writable && <CampaignCommands campaign={view} streamStale={stream.stale} onOpenReport={() => openTab("report")} />}
+    </ResearchRunHeader>
 
-          {tab === "agents" ? (
-            <EmptyState
-              title="No agent-activity surface in this API slice yet"
-              description="Campaign activity is available on Research. Validation attempts are under Experiments."
-            />
-          ) : null}
+    <Tabs tabs={TABS} active={tab} onChange={openTab} label="Research workspace" appearance="studio" manualActivation>
+      <div hidden={tab !== "research"} className={tab === "research" ? "grid min-w-0 gap-5" : "hidden"}>
+        <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(14rem,20rem)]">
+          <section className="min-w-0 rounded-xl border border-line bg-panel p-4 sm:p-5">
+            <EventStreamPanel {...stream} />
+          </section>
+          <aside className="grid min-w-0 gap-3 rounded-xl border border-line bg-panel p-4 sm:p-5" aria-label="Research budget">
+            <BudgetCommitment figures={{
+              capMicros: budget.data?.limit_micros ?? view.budget_limit_micros,
+              spentMicros: budget.data?.spent_micros, reservedMicros: budget.data?.reserved_micros,
+              uncertainMicros: budget.data?.uncertain_micros,
+            }} />
+            {budget.isError && <ProblemNotice error={budget.error} />}
+            {writable && <BudgetRequest scope={scope} campaign={view} stale={stream.stale} />}
+          </aside>
+        </div>
+        {view.durable ? <DurableDraftReview scope={scope} draft={view.status === "draft"} writable={writable} />
+          : !view.frozen && writable ? <FreezePanel campaign={view} streamStale={stream.stale} />
+          : view.frozen && tab === "research" ? (experiments.isPending ? <SkeletonRows rows={3} /> :
+            experiments.isError ? <ProblemNotice error={experiments.error} /> :
+            <ValidationNotebook experiments={experiments.data.items} />) : null}
+      </div>
 
-          {tab === "findings" ? (
-            <EmptyState
-              title="No findings surface in this API slice yet"
-              description="The report contains the development outcome and split scores once the campaign completes."
-            />
-          ) : null}
-
-          {tab === "report" ? (
-            view.status !== "completed" ? (
-              <Notice tone="info">{view.status === "failed" || view.status === "cancelled" ?
-                "This campaign ended without a report." : "The report will appear after the campaign completes."}</Notice>
-            ) : report.isPending ? (
-              <SkeletonRows rows={4} />
-            ) : report.isError ? (
-              report.error instanceof ApiError && report.error.code === "REPORT_PENDING" ? (
-                <Notice tone="info">
-                  The report is being published.
-                </Notice>
-              ) : (
-                <ProblemNotice error={report.error} />
-              )
-            ) : report.data ? (
-              <ReportView report={report.data} scope={scope} />
-            ) : null
-          ) : null}
-        </Tabs>
-      ) : null}
-      {view?.durable && <DurableDraftReview scope={scope} draft={view.status === "draft"}
-        writable={project.data?.status === "active" && (role === "owner" || role === "developer")} />}
-      {view?.durable && <DurableCampaignActivity scope={scope} live={view.status === "draft"} />}
-      {view?.durable && (experiments.isError ? <ProblemNotice error={experiments.error} /> :
-        experiments.data && <ExperimentComparison key={scope.campaignId} experiments={experiments.data.items} />)}
-      {view?.durable && <EventStreamPanel {...stream} />}
-    </div>
-  );
+      {tab === "experiments" && (experiments.isPending ? <SkeletonRows rows={3} />
+        : experiments.isError ? <ProblemNotice error={experiments.error} />
+        : <ExperimentComparison key={scope.campaignId} experiments={experiments.data.items} />)}
+      {tab === "agents" && (view.durable
+        ? <DurableCampaignActivity key="agents" scope={scope} live={view.status === "draft"} section="agents" />
+        : <EmptyState title="No specialist records" description="This run uses the local retrieval workflow." />)}
+      {tab === "resources" && <section className="grid gap-3 rounded-xl border border-line bg-panel p-4 sm:p-5">
+        <h2 className="text-lg font-semibold">Evaluation inputs</h2>
+        <p className="text-sm text-muted">{view.frozen ? "Inputs are frozen for this retrieval run." : "Inputs are still in draft."}</p>
+        {view.protocol_id && <p className="break-all text-sm">Evaluation protocol · <code>{view.protocol_id}</code></p>}
+        <div className="flex flex-wrap gap-4 text-sm">
+          <Link className="text-brand underline" to={`${projectPath}?tab=knowledge`}>Project sources</Link>
+          <Link className="text-brand underline" to={`${projectPath}?tab=benchmarks`}>Benchmarks and protocols</Link>
+        </div>
+      </section>}
+      {tab === "findings" && <div className="grid gap-4">
+        {view.durable && <DurableCampaignActivity key="findings" scope={scope} live={view.status === "draft"} section="findings" />}
+        {reportContent}
+      </div>}
+      {tab === "report" && reportContent}
+    </Tabs>
+  </div>;
 }

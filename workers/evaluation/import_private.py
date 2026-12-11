@@ -62,17 +62,37 @@ def main() -> None:
             scope = Scope.parse(args.workspace_id, args.project_id)
             health = WorkerHealth(transaction, scope, "import")
             staging = StagedAssets(transaction, scope)
+            numeric_publisher = None
+            if args.serve and os.environ.get("RECURSION_ENABLE_NUMERIC_IMPORT") == "1":
+                from research.development.scoped_lab_python import _scoped_store
+                from research.api.bootstrap import build_s3_client
+                from research.evaluation.numeric_dataset_registration import ScopedDevelopmentPublisher
+
+                feature_creds = (os.environ["RECURSION_NUMERIC_FEATURE_ACCESS_KEY"],
+                                 os.environ["RECURSION_NUMERIC_FEATURE_SECRET_KEY"])
+                case_creds = (os.environ["RECURSION_NUMERIC_CASE_ACCESS_KEY"],
+                              os.environ["RECURSION_NUMERIC_CASE_SECRET_KEY"])
+                if not all((*feature_creds, *case_creds)) or feature_creds[0] == case_creds[0]:
+                    raise PermissionError("Configure separate feature and case import identities.")
+                numeric_publisher = ScopedDevelopmentPublisher(
+                    scope, _scoped_store("feature-import", scope, feature_creds, build_s3_client),
+                    _scoped_store("case-import", scope, case_creds, build_s3_client), staging)
+            numeric_health = WorkerHealth(transaction, scope, "numeric_import") if numeric_publisher else None
             stop = worker_stop_event() if args.serve else None
             while stop is not None and not stop.is_set():
                 try:
                     health.record("ready")
+                    if numeric_health:
+                        numeric_health.record("ready")
                     if process_queued_import(connection, s3, workspace_id=args.workspace_id, project_id=args.project_id,
-                                             staging=staging):
+                                             staging=staging, numeric_publisher=numeric_publisher):
                         continue
                 except (psycopg.OperationalError, PermissionError):
                     raise
                 except Exception as error:
                     health.record("degraded")
+                    if numeric_health:
+                        numeric_health.record("degraded")
                     print(f"Benchmark queue attempt failed ({type(error).__name__}).", file=sys.stderr)
                     stop.wait(10)
                     continue

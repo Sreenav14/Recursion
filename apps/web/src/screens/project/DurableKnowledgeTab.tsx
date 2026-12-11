@@ -65,7 +65,11 @@ export function DurableKnowledgeTab({ scope, archived }: { scope: ProjectScope; 
   if (!corpus) return <p role="status">No frozen corpora are available in this project.</p>;
 
   return (
-    <section aria-label="Knowledge search" className="grid gap-4">
+    <section aria-label="Knowledge search" className="studio-panel grid gap-4 p-4 sm:p-5">
+      <header>
+        <h2 className="text-[15px] font-semibold">Search indexed evidence</h2>
+        <p className="mt-1 text-sm text-muted">Search the saved revisions in the selected corpus. An uploaded source is not searchable here until it is indexed.</p>
+      </header>
       <Field label="Frozen corpus" htmlFor="knowledge-corpus">
         <Select id="knowledge-corpus" value={corpus} disabled={busy} onChange={(event) => {
           setSelected(event.target.value);
@@ -102,7 +106,9 @@ export function DurableKnowledgeTab({ scope, archived }: { scope: ProjectScope; 
           {build.isPending ? "Queueing…" : index.data.status === "failed" ? "Retry index" : "Build index"}
         </Button>
       </div>}
-      {readyIndex && <p role="status">{readyIndex.chunk_count} chunks indexed.</p>}
+      {readyIndex && <p role="status" className="text-sm text-muted">
+        Index ready. <span className="tnum font-medium text-ink">{readyIndex.chunk_count.toLocaleString()}</span> {readyIndex.chunk_count === 1 ? "excerpt" : "excerpts"} indexed.
+      </p>}
       {!!usage.data?.length && <details className="text-sm">
         <summary>Embedding usage</summary>
         <ul className="mt-2 grid gap-1">
@@ -139,11 +145,14 @@ export function DurableKnowledgeTab({ scope, archived }: { scope: ProjectScope; 
       {matches?.length === 0 && <p role="status">No matches found.</p>}
       {matches && matches.length > 0 && (
         <><p role="status">{matches.length} {matches.length === 1 ? "match" : "matches"} found.</p>
-        <ul className="grid min-w-0 gap-3">
-          {matches.map((hit) => <li key={hit.chunk_id} className="rounded-lg border border-line bg-panel p-4">
-            <p className="break-words font-semibold">{hit.source_name}</p>
-            <p className="mt-1 whitespace-pre-wrap break-words text-sm">{hit.excerpt}</p>
-            <p className="mt-2 break-all text-xs text-muted">Source version {hit.source_version_id}</p>
+        <ul aria-label="Evidence excerpts" className="min-w-0 divide-y divide-line border-y border-line">
+          {matches.map((hit) => <li key={hit.chunk_id} className="py-4">
+            <blockquote className="whitespace-pre-wrap break-words text-sm">{hit.excerpt}</blockquote>
+            <p className="mt-2 break-words text-xs font-semibold text-muted">{hit.source_name}</p>
+            <details className="mt-1 text-xs text-muted">
+              <summary className="w-fit cursor-pointer">Source version</summary>
+              <code className="mt-1 block break-all">{hit.source_version_id}</code>
+            </details>
           </li>)}
         </ul></>
       )}

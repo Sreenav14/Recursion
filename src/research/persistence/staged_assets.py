@@ -14,6 +14,13 @@ class StagedAssets:
         if bucket == "opensearch":
             prefix = f"{workspace.hex}-{project.hex}-"
             return fullmatch(rf"ar-cand-(?:campaign|development)-{prefix}[0-9a-f]{{32}}", key) is not None
+        if bucket in ("ar-sources", "ar-benchmarks"):
+            identity = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+            digest = r"[0-9a-f]{64}"
+            if bucket == "ar-sources":
+                return fullmatch(rf"research-features/{workspace}/{project}/{identity}/{identity}/{digest}", key) is not None
+            if key.startswith("research-development-cases/"):
+                return fullmatch(rf"research-development-cases/{workspace}/{project}/{identity}/{digest}", key) is not None
         prefixes = {
             "ar-artifacts": f"{workspace}/{project}/", "ar-reports": f"{workspace}/{project}/",
             "ar-holdout-queries": f"{workspace}/{project}/",

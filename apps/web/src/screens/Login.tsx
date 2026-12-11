@@ -1,10 +1,10 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useHealth } from "../api/queries";
 import { useSession } from "../api/session";
-import { navigate } from "../lib/router";
 import { Button } from "../components/ui/Button";
-import { Field, Textarea } from "../components/ui/Input";
+import { Field, Input } from "../components/ui/Input";
 import { Notice, ProblemNotice } from "../components/ui/Notice";
+import { Link } from "../lib/router";
 
 const MINT_SNIPPET = `$env:PYTHONPATH = 'src'
 @'
@@ -39,39 +39,54 @@ export function Login() {
   const [token, setToken] = useState("");
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
+  const submitting = useRef(false);
 
   const submit = async () => {
+    const candidate = token.trim();
+    if (!candidate || submitting.current) return;
+    submitting.current = true;
     setBusy(true);
     setError(null);
     clearNotice();
     try {
-      await signIn(token);
+      await signIn(candidate);
     } catch (err) {
       setError(err);
     } finally {
+      submitting.current = false;
       setBusy(false);
     }
   };
 
   return (
     <main className="mx-auto grid min-h-dvh w-full max-w-xl content-center gap-6 px-4 py-10">
-      <div>
-        <h1 className="text-[29px] font-semibold tracking-tight">Recursion</h1>
+      <header className="border-b border-line pb-5">
+        <p className="text-xs font-medium text-muted">Local workspace</p>
+        <h1 className="workspace-title">Recursion</h1>
         <p className="mt-1 text-muted">
-          Compare retrieval configurations and inspect their evidence in a local development workspace.
+          Plan research, review evidence, and compare experiments in your workspace.
         </p>
-      </div>
+      </header>
 
-      {health.data === false ? (
+      {health.data === false || health.isError ? (
         <Notice tone="warning">
-          The API server is unreachable. Start the API worker and check the development proxy port.
+          <p className="font-medium">The local API is not ready</p>
+          <p className="text-muted">Check that Recursion is running, then check the connection again.</p>
+          <Button
+            className="mt-2"
+            disabled={health.isFetching}
+            onClick={() => void health.refetch()}
+          >
+            {health.isFetching ? "Checking connection" : "Check connection"}
+          </Button>
         </Notice>
       ) : null}
       {notice ? <Notice tone="warning">{notice}</Notice> : null}
       {error ? <ProblemNotice error={error} /> : null}
 
       <form
-        className="grid gap-4 rounded-lg border border-line bg-panel p-5"
+        className="grid gap-4"
+        aria-busy={busy}
         onSubmit={(event) => {
           event.preventDefault();
           void submit();
@@ -82,23 +97,32 @@ export function Login() {
           htmlFor="token"
           hint="Held in memory only — never stored in the browser. A reload signs you out."
         >
-          <Textarea
+          <Input
             id="token"
             value={token}
-            onChange={(event) => setToken(event.target.value)}
-            placeholder="eyJhbGciOiJIUzI1NiIs…"
-            rows={3}
+            onChange={(event) => {
+              setToken(event.target.value);
+              setError(null);
+            }}
+            type="password"
+            readOnly={busy}
             autoComplete="off"
             spellCheck={false}
             className="font-mono text-xs"
           />
         </Field>
-        <Button type="submit" variant="primary" disabled={busy || token.trim() === ""}>
-          {busy ? "Verifying…" : "Sign in"}
-        </Button>
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <Button type="submit" variant="primary" disabled={busy || token.trim() === ""}>
+            Sign in
+          </Button>
+          <Link to="/sample" className="text-sm font-medium text-muted underline underline-offset-4">
+            View sample workspace
+          </Link>
+        </div>
       </form>
+      {busy ? <p className="text-sm text-muted" role="status">Verifying your token</p> : null}
 
-      <details className="rounded-lg border border-line bg-panel p-5">
+      <details className="border-t border-line pt-4">
         <summary className="cursor-pointer text-sm font-medium">
           Mint a local development token
         </summary>

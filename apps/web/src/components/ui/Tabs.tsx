@@ -1,15 +1,19 @@
-import { type KeyboardEvent, type ReactNode, useId } from "react";
+import { type KeyboardEvent, type ReactNode, useId, useState } from "react";
+import type { LucideIcon } from "lucide-react";
 
 interface TabsProps<T extends string> {
-  tabs: { id: T; label: string }[];
+  tabs: { id: T; label: string; icon?: LucideIcon; count?: number }[];
   active: T;
   onChange: (id: T) => void;
   children: ReactNode;
   label?: string;
+  appearance?: "studio";
+  manualActivation?: boolean;
 }
 
-export function Tabs<T extends string>({ tabs, active, onChange, children, label = "Sections" }: TabsProps<T>) {
+export function Tabs<T extends string>({ tabs, active, onChange, children, label = "Sections", appearance, manualActivation = false }: TabsProps<T>) {
   const id = useId();
+  const [focused, setFocused] = useState<T>();
   const onKey = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     let next = index;
     if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
@@ -20,12 +24,14 @@ export function Tabs<T extends string>({ tabs, active, onChange, children, label
     const tab = tabs[next];
     if (!tab) return;
     event.preventDefault();
-    onChange(tab.id);
+    if (!manualActivation) onChange(tab.id);
     document.getElementById(`${id}-tab-${tab.id}`)?.focus();
   };
   return (
     <div className="min-w-0">
-      <div role="tablist" aria-label={label} className="flex min-w-0 gap-1 overflow-x-auto border-b border-line">
+      <div role="tablist" aria-label={label}
+        onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(undefined); }}
+        className={`flex min-w-0 gap-1 overflow-x-auto overflow-y-hidden border-b border-line ${appearance === "studio" ? "studio-tabs" : ""}`}>
         {tabs.map((tab, index) => (
           <button
             key={tab.id}
@@ -34,16 +40,20 @@ export function Tabs<T extends string>({ tabs, active, onChange, children, label
             id={`${id}-tab-${tab.id}`}
             aria-controls={`${id}-panel`}
             aria-selected={active === tab.id}
-            tabIndex={active === tab.id ? 0 : -1}
+            tabIndex={(manualActivation ? focused ?? active : active) === tab.id ? 0 : -1}
+            onFocus={manualActivation ? () => setFocused(tab.id) : undefined}
             onClick={() => onChange(tab.id)}
             onKeyDown={(event) => onKey(event, index)}
-            className={`-mb-px shrink-0 border-b-2 px-3 py-2 text-[13px] font-medium ${
+            aria-label={tab.label}
+            className={`shrink-0 border-b-2 px-3 py-2 text-[13px] font-medium focus-visible:outline-offset-[-2px] ${
               active === tab.id
                 ? "border-brand text-ink"
                 : "border-transparent text-muted hover:text-ink"
             }`}
           >
+            {tab.icon && <tab.icon size={15} aria-hidden />}
             {tab.label}
+            {Boolean(tab.count) && <span className="text-xs text-muted" aria-hidden>{tab.count}</span>}
           </button>
         ))}
       </div>

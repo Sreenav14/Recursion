@@ -34,7 +34,9 @@ uv run --locked --extra agents --extra models --env-file .env research model-che
 uv run --locked --extra agents --extra models --env-file .env research research-live --config .local/model-runtime.json
 ```
 
-## Start the local data services
+## Container integration and deployment checks
+
+For normal local work, use the [uv-first workflow](docs/operations/local-development.md) at `http://127.0.0.1:5175`. The Compose commands in this section are for an explicitly selected integration or deployment environment. Running base Compose alongside the native workflow can create another set of data services.
 
 Copy `.env.example` to `.env` and fill in the local credentials. Use distinct strong passwords for the OpenSearch administrator and benchmark runner. Set `RECURSION_MINIO_KMS_SECRET_KEY` to a key name followed by a colon and 32 random bytes encoded as Base64. Save the key securely with the backup plan for the MinIO volume. Docker Desktop runs the Linux containers. [MinIO key format and recovery](https://github.com/minio/minio/blob/RELEASE.2025-10-15T17-29-55Z/docs/kms/IAM.md)
 
@@ -64,6 +66,18 @@ py tests/e2e/docker_benchmark.py
 The schema harness runs role bootstrap twice, applies Alembic, and runs the M1 through M6 PostgreSQL checks inside rolled-back transactions. It repeats the M2 checks after restarting PostgreSQL. The benchmark harness provisions the local candidate-index role, checks the execution image for labels, scores two runs in the offline evaluator container, and compares the reports before and after an OpenSearch restart. See [progress.md](progress.md) for which checks have run. Use the standalone [S3 contract test](tests/integration/s3_contract.py) after provisioning isolated artifact and evaluator credentials and an authorized S3 endpoint.
 
 ## Development
+
+### UV-first local development (Windows 11 / PowerShell / Docker Desktop)
+
+For everyday host-native Python and React development without rebuilding application Docker images, see the [local uv-first development guide](docs/operations/local-development.md). It runs PostgreSQL, OpenSearch, and MinIO in Docker (`recursion-dev` via `compose.dev.yaml` on loopback ports `15432`/`19200`/`19000`) while running FastAPI with auto-reload (`127.0.0.1:18000`), Vite HMR (`127.0.0.1:5175`), and trusted workers natively via `uv`:
+
+```powershell
+uv sync --locked --all-extras --group dev
+uv run --locked --all-extras research dev setup --migrate
+uv run --locked --all-extras research dev up --local-sign-in
+```
+
+### Container deployment overlays
 
 The campaign API can use the existing OpenSearch cluster for BM25 scoring. Start OpenSearch and stage its TLS CA using the benchmark setup, then provision the separate campaign identity. Pass a JSON document with `password` and `opendistro_security_roles: ["recursion_campaign"]` to `docker compose exec -T opensearch sh /run/recursion/bootstrap-benchmark.sh campaign` over stdin. Set the same password as `RECURSION_API_OPENSEARCH_PASSWORD` in the local environment. Launch the API with `docker compose -f compose.yaml -f compose.campaign-search.yaml up -d --build api`. The override supports stacking with the local web and model proposal overrides. Draft previews, candidate comparisons and evaluation share the selected ranker.
 
@@ -223,4 +237,4 @@ uv run --locked python -m unittest discover -s tests/integration -v
 
 See [planning.md](planning.md) for milestones, [research.md](research.md) for research findings, and [progress.md](progress.md) for measured results and open verification gates.
 
-Implemented code lives in `src/research/` with Docker entry points under `workers/`. Public fixtures live under `benchmarks/`, schema revisions under `migrations/`, and the React application under `apps/web/`. The Alembic head is `0053_import_claims`. M7 release engineering is deferred. See [progress.md](progress.md) for current verification and open gates.
+Implemented code lives in `src/research/` with Docker entry points under `workers/`. Public fixtures live under `benchmarks/`, schema revisions under `migrations/`, and the React application under `apps/web/`. The Alembic head is `0065_research_work_limits`. M7 release engineering is deferred. See [progress.md](progress.md) for current verification and open gates.

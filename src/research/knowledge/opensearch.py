@@ -17,7 +17,8 @@ SOURCE_FIELDS = ("chunk_id", "source_id", "source_version_id", "source_name", "e
 
 
 class OpenSearchKnowledgeIndex:
-    def __init__(self, operator: OpenSearchOperator, embedder=None):
+    def __init__(self, operator: OpenSearchOperator, embedder=None, *, fresh_knowledge_workspace=None):
+        self._fresh_knowledge_workspace = fresh_knowledge_workspace
         self._operator = operator
         self._embedder = embedder
         self.settings = {
@@ -38,13 +39,14 @@ class OpenSearchKnowledgeIndex:
     def local_embedding(self):
         return getattr(self._embedder, "local_only", False) is True
 
-    @staticmethod
-    def index_path(scope: Scope, build_id: UUID) -> str:
-        return f"/ar-knowledge-{scope.workspace_id.hex}-{scope.project_id.hex}-{build_id.hex}"
+    def _namespace(self, scope: Scope) -> str:
+        return "ar-project-v1" if scope.workspace_id == self._fresh_knowledge_workspace else "ar"
 
-    @staticmethod
-    def _findings_path(scope: Scope) -> str:
-        return f"/ar-memory-{scope.workspace_id.hex}-{scope.project_id.hex}"
+    def index_path(self, scope: Scope, build_id: UUID) -> str:
+        return f"/{self._namespace(scope)}-knowledge-{scope.workspace_id.hex}-{scope.project_id.hex}-{build_id.hex}"
+
+    def _findings_path(self, scope: Scope) -> str:
+        return f"/{self._namespace(scope)}-memory-{scope.workspace_id.hex}-{scope.project_id.hex}"
 
     def publish_finding(self, scope, finding, revision, document):
         index = self._findings_path(scope)

@@ -10,7 +10,7 @@ from .contracts import (
     ArtifactView, CorpusDocumentView, CorpusView, DatasetImportView, DatasetVersionView,
     ProtocolView, SourceVersionView, SplitSummary,
 )
-from .object_storage import ObjectRef, ObjectStorageError, sha256_hex
+from .object_storage import ObjectRef, ObjectStorageError, baseline_source_metadata_eligible, sha256_hex
 
 _SOURCE_VERSIONS = """
     SELECT v.id, s.id AS source_id, s.name,
@@ -42,16 +42,21 @@ class PostgresContentCatalog:
                 return []
             cursor, _ = authorized
             cursor.execute("""
-                SELECT id, metadata->>'name', media_type, bucket, object_key, object_version, sha256, size_bytes
+                SELECT id, metadata->>'name', media_type, bucket, object_key, object_version, sha256, size_bytes,
+                       retention_until IS NULL OR retention_until>clock_timestamp()
                 FROM ar.artifacts WHERE (workspace_id, project_id) = (%s, %s)
                     AND kind = 'manual_evidence' AND bucket = 'ar-artifacts' AND status = 'ready'
                     AND (%s::uuid IS NULL OR id = %s) AND (%s::uuid IS NULL OR id >= %s)
                 ORDER BY id LIMIT %s
             """, (*self._scope(scope), artifact, artifact, after, after, limit))
-            return [(ArtifactView(id=ident, workspace_id=scope.workspace_id, project_id=scope.project_id,
-                                  name=name, media_type=media_type, content_sha256=digest, size_bytes=size),
-                     ObjectRef(bucket, object_key, version, digest, size))
-                    for ident, name, media_type, bucket, object_key, version, digest, size in cursor.fetchall()]
+            records = []
+            for ident, name, media_type, bucket, key, version, digest, size, retained in cursor.fetchall():
+                ref = ObjectRef(bucket, key, version, digest, size)
+                eligible = retained and baseline_source_metadata_eligible(*self._scope(scope), ref, media_type)
+                records.append((ArtifactView(id=ident, workspace_id=scope.workspace_id, project_id=scope.project_id,
+                                             name=name, media_type=media_type, content_sha256=digest, size_bytes=size,
+                                             reference_baseline_source_eligible=True if eligible else None), ref))
+            return records
 
     def register_artifact(self, scope, who, storage, body, content, key):
         checksum = sha256_hex(content)
@@ -137,7 +142,8 @@ class PostgresContentCatalog:
                 ORDER BY v.dataset_id, v.revision
             """, params)
             return [DatasetVersionView(dataset_id=dataset, id=version, name=name, corpus_version_id=corpus,
-                                       splits=self._splits(splits), verification_status="frozen")
+                                       splits=self._splits(splits),
+                                       verification_status="development_only" if corpus is None else "frozen")
                     for dataset, version, name, corpus, splits in cursor.fetchall()]
 
     def dataset_imports(self, scope, who, import_id=None):
@@ -180,6 +186,56 @@ class PostgresContentCatalog:
             return ident
 
         ident = self._write(scope, who, "dataset_import", key, digest, save)
+        return next(iter(self.dataset_imports(scope, who, ident)), None) if ident else None
+
+    def numeric_import_ready(self, scope, who):
+        with self._authorize(scope.workspace_id, who) as authorized:
+            return bool(authorized and self._numeric_import_ready(authorized[0], scope))
+
+    def _numeric_import_ready(self, cursor, scope):
+        cursor.execute("""
+            SELECT EXISTS(SELECT FROM ar.worker_health
+                WHERE (workspace_id,project_id)=(%s,%s) AND capability='numeric_import'
+                  AND state='ready' AND expires_at>clock_timestamp())
+        """, self._scope(scope))
+        return cursor.fetchone() == (True,)
+
+    def queue_development_inputs(self, scope, who, key, *, name, content, spec):
+        digest = fingerprint([name, "development_inputs", spec])
+
+        return self._queue_prepared_inputs(scope, who, key, name, digest, lambda _: (content, spec))
+
+    def discover_development_inputs(self, scope, who, key, name, source, fetch):
+        def prepare(_):
+            from hashlib import sha256
+            from http.client import HTTPException
+            try:
+                content = fetch()
+            except (HTTPException, OSError, ValueError) as error:
+                raise Problem(503, "DATASET_SOURCE_UNAVAILABLE", "Dataset unavailable",
+                              "The public observations could not be retrieved and validated.") from error
+            return content, {"source_sha256": sha256(content).hexdigest()}
+
+        return self._queue_prepared_inputs(scope, who, key, name, fingerprint(["discover-v1", source]), prepare)
+
+    def _queue_prepared_inputs(self, scope, who, key, name, digest, prepare):
+        def ready(cursor):
+            if not self._numeric_import_ready(cursor, scope):
+                raise Problem(409, "NUMERIC_IMPORT_UNAVAILABLE", "Conflict",
+                              "The project's trusted numeric importer is not ready.")
+
+        def save(cursor, prepared):
+            ready(cursor)
+            content, spec = prepared
+            ident = uuid4()
+            cursor.execute("""
+                INSERT INTO ar.benchmark_imports
+                    (workspace_id, project_id, id, dataset_id, name, content, numeric_spec)
+                VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)
+            """, (*self._scope(scope), ident, uuid4(), name, content, json.dumps(spec)))
+            return ident
+
+        ident = self._write(scope, who, "dataset_import", key, digest, save, prepare=prepare, preflight=ready)
         return next(iter(self.dataset_imports(scope, who, ident)), None) if ident else None
 
     def protocols(self, scope, who, protocol_id=None, *, after=None, limit=None):

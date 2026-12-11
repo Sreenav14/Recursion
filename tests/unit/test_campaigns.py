@@ -13,7 +13,7 @@ from research.campaigns import (
     BudgetDenied, BudgetLedger, CampaignService, CampaignSpec, JobQueue,
     UnknownCampaign,
 )
-from research.campaigns.state import InvalidTransition, next_state
+from research.campaigns.state import EVENT_TYPES, STATES, TRANSITIONS, InvalidTransition, next_state
 from research.evaluation.registry import HoldoutRegistry
 from research.experiments.candidate import CandidateRanker, UnsupportedCandidate
 from research.experiments.config import CandidateConfig
@@ -87,6 +87,37 @@ class StateMachineTests(unittest.TestCase):
         self.assertEqual(campaign.status, "paused")
         self.assertFalse(campaign.executing)
         self.assertEqual(ranking_started, [])
+
+    def test_campaign_control_model(self):
+        # Freeze the public control contract independently of the production transition table.
+        expected = {
+            "draft": {"freeze": "draft", "start": "queued", "cancel": "cancelling"},
+            "queued": {"claim": "running", "cancel": "cancelling", "fail": "failed"},
+            "running": {"pause": "pausing", "request_approval": "awaiting_approval",
+                        "finalize": "finalizing", "cancel": "cancelling", "fail": "failed"},
+            "pausing": {"reconcile_pause": "paused", "cancel": "cancelling", "fail": "failed"},
+            "paused": {"resume": "queued", "cancel": "cancelling", "fail": "failed"},
+            "awaiting_approval": {"approve": "queued", "reject_approval": "paused",
+                                  "cancel": "cancelling", "fail": "failed"},
+            "finalizing": {"complete": "completed", "cancel": "cancelling", "fail": "failed"},
+            "cancelling": {"settle_cancel": "cancelled", "fail": "failed"},
+            "cancelled": {}, "completed": {}, "failed": {},
+        }
+        actions = {action for edges in expected.values() for action in edges}
+        self.assertEqual(set(STATES), set(expected))
+        self.assertEqual(set(EVENT_TYPES), actions)
+        self.assertEqual(set(TRANSITIONS), actions)
+        self.assertEqual({state for edges in TRANSITIONS.values() for state in edges}, set(expected) - {
+            "cancelled", "completed", "failed",
+        })
+        for state, edges in expected.items():
+            for action in sorted(actions):
+                with self.subTest(state=state, action=action):
+                    if action in edges:
+                        self.assertEqual(next_state(state, action), edges[action])
+                    else:
+                        with self.assertRaises(InvalidTransition):
+                            next_state(state, action)
 
     def test_happy_path_transitions(self):
         state = "draft"

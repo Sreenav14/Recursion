@@ -19,6 +19,10 @@ class PolicyDeniedError(GatewayError):
     """The spend policy refuses this route (e.g. metered under free_only)."""
 
 
+class ObjectiveModelBudgetExceeded(PolicyDeniedError):
+    """An objective has insufficient approved capacity for another call."""
+
+
 class PricingError(GatewayError):
     """No rate card for the route's version, or the route is unpriced."""
 
@@ -44,6 +48,17 @@ class QuotaExhausted(GatewayError):
 
 class ProviderDispatchError(GatewayError):
     """The adapter raised after dispatch; the outcome is uncertain."""
+
+
+RETRYABLE_RESPONSE_REASONS = frozenset({"output_truncated", "empty_output", "invalid_json", "invalid_structure"})
+
+
+class RejectedModelResponse(ProviderDispatchError):
+    """A recorded response arrived but could not be used."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
 
 
 class ProviderRateLimit(ProviderDispatchError):

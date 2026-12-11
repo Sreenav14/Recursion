@@ -1,0 +1,32 @@
+# Infrastructure-only development overlay for host-native uv + Vite development.
+# Usage:
+#   docker compose -p recursion-dev -f compose.yaml -f compose.dev.yaml up -d postgres opensearch object-store
+#
+# All host bindings are strictly loopback (127.0.0.1) on non-default ports so
+# existing pilot/production stacks and local services remain undisturbed.
+# Attaches dev-only infrastructure containers to a bridge network so Docker
+# Desktop can publish loopback host ports without weakening compose.yaml's
+# internal production networks.
+
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:${RECURSION_POSTGRES_PORT:-15432}:5432"
+    networks:
+      - dev-host
+
+  opensearch:
+    ports:
+      - "127.0.0.1:${RECURSION_OPENSEARCH_PORT:-19200}:9200"
+    networks:
+      dev-host: {}
+
+  object-store:
+    ports:
+      - "127.0.0.1:${RECURSION_S3_PORT:-19000}:9000"
+    networks:
+      - dev-host
+
+networks:
+  dev-host:
+    driver: bridge

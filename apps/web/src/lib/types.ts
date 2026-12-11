@@ -14,6 +14,7 @@
 export interface WorkspaceView {
   id: string;
   name: string;
+  durable?: boolean;
 }
 
 export interface WorkerCapability {
@@ -65,7 +66,7 @@ export interface KnowledgeUsage {
 export interface DatasetVersionView {
   id: string;
   dataset_id: string;
-  corpus_version_id: string;
+  corpus_version_id: string | null;
   status: "ready";
   splits: { split: string; question_count: number; sha256: string }[];
 }
@@ -280,6 +281,7 @@ export interface KnowledgeHit {
 }
 
 export interface ArtifactView {
+  reference_baseline_source_eligible?: boolean;
   id: string;
   workspace_id: string;
   project_id: string;
@@ -305,7 +307,7 @@ export interface Page<T> {
 /** CampaignCreate request body (snapshot schema; numbers stay numbers). */
 export interface CampaignCreateInput {
   durable?: { protocol_id: string; baseline_config: CandidateConfigInput; candidates: CandidateConfigInput[];
-    start_immediately?: boolean };
+    start_immediately?: boolean; research_plan_id?: string };
   objective: string;
   hypothesis: string;
   candidate_limit: number;

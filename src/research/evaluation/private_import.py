@@ -6,6 +6,7 @@ from uuid import UUID, uuid4, uuid5
 
 from botocore.exceptions import ClientError, ConnectionError as S3ConnectionError, HTTPClientError
 
+from ..api.object_storage import ObjectStorageError
 from ..kernel import fingerprint
 from .benchmark import BENCHMARK_BUCKET, SplitObjectRef, VersionedObject, load_versioned_object
 from .datasets import DatasetVersion, parse_benchmark_jsonl
@@ -29,21 +30,33 @@ def _importer_scope(cursor, workspace_id: UUID) -> None:
     cursor.execute("SELECT set_config('app.workspace_id', %s, true)", (str(workspace_id),))
 
 
-def process_queued_import(connection, s3, *, workspace_id: UUID, project_id: UUID, staging=None) -> bool:
-    """Claim one submission and commit publication and its acknowledgement together."""
+def process_queued_import(connection, s3, *, workspace_id: UUID, project_id: UUID, staging=None,
+                          numeric_publisher=None, on_numeric_storage_outcome=None) -> bool:
+    """Claim one submission and commit publication and its acknowledgement together.
+
+    The optional observer is notified after a verified numeric registration or
+    a caught storage failure, never for an empty poll or merely parsed input.
+    """
     scope = workspace_id, project_id
     token = uuid4()
+    # Read old schemas unchanged and never claim a numeric import unless
+    # a trusted publisher is configured for this worker.
+    spec_column = ", numeric_spec" if numeric_publisher is not None else ", NULL"
+    if s3 is None and numeric_publisher is None:
+        return False
+    kind_filter = ("AND numeric_spec IS NOT NULL" if s3 is None
+                   else "" if numeric_publisher is not None else "AND corpus_id IS NOT NULL")
     with connection.transaction(), connection.cursor() as cursor:
         _importer_scope(cursor, workspace_id)
         cursor.execute(f"""
-            SELECT id, corpus_id, dataset_id, name, content, attempts FROM ar.benchmark_imports
-            WHERE {SCOPE} AND status = 'queued' AND eligible_at <= clock_timestamp()
+            SELECT id, corpus_id, dataset_id, name, content, attempts{spec_column} FROM ar.benchmark_imports
+            WHERE {SCOPE} AND status = 'queued' AND eligible_at <= clock_timestamp() {kind_filter}
             ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
         """, scope)
         row = cursor.fetchone()
         if row is None:
             return False
-        ident, corpus_id, dataset_id, name, content, attempts = row
+        ident, corpus_id, dataset_id, name, content, attempts, spec = row
         if attempts >= 3:
             cursor.execute(f"""UPDATE ar.benchmark_imports SET status = 'failed', content = NULL, claim_token = NULL
                 WHERE {SCOPE} AND id = %s""", (*scope, ident))
@@ -53,11 +66,22 @@ def process_queued_import(connection, s3, *, workspace_id: UUID, project_id: UUI
                 eligible_at = clock_timestamp() + interval '10 minutes'
             WHERE {SCOPE} AND id = %s
         """, (token, *scope, ident))
+    verified = False
+    storage_failed = False
     try:
-        import_private_benchmark(connection, s3, workspace_id=workspace_id, project_id=project_id,
-                                 corpus_id=corpus_id, dataset_id=dataset_id, version_id=ident,
-                                 name=name, content=bytes(content), claim_token=token, staging=staging)
-    except (ValueError, ClientError, OSError, S3ConnectionError, HTTPClientError) as error:
+        if spec is not None:
+            from .numeric_dataset_registration import publish_queued_development
+
+            publish_queued_development(connection, scope, dataset_id=dataset_id, version_id=ident,
+                                    name=name, content=bytes(content), spec=spec, token=token,
+                                    publisher=numeric_publisher)
+            verified = True
+        else:
+            import_private_benchmark(connection, s3, workspace_id=workspace_id, project_id=project_id,
+                                     corpus_id=corpus_id, dataset_id=dataset_id, version_id=ident,
+                                     name=name, content=bytes(content), claim_token=token, staging=staging)
+    except (ValueError, ClientError, OSError, S3ConnectionError, HTTPClientError, ObjectStorageError) as error:
+        storage_failed = spec is not None and not isinstance(error, ValueError)
         status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode") if isinstance(error, ClientError) else None
         failed = isinstance(error, ValueError) or status in (400, 401, 403, 404) or attempts >= 2
         with connection.transaction(), connection.cursor() as cursor:
@@ -67,6 +91,8 @@ def process_queued_import(connection, s3, *, workspace_id: UUID, project_id: UUI
                     claim_token = NULL, eligible_at = clock_timestamp() + make_interval(secs => %s)
                 WHERE {SCOPE} AND id = %s AND claim_token = %s AND eligible_at > clock_timestamp()
             """, ("failed" if failed else "queued", failed, 15 * 2 ** attempts, *scope, ident, token))
+    if on_numeric_storage_outcome is not None and (verified or storage_failed):
+        on_numeric_storage_outcome(verified)
     return True
 
 

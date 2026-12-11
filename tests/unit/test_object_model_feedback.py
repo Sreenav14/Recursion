@@ -1,0 +1,98 @@
+"""Offline probes for the object-v2 successor boundary; no provider or PostgreSQL calls."""
+import json
+from contextlib import nullcontext
+from dataclasses import asdict, replace
+from unittest import TestCase
+from unittest.mock import Mock
+from uuid import uuid4
+
+from research.evaluation.research_metrics import ResearchMetricResult
+from research.experiments.workspace import ExperimentalWorkspace
+from research.kernel import Scope
+from research.persistence.object_model_feedback import _child_admissible, _prepare, _summarize_diagnostics, bind_reviewed_successor
+
+
+class ObjectModelFeedbackTests(TestCase):
+    def setUp(self):
+        self.scope = Scope.parse(uuid4(), uuid4())
+        self.plan = uuid4()
+        self.manifest = ExperimentalWorkspace.model_validate({
+            "entrypoint": "main.py",
+            "files": [{"path": "main.py", "kind": "source", "content": "print(1)"},
+                      {"path": "protected.csv", "kind": "development_data", "content": "not-part-of-the-request"}],
+            "metric": "MAE", "baseline": "frozen", "acceptance_criterion": "smaller",
+            "representative_inputs": "scoped numeric events",
+        }).manifest()
+        self.result = ResearchMetricResult("mae", None, "minimize", 12, 1., 2., 1., -1., "a" * 64, "b" * 64)
+        self.context = {
+            "plan_id": str(self.plan), "comparison_id": str(uuid4()), "evaluation_job_id": str(uuid4()),
+            "parent": self.manifest, "prior_version": self.manifest["version_sha256"], "editable_paths": ["main.py"],
+            "minimum_improvement": 0.1, "result": asdict(self.result),
+            "baseline_receipt_sha256": self.result.baseline_receipt_sha256,
+            "candidate_receipt_sha256": self.result.candidate_receipt_sha256,
+        }
+
+    def test_queue_request_is_pinned_to_exact_verified_aggregate_and_curated_source(self):
+        runtime = Mock(plan_route_id="existing-route")
+        runtime.gateway.operation_digest.return_value = "c" * 64
+        prepared = _prepare(self.scope, self.context, runtime)
+        self.assertEqual(prepared[0], self.plan)
+        self.assertTrue(prepared[3].startswith("object-research-v2-revision:"))
+        self.assertEqual(prepared[4], "c" * 64)
+        route, request = runtime.gateway.operation_digest.call_args.args
+        self.assertEqual(route, "existing-route")
+        self.assertNotIn("not-part-of-the-request", request.structured_input)
+        self.assertNotIn(self.result.baseline_receipt_sha256, request.structured_input)
+        self.assertEqual(json.loads(request.structured_input)["aggregate"]["samples"], 12)
+        bad_result = asdict(replace(self.result, candidate_receipt_sha256="e" * 64))
+        with self.assertRaisesRegex(ValueError, "receipt pair"):
+            _prepare(self.scope, self.context | {"result": bad_result}, runtime)
+        runtime.gateway.operation_digest.assert_called_once()
+
+    def test_sandbox_feedback_is_exact_version_stable_and_excludes_guest_data(self):
+        version = self.context["prior_version"]
+        check = {"version_sha256": version, "operation": "python_syntax"}
+        self.assertIsNone(_summarize_diagnostics([check | {"status": "queued"}], version))
+        result = _summarize_diagnostics([
+            check | {"status": "succeeded", "receipt": {"status": "passed", "console": "do not forward"},
+                     "error": "also private"},
+            check | {"version_sha256": "e" * 64, "status": "running"},
+        ], version)
+        self.assertEqual(result, ({"operation": "python_syntax", "outcome": "passed"},))
+        runtime = Mock(plan_route_id="existing-route")
+        _prepare(self.scope, self.context | {"workspace_diagnostics": result}, runtime)
+        body = runtime.gateway.operation_digest.call_args.args[1]
+        self.assertEqual(json.loads(body.structured_input)["workspace_diagnostics"], list(result))
+        self.assertNotIn("do not forward", body.structured_input)
+        self.assertNotIn("also private", body.structured_input)
+        from research.orchestration.object_research_revision import verify_object_revision_request
+        verify_object_revision_request(body)
+        with self.assertRaisesRegex(ValueError, "diagnostic"):
+            _prepare(self.scope, self.context | {"workspace_diagnostics":
+                     ({"operation": "python_syntax", "outcome": "passed", "log": "private"},)}, runtime)
+
+    def test_child_validator_cannot_change_private_or_undeclared_inputs(self):
+        original = ExperimentalWorkspace.verify_manifest(self.manifest, expected_version=self.manifest["version_sha256"])
+        child = original.model_dump()
+        child["files"][0]["content"] = "print(2)"
+        candidate = ExperimentalWorkspace.model_validate(child).manifest(parent_sha256=self.manifest["version_sha256"])
+        self.assertTrue(_child_admissible(self.manifest, candidate, ("main.py",)))
+        child["files"][1]["content"] = "wrong"
+        disallowed = ExperimentalWorkspace.model_validate(child).manifest(parent_sha256=self.manifest["version_sha256"])
+        self.assertFalse(_child_admissible(self.manifest, disallowed, ("main.py",)))
+
+    def test_evaluator_sends_only_immutable_candidate_to_separate_binder(self):
+        evaluator = Mock(scope=self.scope)
+        cursor = Mock()
+        evaluator._transaction.return_value = nullcontext(cursor)
+        cursor.fetchone.side_effect = [({"manifest": self.manifest},), (True,)]
+        self.assertTrue(bind_reviewed_successor(
+            evaluator, self.plan, profile_slug="reviewed-revision", revision=3, contract_sha256="d" * 64,
+        ))
+        sql, params = cursor.execute.call_args.args
+        self.assertIn("ar.bind_object_successor", sql)
+        self.assertEqual(params[:6], (self.scope.workspace_id, self.scope.project_id, self.plan,
+                                     "reviewed-revision", 3, "d" * 64))
+        self.assertEqual(json.loads(params[6]), self.manifest)
+        evaluator._transaction.assert_called_once_with(evaluating=True)
+

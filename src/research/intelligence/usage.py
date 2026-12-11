@@ -44,6 +44,7 @@ class UsageRecord:
     cached_prompt_tokens: int = 0
     reasoning_tokens: int = 0
     litellm_cost_micros: int | None = None
+    reported_finish_reason: str | None = None
 
     @property
     def total_tokens(self) -> int:
@@ -72,7 +73,8 @@ class UsageLedger:
                source: str, *, provider_charge_micros: int | None = None,
                route_id: str | None = None, provider_request_id: str | None = None,
                reported_model: str | None = None, cached_prompt_tokens: int = 0,
-               reasoning_tokens: int = 0, litellm_cost_micros: int | None = None) -> UsageRecord:
+               reasoning_tokens: int = 0, litellm_cost_micros: int | None = None,
+               reported_finish_reason: str | None = None) -> UsageRecord:
         if provider_charge_micros is not None and provider_charge_micros < 0:
             raise ValueError("a provider charge cannot be negative")
         if cached_prompt_tokens < 0:
@@ -88,7 +90,7 @@ class UsageLedger:
                             reported_model=reported_model,
                             cached_prompt_tokens=cached_prompt_tokens,
                             reasoning_tokens=reasoning_tokens,
-                            litellm_cost_micros=litellm_cost_micros)
+                            litellm_cost_micros=litellm_cost_micros, reported_finish_reason=reported_finish_reason)
         return self.append(entry)
 
     def append(self, entry: UsageRecord) -> UsageRecord:

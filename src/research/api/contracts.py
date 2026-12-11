@@ -66,7 +66,7 @@ class ProjectCreate(Contract):
 
 class ProjectPatch(Contract):
     name: Name | None = None
-    status: Literal["archived"] | None = None
+    status: Literal["active", "archived"] | None = None
 
 
 class RoleAssignment(Contract):
@@ -85,6 +85,7 @@ class DurableCampaignInputs(Contract):
     baseline_config: CandidateConfig
     candidates: list[CandidateConfig] = Field(min_length=1, max_length=100)
     start_immediately: bool = True
+    research_plan_id: Annotated[UUID, Field(strict=False)] | None = None
 
 
 class CampaignCreate(Contract):
@@ -213,7 +214,7 @@ class DatasetVersionView(Contract):
     id: UUID
     dataset_id: UUID
     name: str
-    corpus_version_id: UUID
+    corpus_version_id: UUID | None
     status: Literal["ready"] = "ready"
     splits: list[SplitSummary]
     verification_status: Literal["development_only", "frozen"] = "development_only"
@@ -337,6 +338,11 @@ class ArtifactCreate(Contract):
 class WorkspaceView(Contract):
     id: UUID
     name: str
+    durable: bool = False
+
+
+class WorkspaceLifecycle(Contract):
+    action: Literal["remove", "restore"]
 
 
 class ProjectView(Contract):
@@ -392,6 +398,7 @@ class ArtifactView(Contract):
     media_type: str
     content_sha256: str
     size_bytes: int
+    reference_baseline_source_eligible: Literal[True] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class UserView(Contract):

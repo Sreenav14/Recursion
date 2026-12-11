@@ -34,6 +34,7 @@ from pydantic import BaseModel, ValidationError
 from ..agents.contracts import BaselineEvidence, ResearchPlan, SpecialistFinding, TaskSpec
 from .gateway_errors import ProviderRateLimit
 from .langchain import PLAN_MAX_TOKENS, ModelConfigurationError, ModelResult
+from .rejected_output_replay import record_rejection
 from .prompts import output_messages, plan_messages, specialist_messages
 from .usage import UsageLedger, UsageRecord, estimate_tokens
 
@@ -44,6 +45,10 @@ class LiteLLMConfigurationError(ModelConfigurationError):
 
 class LiteLLMRequestError(RuntimeError):
     """The provider rejected the request or returned unusable output."""
+
+    def __init__(self, message: str, *, reason: str | None = None):
+        super().__init__(message)
+        self.reason = reason
 
 
 class LiteLLMRateLimitError(ProviderRateLimit, LiteLLMRequestError):
@@ -302,7 +307,7 @@ class LiteLLMResearchModels:
             raise LiteLLMConfigurationError("LiteLLM completion is unavailable")
         return completion
 
-    def _record_usage(self, response, kind: str, prompt_text: str, raw_content) -> UsageRecord:
+    def _record_usage(self, response, kind: str, prompt_text: str, raw_content, finish=None) -> UsageRecord:
         usage = _field(response, "usage")
         prompt = _token_count(_field(usage, "prompt_tokens", "input_tokens"))
         completion = _token_count(_field(usage, "completion_tokens", "output_tokens"))
@@ -346,6 +351,7 @@ class LiteLLMResearchModels:
             reported_model=_field(response, "model"),
             cached_prompt_tokens=_token_count(cached) or 0,
             reasoning_tokens=_token_count(reasoning) or 0,
+            reported_finish_reason=finish if finish in ('stop','length','content_filter','tool_calls','function_call') else None,
             litellm_cost_micros=sdk_cost)
         if cost_error is not None:
             raise cost_error
@@ -390,18 +396,25 @@ class LiteLLMResearchModels:
         # Usage is recorded BEFORE the output is judged: a billable
         # response with unusable output still consumed provider quota.
         usage = self._record_usage(response, kind,
-                                   "".join(part["content"] for part in messages), content)
+                                   "".join(part["content"] for part in messages), content, _field(choice, "finish_reason"))
         reported = _field(response, "model")
         if reported is not None and reported not in self.config.accepted_models():
             raise ProviderModelMismatch(
                 f"provider reported an unapproved model for route {self.config.route_id!r}")
-        if _field(choice, "finish_reason") in ("length", "content_filter"):
-            raise LiteLLMRequestError("provider returned truncated or filtered output")
+        finish = _field(choice, "finish_reason")
+        if finish in ("length", "content_filter"):
+            raise LiteLLMRequestError("provider returned truncated or filtered output",
+                                      reason="output_truncated" if finish == "length" else "output_filtered")
         if message is not None and (_field(message, "tool_calls", "function_call")
                                     or _field(message, "refusal")):
             raise LiteLLMRequestError(
                 "provider returned a tool call or refusal where structured text was required")
-        return ModelResult(result=self._parse(content, contract), usage=usage)
+        try:
+            parsed = self._parse(content, contract)
+        except LiteLLMRequestError as error:
+            record_rejection(content, contract, error, self._parse)
+            raise
+        return ModelResult(result=parsed, usage=usage)
 
     @staticmethod
     def _parse(content, contract):
@@ -414,22 +427,25 @@ class LiteLLMResearchModels:
         if isinstance(content, str):
             text = content.strip()
             if not text:
-                raise LiteLLMRequestError("provider returned empty content")
+                raise LiteLLMRequestError("provider returned empty content", reason="empty_output")
             try:
                 data = json.loads(text)
             except json.JSONDecodeError as error:
                 raise LiteLLMRequestError(
-                    f"provider content is not valid JSON: {error}") from error
+                    f"provider content is not valid JSON: {error}", reason="invalid_json") from error
         if isinstance(data, Mapping):
             try:
                 return contract.model_validate(data)
             except ValidationError as error:
                 raise LiteLLMRequestError(
-                    f"provider output failed {contract.__name__} validation") from error
+                    f"provider output failed {contract.__name__} validation", reason="invalid_structure") from error
         raise LiteLLMRequestError(
             f"provider content of type {type(content).__name__} is not a structured result")
 
     # --- the adapter seam ---------------------------------------------------
+
+    def structured_with_usage(self, request) -> ModelResult:
+        return self._complete(request.kind, request.messages(), request.structured_contract, request.output_allowance)
 
     def transport_identity(self):
         from ..kernel import fingerprint

@@ -3,7 +3,7 @@ import { BudgetCommitment } from "../components/BudgetCommitment";
 import { TrajectoryChart } from "../components/TrajectoryChart";
 import { buttonClass } from "../components/ui/Button";
 import { Notice } from "../components/ui/Notice";
-import { StatusChip } from "../components/ui/Status";
+import { Chip } from "../components/ui/Status";
 import { Link } from "../lib/router";
 
 /**
@@ -31,14 +31,14 @@ export function Sample() {
 
       <div>
         <div className="flex flex-wrap items-center gap-2.5">
-          <h1 className="max-w-prose text-[25px] font-semibold leading-snug tracking-tight">
+          <h1 className="workspace-title max-w-prose">
             Sample: improve help-center retrieval recall at a fixed latency
             budget
           </h1>
-          <StatusChip status="completed" />
+          <Chip>Example: completed</Chip>
         </div>
         <p className="mt-2 max-w-prose text-muted">
-          Outcome: <strong className="text-positive">verified improvement</strong>.
+          Example decision: <strong className="text-positive">candidate selected</strong>.
           Candidate D beat the baseline on the development split and the
           gain was confirmed once on the protected holdout. Candidate B
           scored higher on development data but was rejected for breaking
@@ -46,14 +46,14 @@ export function Sample() {
         </p>
       </div>
 
-      <section className="rounded-lg border border-line bg-panel p-5">
+      <section aria-label="Sample comparison">
         <TrajectoryChart
           title="Best eligible Recall@10 (sample data)"
           points={SAMPLE_POINTS}
         />
       </section>
 
-      <section className="rounded-lg border border-line bg-panel p-5">
+      <section aria-label="Sample budget" className="border-t border-line pt-4">
         <BudgetCommitment
           figures={{
             capMicros: "5000000",
@@ -65,8 +65,13 @@ export function Sample() {
         <p className="mt-2 text-xs text-subtle">Sample figures, for layout only.</p>
       </section>
 
+      <section aria-label="Example of a blocked experiment" className="border-t border-line pt-4">
+        <h2 className="text-[15px] font-semibold">Example: experiment not started</h2>
+        <p className="mt-1 text-sm text-muted">When an evaluation contract is missing, the plan can be saved, but no experiment or score is shown.</p>
+      </section>
+
       <div>
-        <Link to="/" className={buttonClass("primary")}>Create your first project <ArrowRight size={15} aria-hidden /></Link>
+        <Link to="/projects" className={buttonClass("primary")}>Open Projects <ArrowRight size={15} aria-hidden /></Link>
       </div>
     </div>
   );

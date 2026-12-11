@@ -3,22 +3,12 @@ import { useCampaigns } from "../../api/queries";
 import { Link } from "../../lib/router";
 import type { ProjectScope } from "../../lib/types";
 import { ArtifactsTab } from "./ArtifactsTab";
-import { buttonClass } from "../../components/ui/Button";
+import { Button, buttonClass } from "../../components/ui/Button";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { ProblemNotice } from "../../components/ui/Notice";
 import { SkeletonRows } from "../../components/ui/Skeleton";
-import { OutcomeChip, StatusChip } from "../../components/ui/Status";
+import { OutcomeChip } from "../../components/ui/Status";
 
-/**
- * Project Reports (handoff §5: reports + evidence). Two honest parts:
- *  - Published campaign reports: a campaign's immutable report exists
- *    only after completion, so this lists the project's COMPLETED
- *    campaigns from the real list endpoint and links to each report.
- *  - Evidence artifacts: the project's registered artifacts
- *    (ArtifactsTab), with hash-verified downloads.
- * There is no cross-project report endpoint in the contract, and none
- * is invented here.
- */
 export function ReportsTab({ scope, durable = false, archived = false }: {
   scope: ProjectScope; durable?: boolean; archived?: boolean;
 }) {
@@ -29,37 +19,44 @@ export function ReportsTab({ scope, durable = false, archived = false }: {
 
   return (
     <div className="grid gap-8">
-      <section aria-label="Published campaign reports" className="grid gap-3">
-        <h2 className="text-[15px] font-semibold">Published campaign reports</h2>
+      <section aria-label="Campaign reports" className="studio-panel grid gap-3 p-4 sm:p-5">
+        <h2 className="text-[15px] font-semibold">Campaign reports</h2>
+        <p className="text-sm text-muted">Open a completed campaign to see its decision and check whether its report is ready to download.</p>
         {campaigns.isPending ? (
           <SkeletonRows rows={2} />
         ) : campaigns.isError ? (
-          <ProblemNotice error={campaigns.error} />
+          <div className="grid justify-items-start gap-3">
+            <ProblemNotice error={campaigns.error} />
+            <Button disabled={campaigns.isFetching} onClick={() => void campaigns.refetch()}>Retry reports</Button>
+          </div>
         ) : completed.length === 0 ? (
           <EmptyState
-            title="No reports yet"
+            title="No campaigns ready for report review"
             description={durable
               ? "Independently evaluated campaigns publish their outcome, reproducibility details and settled spend."
               : "Completed development campaigns publish their outcome, split scores and selected configuration."}
           />
         ) : (
-          completed.map((campaign) => (
-            <div
-              key={campaign.id}
-              className="flex flex-wrap items-center gap-3 rounded-lg border border-line bg-panel px-4 py-3.5"
-            >
-              <div className="min-w-0 flex-1">
-                <p className="truncate font-medium">{campaign.objective}</p>
-                <p className="tnum truncate font-mono text-[11px] text-subtle">{campaign.id}</p>
-              </div>
-              <StatusChip status={campaign.status} />
-              {campaign.outcome ? <OutcomeChip outcome={campaign.outcome}
-                independentlyEvaluated={campaign.verification_status === "independently_evaluated"} /> : null}
-              <Link
-                to={`/w/${scope.workspaceId}/p/${scope.projectId}/c/${campaign.id}?tab=report`}
-               className={buttonClass()}>Read report <ArrowRight size={15} aria-hidden /></Link>
-            </div>
-          ))
+          <ul className="divide-y divide-line border-y border-line">
+            {completed.map((campaign) => (
+              <li key={campaign.id} className="grid gap-3 py-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
+                <div className="min-w-0">
+                  <h3 className="break-words text-sm font-semibold">{campaign.objective}</h3>
+                  <div className="mt-1 flex flex-wrap items-center gap-2">
+                    {campaign.outcome && <OutcomeChip outcome={campaign.outcome}
+                      independentlyEvaluated={campaign.verification_status === "independently_evaluated"} />}
+                    <p className="text-xs text-muted">{campaign.verification_status === "independently_evaluated"
+                      ? "Independently evaluated" : "Independent evaluation not recorded"}</p>
+                  </div>
+                </div>
+                <Link to={`/w/${encodeURIComponent(scope.workspaceId)}/p/${encodeURIComponent(scope.projectId)}/c/${encodeURIComponent(campaign.id)}?tab=report`}
+                  className={buttonClass("ghost", "min-h-11 justify-self-start")}
+                  aria-label={`Open report: ${campaign.objective}`}>
+                  Open report <ArrowRight size={15} aria-hidden />
+                </Link>
+              </li>
+            ))}
+          </ul>
         )}
       </section>
       <ArtifactsTab scope={scope} archived={archived} />

@@ -15,6 +15,16 @@ export async function refreshAfterMutation(client: QueryClient, queryKey: QueryK
  * data can never bleed across workspaces or projects (handoff §3).
  */
 
+export function useDevelopmentInputAvailability(scope: ProjectScope, enabled = true, planId?: string) {
+  const { client } = useSession();
+  return useQuery({
+    queryKey: ["development-input-import-capability", scope.workspaceId, scope.projectId, planId],
+    enabled,
+    queryFn: () => planId ? client.developmentInputsAvailable(scope, planId) : client.developmentInputsAvailable(scope),
+    refetchInterval: 10_000,
+  });
+}
+
 export function useHealth() {
   const { client } = useSession();
   return useQuery({
@@ -44,11 +54,21 @@ export function useWorkspace(workspaceId: string) {
   });
 }
 
-export function useWorkspaces() {
+export function useWorkspaces(enabled = true) {
   const { client } = useSession();
   return useQuery({
     queryKey: ["workspaces"],
     queryFn: () => collectPages((cursor) => client.listWorkspaces(cursor)),
+    enabled,
+  });
+}
+
+export function useRemovedWorkspaces(enabled: boolean) {
+  const { client } = useSession();
+  return useQuery({
+    queryKey: ["workspaces", "removed"],
+    queryFn: () => collectPages((cursor) => client.listWorkspaces(cursor, true)),
+    enabled,
   });
 }
 
@@ -69,11 +89,12 @@ export function useProject(scope: ProjectScope) {
   });
 }
 
-export function useCampaigns(scope: ProjectScope) {
+export function useCampaigns(scope: ProjectScope, enabled = true) {
   const { client } = useSession();
   return useQuery({
     queryKey: ["campaigns", scope.workspaceId, scope.projectId],
     queryFn: () => collectPages((cursor) => client.listCampaigns(scope, { limit: 100, cursor })),
+    enabled,
   });
 }
 
@@ -111,11 +132,12 @@ export function useCorpora(scope: ProjectScope, enabled = true) {
   });
 }
 
-export function useDatasets(scope: ProjectScope) {
+export function useDatasets(scope: ProjectScope, enabled = true) {
   const { client } = useSession();
   return useQuery({
     queryKey: ["datasets", scope.workspaceId, scope.projectId],
     queryFn: () => collectPages((cursor) => client.listDatasets(scope, cursor)),
+    enabled,
   });
 }
 
@@ -137,11 +159,12 @@ export function useProtocols(scope: ProjectScope, enabled = true) {
   });
 }
 
-export function useArtifacts(scope: ProjectScope) {
+export function useArtifacts(scope: ProjectScope, enabled = true) {
   const { client } = useSession();
   return useQuery({
     queryKey: ["artifacts", scope.workspaceId, scope.projectId],
     queryFn: () => collectPages((cursor) => client.listArtifacts(scope, cursor)),
+    enabled,
   });
 }
 
@@ -219,33 +242,63 @@ export interface ScopedCampaign {
   campaign: CampaignView;
 }
 
+// Keep the local API responsive while overlapping independent scopes.
+const SCOPED_READ_CAP = 3;
+
+async function collectScopedReads<S, T>(
+  scopes: readonly S[],
+  read: (scope: S) => Promise<T[]>,
+  signal?: AbortSignal,
+): Promise<T[]> {
+  const items: T[] = [];
+  for (let offset = 0; offset < scopes.length; offset += SCOPED_READ_CAP) {
+    signal?.throwIfAborted();
+    const batch = await Promise.allSettled(scopes.slice(offset, offset + SCOPED_READ_CAP).map(read));
+    signal?.throwIfAborted();
+    // Wait for this batch to settle before surfacing an error that may trigger a retry.
+    for (const result of batch) {
+      if (result.status === "rejected") throw result.reason;
+      items.push(...result.value);
+    }
+  }
+  return items;
+}
+
 export async function campaignsAcrossWorkspaces(
   client: ApiClient,
   workspaceIds: string[],
+  signal?: AbortSignal,
 ): Promise<ScopedCampaign[]> {
-  const out: ScopedCampaign[] = [];
-  for (const workspaceId of workspaceIds) {
-    let projects;
+  const projects = await collectScopedReads(workspaceIds, async (workspaceId) => {
     try {
-      projects = await collectPages((cursor) => client.listProjects(workspaceId, { limit: 100, cursor }));
+      const page = await collectPages((cursor) => client.listProjects(workspaceId, { limit: 100, cursor }, signal));
+      return page.items.map((project) => ({ workspaceId, projectId: project.id }));
     } catch (err) {
-      if (err instanceof ApiError && err.status === 404) continue;
+      if (err instanceof ApiError && err.status === 404) return [];
       throw err;
     }
-    for (const project of projects.items) {
-      const page = await collectPages((cursor) => client.listCampaigns(
-        { workspaceId, projectId: project.id },
-        { limit: 100, cursor },
-      ));
-      for (const campaign of page.items) {
-        out.push({
-          scope: { workspaceId, projectId: project.id, campaignId: campaign.id },
-          campaign,
-        });
-      }
+  }, signal);
+
+  return collectScopedReads(projects, async (scope) => {
+    const page = await collectPages((cursor) => client.listCampaigns(scope, { limit: 100, cursor }, signal));
+    return page.items.map((campaign) => ({
+      scope: { ...scope, campaignId: campaign.id },
+      campaign,
+    }));
+  }, signal);
+}
+
+export async function listInboxApprovals(client: ApiClient, reviewable: readonly ScopedCampaign[], signal?: AbortSignal) {
+  const pending = await collectScopedReads(reviewable, async (entry) => {
+    try {
+      const page = await collectPages((cursor) => client.listBudgetApprovals(entry.scope, cursor, signal));
+      return page.items.map((approval) => ({ ...entry, approval }));
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return [];
+      throw err;
     }
-  }
-  return out;
+  }, signal);
+  return pending.sort((first, second) => Date.parse(first.approval.expires_at) - Date.parse(second.approval.expires_at));
 }
 
 export function useCampaignsAcrossWorkspaces(watch = false) {
@@ -254,7 +307,7 @@ export function useCampaignsAcrossWorkspaces(watch = false) {
   const workspaceIds = me.data?.workspace_ids ?? [];
   return useQuery({
     queryKey: ["campaigns-across", ...workspaceIds],
-    queryFn: () => campaignsAcrossWorkspaces(client, workspaceIds),
+    queryFn: ({ signal }) => campaignsAcrossWorkspaces(client, workspaceIds, signal),
     enabled: token !== null && me.data !== undefined,
     staleTime: 30_000,
     refetchInterval: watch ? 30_000 : false,
@@ -271,23 +324,13 @@ export function useInboxApprovals() {
       [scope.workspaceId, scope.projectId, scope.campaignId, campaign.row_version])],
     enabled: campaigns.data !== undefined,
     refetchInterval: 30_000,
-    queryFn: async () => {
-      const pending = [];
-      for (const entry of reviewable) {
-        try {
-          const page = await collectPages((cursor) => client.listBudgetApprovals(entry.scope, cursor));
-          pending.push(...page.items.map((approval) => ({ ...entry, approval })));
-        } catch (err) {
-          if (!(err instanceof ApiError && err.status === 404)) throw err;
-        }
-      }
-      return pending.sort((first, second) =>
-        Date.parse(first.approval.expires_at) - Date.parse(second.approval.expires_at));
-    },
+    queryFn: ({ signal }) => listInboxApprovals(client, reviewable, signal),
   });
   return {
     pending: campaigns.isPending || approvals.isPending,
     error: campaigns.error ?? approvals.error,
+    fetching: campaigns.isFetching || approvals.isFetching,
+    retry: campaigns.isError ? campaigns.refetch : approvals.refetch,
     items: approvals.data ?? [],
   };
 }

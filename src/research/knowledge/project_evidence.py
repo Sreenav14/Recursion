@@ -24,6 +24,29 @@ def search_project_findings(jobs, scope, query):
                 for campaign, finding, revision, summary in cursor.fetchall()]
 
 
+class ProjectEvidenceUnavailable(PermissionError):
+    """A previously resolved source no longer belongs to the active research scope."""
+
+
+def project_source_versions_active(jobs, scope, version_ids):
+    """Revalidate scoped evidence versions before replaying their pinned excerpts."""
+    if not version_ids:
+        return True
+    versions = {UUID(value) for value in version_ids}
+    with jobs._transaction() as cursor:
+        cursor.execute("""
+            SELECT v.id FROM ar.source_versions v
+            JOIN ar.sources s ON (s.workspace_id, s.project_id, s.id) =
+                                 (v.workspace_id, v.project_id, v.source_id)
+            JOIN ar.artifacts a ON (a.workspace_id, a.project_id, a.id) =
+                                   (v.workspace_id, v.project_id, v.parsed_artifact_id)
+            JOIN ar.projects p ON (p.workspace_id, p.id) = (v.workspace_id, v.project_id)
+            WHERE (v.workspace_id, v.project_id) = (%s, %s) AND v.id = ANY(%s::uuid[])
+              AND p.status = 'active' AND s.status = 'active' AND v.status = 'ready' AND a.status = 'ready'
+        """, (scope.workspace_id, scope.project_id, list(versions)))
+        return {row[0] for row in cursor.fetchall()} == versions
+
+
 def search_project_sources(jobs, scope, index, query, *, source_id=None):
     ids = scope.workspace_id, scope.project_id
     with jobs._transaction() as cursor:

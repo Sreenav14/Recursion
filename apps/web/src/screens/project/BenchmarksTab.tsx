@@ -6,10 +6,12 @@ import { useSession } from "../../api/session";
 import { Button } from "../../components/ui/Button";
 import { Field, Input } from "../../components/ui/Input";
 import { ProblemNotice } from "../../components/ui/Notice";
+import { Chip } from "../../components/ui/Status";
 import { Select } from "../../components/ui/Select";
 import { useIdempotentAction } from "../../lib/idempotency";
 import { Link } from "../../lib/router";
 import type { ProjectScope } from "../../lib/types";
+import { DevelopmentInputImportForm } from "./DevelopmentInputImportForm";
 
 export function BenchmarksTab({ scope, archived, durable = false }: { scope: ProjectScope; archived: boolean; durable?: boolean }) {
   const { client } = useSession();
@@ -99,7 +101,7 @@ export function BenchmarksTab({ scope, archived, durable = false }: { scope: Pro
   });
   const error = corpora.error ?? datasets.error ?? protocols.error ?? versions.error ?? imports.error;
   const canImport = !!(file && corpus && classification && datasetName) && !upload.isPending;
-  const canCreate = !!(selectedVersion && protocolName.trim() && gain.trim()) &&
+  const canCreate = !!(selectedVersion?.corpus_version_id && protocolName.trim() && gain.trim()) &&
     (queryFloor === undefined || (Number.isInteger(queryFloor) && queryFloor >= 1 && queryFloor <= 10000)) &&
     (p95Limit === undefined || (Number.isFinite(p95Limit) && p95Limit > 0 && p95Limit <= 120000)) &&
     (errorLimit === undefined || (Number.isFinite(errorLimit) && errorLimit >= 0 && errorLimit <= 1)) &&
@@ -108,20 +110,46 @@ export function BenchmarksTab({ scope, archived, durable = false }: { scope: Pro
 
   return (
     <div className="grid min-w-0 gap-6">
+      <header className="border-b border-line pb-4">
+        <h2 className="text-[17px] font-semibold">Datasets and evaluation</h2>
+        <p className="mt-1 text-sm text-muted">Browse versioned inputs for this project. Search benchmarks and general development datasets have different requirements.</p>
+      </header>
       {error && <ProblemNotice error={error} />}
-      <section className="grid min-w-0 gap-3 rounded-lg border border-line bg-panel p-4" aria-label="Benchmark datasets">
+      {([
+        ["corpora", corpora], ["datasets", datasets], ["protocols", protocols],
+        ...(dataset ? [["dataset versions", versions] as const] : []),
+        ...(durable ? [["dataset imports", imports] as const] : []),
+      ] as const).map(([label, query]) => query.isError && (
+        <section key={label} aria-label={`Could not load ${label}`} className="studio-panel grid justify-items-start gap-3 p-4">
+          <ProblemNotice error={query.error} />
+          <Button disabled={query.isFetching} onClick={() => void query.refetch()}>Retry {label}</Button>
+        </section>
+      ))}
+      {durable && writable && <DevelopmentInputImportForm scope={scope} onQueued={() =>
+        refreshAfterMutation(queryClient, importsKey)} />}
+      <section className="studio-panel grid gap-3 p-4 sm:p-5" aria-label="Benchmark datasets">
         <h2 className="text-base font-semibold">Benchmark datasets</h2>
-        <p className="text-sm text-muted">Use public or synthetic data. Each import pins one corpus and records distinct development, validation, and holdout splits.</p>
+        <p className="text-sm text-muted">Use public or synthetic data. Search benchmarks pin a document corpus and three splits. Numeric development datasets do not require a corpus or a holdout.</p>
         {!!imports.data?.length && (
-          <ul aria-label="Recent benchmark imports" aria-live="polite" className="grid gap-1 text-sm">
-            {imports.data.map((row) => <li key={row.id} className="break-words">
-              {row.name} · {row.status === "ready" ? "Ready" : row.status === "queued" ? "Queued" :
-                "Failed. Check that the project is active and the file has valid document IDs and all three splits."}
-            </li>)}
-          </ul>
+          <section aria-label="Recent dataset imports" className="grid gap-2">
+            <h3 className="text-sm font-medium">Recent imports</h3>
+            <ul aria-live="polite" className="divide-y divide-line border-y border-line">
+              {imports.data.map(row => (
+                <li key={row.id} className="grid gap-1 py-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="min-w-0 break-words text-sm">{row.name}</span>
+                    <Chip tone={row.status === "ready" ? "positive" : row.status === "failed" ? "failure" : "neutral"}>
+                      {row.status === "ready" ? "Dataset ready" : row.status === "queued" ? "Queued for preparation" : "Import failed"}
+                    </Chip>
+                  </div>
+                  {row.status === "failed" && <p className="text-xs text-muted">Check that the project is active and the file matches the selected dataset format.</p>}
+                </li>
+              ))}
+            </ul>
+          </section>
         )}
         {writable && corpora.data?.items.length === 0 && <p className="text-sm text-muted">
-          Save a corpus in <Link to={`/w/${scope.workspaceId}/p/${scope.projectId}?tab=knowledge`}>Knowledge</Link> before importing a benchmark.
+          Save a corpus in <Link to={`/w/${scope.workspaceId}/p/${scope.projectId}?tab=knowledge`}>Knowledge</Link> before importing a search benchmark.
         </p>}
         {writable && !!corpora.data?.items.length && (
           <form className="grid min-w-0 gap-3" onSubmit={(event) => {
@@ -131,7 +159,7 @@ export function BenchmarksTab({ scope, archived, durable = false }: { scope: Pro
             <Field label="Dataset" htmlFor="benchmark-existing">
               <Select id="benchmark-existing" value={existing} onChange={(event) => setExisting(event.target.value)}>
                 <option value="">Create a new dataset</option>
-                {datasets.data?.items.map((row) => <option key={row.id} value={row.id}>New version of {row.name}</option>)}
+                {datasets.data?.items.filter((row) => row.latest.corpus_version_id).map((row) => <option key={row.id} value={row.id}>New version of {row.name}</option>)}
               </Select>
             </Field>
             {!existing && <Field label="Dataset name" htmlFor="benchmark-name">
@@ -167,8 +195,10 @@ export function BenchmarksTab({ scope, archived, durable = false }: { scope: Pro
             )}
           </form>
         )}
+        {datasets.isPending && <p role="status" className="text-sm text-muted">Loading datasets.</p>}
+        {dataset && versions.isPending && <p role="status" className="text-sm text-muted">Loading dataset versions.</p>}
         <Field label="Browse dataset" htmlFor="benchmark-browse">
-          <Select id="benchmark-browse" value={dataset} onChange={(event) => {
+          <Select id="benchmark-browse" disabled={datasets.isPending || datasets.isError} value={dataset} onChange={(event) => {
             const selected = datasets.data?.items.find((row) => row.id === event.target.value);
             setDataset(selected?.id ?? "");
             setVersion(selected?.latest.id ?? "");
@@ -178,21 +208,31 @@ export function BenchmarksTab({ scope, archived, durable = false }: { scope: Pro
           </Select>
         </Field>
         {dataset && <Field label="Dataset version" htmlFor="benchmark-version">
-          <Select id="benchmark-version" value={version} onChange={(event) => setVersion(event.target.value)}>
+          <Select id="benchmark-version" disabled={versions.isPending || versions.isError} value={version} onChange={(event) => setVersion(event.target.value)}>
             <option value="">Choose a version</option>
             {versions.data?.items.map((row) => <option key={row.id} value={row.id}>{row.id.slice(0, 8)}</option>)}
           </Select>
         </Field>}
-        {selectedVersion && <ul className="grid gap-1 text-sm">
-          {selectedVersion.splits.map((split) => <li key={split.split} className="break-all">
-            <span className="capitalize">{split.split}</span> · {split.question_count} questions · <code>{split.sha256.slice(0, 12)}</code>
-          </li>)}
-        </ul>}
+        {selectedVersion && <section aria-label="Selected dataset version" className="border-y border-line py-3">
+          <h3 className="text-sm font-medium">{selectedVersion.corpus_version_id ? "Search benchmark" : "Development dataset"} version</h3>
+          <ul className="divide-y divide-line">
+            {selectedVersion.splits.map(split => (
+              <li key={split.split} className="flex flex-wrap items-start justify-between gap-2 py-2 text-sm">
+                <span className="capitalize">{split.split.replaceAll("_", " ")}</span>
+                <span className="tnum">{split.question_count} {selectedVersion.corpus_version_id ? "questions" : "cases"}</span>
+                <details className="w-full text-xs text-muted">
+                  <summary className="w-fit cursor-pointer">Split checksum</summary>
+                  <code className="mt-1 block break-all">{split.sha256}</code>
+                </details>
+              </li>
+            ))}
+          </ul>
+        </section>}
       </section>
-      <section className="grid min-w-0 gap-3 rounded-lg border border-line bg-panel p-4" aria-label="Evaluation protocols">
-        <h2 className="text-base font-semibold">Evaluation protocols</h2>
-        <p className="text-sm text-muted">A protocol pins one benchmark version and a minimum Recall@10 gain. Frozen campaigns use those settings for evaluation.</p>
-        {writable && selectedVersion && <form className="grid gap-3" onSubmit={(event) => {
+      <section className="studio-panel grid gap-3 p-4 sm:p-5" aria-label="Search evaluation protocols">
+        <h2 className="text-base font-semibold">Search evaluation protocols</h2>
+        <p className="text-sm text-muted">For retrieval campaigns only: pin one search benchmark version and a minimum Recall@10 gain. Other objectives use the evaluation setup in their research plan.</p>
+        {writable && selectedVersion?.corpus_version_id && <form className="grid gap-3" onSubmit={(event) => {
           event.preventDefault();
           if (canCreate) create.mutate();
         }}>
@@ -231,7 +271,7 @@ export function BenchmarksTab({ scope, archived, durable = false }: { scope: Pro
           {create.isError && <ProblemNotice error={create.error} />}
           {create.isSuccess && <p role="status" className="text-sm text-positive">Protocol saved and available in campaign setup.</p>}
         </form>}
-        {writable && !selectedVersion && <p className="text-sm text-muted">Choose a dataset version to create a protocol.</p>}
+        {writable && !selectedVersion && <p className="text-sm text-muted">Choose a search benchmark version to create a retrieval protocol.</p>}
         <ul className="grid gap-1 text-sm">
           {protocols.data?.items.map((row) => <li key={row.id}>{row.name} · Recall@10 · minimum gain {row.minimum_gain}
             {row.constraints?.minimum_queries != null && ` · minimum ${row.constraints.minimum_queries} queries`}

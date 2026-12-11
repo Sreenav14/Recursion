@@ -1,4 +1,5 @@
 import { ApiError, isProblem, networkProblem } from "../lib/problem";
+import type { ObjectiveInterpretation, ObjectiveInterpretationInput, ObjectiveModelBudget, PythonPlanReview, RepositorySnapshot, RepositoryUpload, ResearchCapabilities, ResearchIntakeInput, ResearchLaneEvent, ResearchMemory, ResearchPlan, ResearchRun, ResearchRunAction, ResearchSearchResults, ResearchSource } from "../lib/research";
 import type {
   ArtifactView,
   ApprovalView,
@@ -51,6 +52,12 @@ interface DurableProtocolChoice {
   available?: boolean;
 }
 
+function httpFailure(response: Response, action: "Request" | "Download"): ApiError {
+  return new ApiError({ type: "about:blank", title: action + " failed", status: response.status,
+    detail: `${action} failed with HTTP ${response.status} and no problem details.`, code: "HTTP_ERROR",
+    request_id: response.headers.get("x-request-id") ?? "unavailable" });
+}
+
 function projectBase(scope: ProjectScope): string {
   return `/api/v1/workspaces/${encodeURIComponent(scope.workspaceId)}/projects/${encodeURIComponent(scope.projectId)}`;
 }
@@ -97,7 +104,34 @@ export class ApiClient {
     if (!response.ok) {
       if (response.status === 401 && (opts.auth ?? true)) this.onUnauthorized();
       if (isProblem(parsed)) throw new ApiError(parsed);
-      throw networkProblem(`Request failed with HTTP ${response.status} and no problem details.`);
+      // The local rehearsal write guard runs before the API problem handler.
+      if (typeof parsed === "object" && parsed !== null && "code" in parsed) {
+        let labProblem: { title: string; detail: string } | undefined;
+        if (response.status === 403 && parsed.code === "LAB_SCOPE_DENIED") {
+          labProblem = { title: "Action unavailable in this local setup",
+            detail: "This action isn’t enabled in the selected workspace. Your data wasn’t changed." };
+        } else if (response.status === 403 && parsed.code === "PROJECT_HISTORY_READ_ONLY") {
+          labProblem = { title: "Existing project is read-only",
+            detail: "Create a new project in a workspace where research is enabled. Existing runs are unchanged." };
+        } else if (response.status === 403 && parsed.code === "LAB_ACTION_DISABLED") {
+          labProblem = { title: "Action not available in this lab",
+            detail: "This action is not enabled for this workspace. No changes were made." };
+        } else if (response.status === 403 && parsed.code === "WORKSPACE_KNOWLEDGE_UNAVAILABLE") {
+          labProblem = { title: "Document ingestion is not enabled",
+            detail: "This workspace still needs authorized document storage and search." };
+        } else if (response.status === 403 && parsed.code === "WORKSPACE_EXECUTION_UNAVAILABLE") {
+          labProblem = { title: "Sandbox execution is not enabled",
+            detail: "This workspace still needs an authorized sandbox and independent evaluator." };
+        } else if (response.status === 422 && parsed.code === "LAB_BUDGET_REQUIRED") {
+          labProblem = { title: "Check the research budget",
+            detail: "Use local Luna, up to 24,000 tokens, and at most one follow-up. Turn off external references. A call cap is optional for investigation." };
+        }
+        if (labProblem && typeof parsed.code === "string") {
+          throw new ApiError({ ...labProblem, type: "about:blank", status: response.status, code: parsed.code,
+            request_id: response.headers.get("x-request-id") ?? "unavailable" });
+        }
+      }
+      throw httpFailure(response, "Request");
     }
     return { body: parsed as T, headers: response.headers };
   }
@@ -116,6 +150,146 @@ export class ApiClient {
     return (await this.request<UserView>("/api/v1/users/me")).body;
   }
 
+  async uploadRepository(scope: ProjectScope, archive: File): Promise<RepositorySnapshot> {
+    return (await this.request<RepositorySnapshot>(`${projectBase(scope)}/research/repositories`, {
+      method: "POST", headers: { "Content-Type": "application/zip" }, body: archive,
+    })).body;
+  }
+
+  async queueRepositoryUpload(scope: ProjectScope, archive: File): Promise<RepositoryUpload> {
+    return (await this.request<RepositoryUpload>(`${projectBase(scope)}/research/repository-uploads`, {
+      method: "POST", headers: { "Content-Type": "application/zip" }, body: archive,
+    })).body;
+  }
+
+  async repositoryUploadStatus(scope: ProjectScope, jobId: string, signal?: AbortSignal): Promise<RepositoryUpload> {
+    return (await this.request<RepositoryUpload>(`${projectBase(scope)}/research/repository-uploads/${encodeURIComponent(jobId)}`, { signal })).body;
+  }
+
+  async interpretObjective(scope: ProjectScope, input: ObjectiveInterpretationInput, key: string): Promise<ObjectiveInterpretation> {
+    return (await this.request<ObjectiveInterpretation>(`${projectBase(scope)}/research/objective-interpretation`, {
+      method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key }, body: JSON.stringify(input),
+    })).body;
+  }
+
+  async createResearchPlan(scope: ProjectScope, input: ResearchIntakeInput, key: string): Promise<ResearchPlan> {
+    return (await this.request<ResearchPlan>(`${projectBase(scope)}/research/intakes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+      body: JSON.stringify(input),
+    })).body;
+  }
+
+  async getResearchPlan(scope: ProjectScope, planId: string, signal?: AbortSignal): Promise<ResearchPlan> {
+    return (await this.request<ResearchPlan>(
+      `${projectBase(scope)}/research/intakes/${encodeURIComponent(planId)}`, { signal },
+    )).body;
+  }
+
+  async reviseResearchPlan(scope: ProjectScope, plan: ResearchPlan, objective: string, key: string,
+    snapshotId?: string, adoptSpecialistScope = false,
+    guidance?: Pick<ResearchIntakeInput, "dataset_version_id" | "constraints" | "external_references" |
+      "generate_workspace" | "objective_understanding" | "interpretation_receipt">): Promise<ResearchPlan> {
+    return (await this.request<ResearchPlan>(`${projectBase(scope)}/research/intakes/${encodeURIComponent(plan.id)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+      body: JSON.stringify({ objective, plan_sha256: plan.plan_sha256, snapshot_id: snapshotId,
+        adopt_specialist_scope: adoptSpecialistScope || undefined, ...guidance }),
+    })).body;
+  }
+
+  async listResearchPlans(scope: ProjectScope, cursor?: string, signal?: AbortSignal): Promise<Page<ResearchPlan>> {
+    const query = new URLSearchParams({ limit: "10" });
+    if (cursor) query.set("cursor", cursor);
+    return (await this.request<Page<ResearchPlan>>(`${projectBase(scope)}/research/intakes?${query}`, { signal })).body;
+  }
+
+  async searchResearch(workspaceId: string | undefined, term: string, signal?: AbortSignal): Promise<ResearchSearchResults> {
+    const query = new URLSearchParams({ q: term });
+    const base = workspaceId ? `/api/v1/workspaces/${encodeURIComponent(workspaceId)}` : "/api/v1";
+    return (await this.request<ResearchSearchResults>(
+      `${base}/research/search?${query}`, { signal },
+    )).body;
+  }
+
+  async researchCapabilities(scope: ProjectScope, signal?: AbortSignal): Promise<ResearchCapabilities> {
+    return (await this.request<ResearchCapabilities>(`${projectBase(scope)}/research/capabilities`, { signal })).body;
+  }
+
+  async researchMemory(scope: ProjectScope, signal?: AbortSignal): Promise<ResearchMemory[]> {
+    return (await this.request<ResearchMemory[]>(`${projectBase(scope)}/research/memory`, { signal })).body;
+  }
+
+  async getPythonPlanReview(scope: ProjectScope, planId: string, signal?: AbortSignal): Promise<PythonPlanReview | null> {
+    return (await this.request<PythonPlanReview | null>(
+      `${projectBase(scope)}/research/intakes/${encodeURIComponent(planId)}/python-review`, { signal },
+    )).body;
+  }
+
+  async requestPythonPlanReview(scope: ProjectScope, plan: ResearchPlan, modelBudget?: ObjectiveModelBudget, acceptMeteredUsage?: true): Promise<PythonPlanReview> {
+    return (await this.request<PythonPlanReview>(
+      `${projectBase(scope)}/research/intakes/${encodeURIComponent(plan.id)}/python-review`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ plan_sha256: plan.plan_sha256, revision: plan.revision, model_budget: modelBudget,
+          accept_metered_usage: acceptMeteredUsage }),
+      },
+    )).body;
+  }
+
+  async revokePythonPlanAuthorization(scope: ProjectScope, plan: ResearchPlan): Promise<PythonPlanReview> {
+    return (await this.request<PythonPlanReview>(
+      `${projectBase(scope)}/research/intakes/${encodeURIComponent(plan.id)}/python-review/revoke`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ plan_sha256: plan.plan_sha256, revision: plan.revision }),
+      },
+    )).body;
+  }
+
+  async approveResearchPlan(scope: ProjectScope, plan: ResearchPlan,
+    modelExecution?: "verified_free" | "approved_budget" | "local_development", modelBudget?: ObjectiveModelBudget,
+    fetchPublicReferences?: boolean, automaticRestrictedExecution?: boolean): Promise<ResearchRun> {
+    return (await this.request<ResearchRun>(`${projectBase(scope)}/research/intakes/${encodeURIComponent(plan.id)}/approve`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ plan_sha256: plan.plan_sha256, revision: plan.revision,
+        model_execution: modelExecution, model_budget: modelBudget, fetch_public_references: fetchPublicReferences,
+        automatic_restricted_execution: automaticRestrictedExecution }),
+    })).body;
+  }
+
+  async getResearchRun(scope: ProjectScope, planId: string, signal?: AbortSignal): Promise<ResearchRun | null> {
+    return (await this.request<ResearchRun | null>(
+      `${projectBase(scope)}/research/intakes/${encodeURIComponent(planId)}/run`, { signal },
+    )).body;
+  }
+
+  async startResearchExecution(scope: ProjectScope, planId: string, workspaceVersionSha256: string): Promise<ResearchRun> {
+    return (await this.request<ResearchRun>(`${projectBase(scope)}/research/intakes/${encodeURIComponent(planId)}/run/execution`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ workspace_version_sha256: workspaceVersionSha256 }),
+    })).body;
+  }
+  async researchActivity(scope: ProjectScope, planId: string, before?: string, signal?: AbortSignal): Promise<Page<ResearchLaneEvent>> {
+    const params = new URLSearchParams();
+    if (before) params.set("before", before);
+    return (await this.request<Page<ResearchLaneEvent>>(
+      `${projectBase(scope)}/research/intakes/${encodeURIComponent(planId)}/activity?${params}`, { signal },
+    )).body;
+  }
+
+  async commandResearchRun(scope: ProjectScope, planId: string, action: ResearchRunAction, revision: number): Promise<ResearchRun> {
+    return (await this.request<ResearchRun>(`${projectBase(scope)}/research/intakes/${encodeURIComponent(planId)}/run/commands`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, control_revision: revision }),
+    })).body;
+  }
+
+  async getResearchSource(scope: ProjectScope, planId: string, path: string, signal?: AbortSignal): Promise<ResearchSource> {
+    const params = new URLSearchParams({ path });
+    return (await this.request<ResearchSource>(
+      `${projectBase(scope)}/research/intakes/${encodeURIComponent(planId)}/source?${params}`, { signal },
+    )).body;
+  }
+
   async createWorkspace(name: string, idempotencyKey: string): Promise<WorkspaceView> {
     return (
       await this.request<WorkspaceView>("/api/v1/workspaces", {
@@ -126,10 +300,17 @@ export class ApiClient {
     ).body;
   }
 
-  async listWorkspaces(cursor?: string): Promise<Page<WorkspaceView>> {
+  async listWorkspaces(cursor?: string, removed = false): Promise<Page<WorkspaceView>> {
     const query = new URLSearchParams({ limit: "100" });
     if (cursor) query.set("cursor", cursor);
+    if (removed) query.set("removed", "true");
     return (await this.request<Page<WorkspaceView>>(`/api/v1/workspaces?${query}`)).body;
+  }
+
+  async changeWorkspaceLifecycle(workspaceId: string, action: "remove" | "restore"): Promise<void> {
+    await this.request(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}/lifecycle`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action }),
+    });
   }
 
   async getWorkspace(workspaceId: string): Promise<WorkspaceView> {
@@ -141,6 +322,7 @@ export class ApiClient {
   async listProjects(
     workspaceId: string,
     page: { limit?: number; cursor?: string } = {},
+    signal?: AbortSignal,
   ): Promise<Page<ProjectView>> {
     const params = new URLSearchParams();
     if (page.limit) params.set("limit", String(page.limit));
@@ -149,6 +331,7 @@ export class ApiClient {
     return (
       await this.request<Page<ProjectView>>(
         `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/projects${qs ? `?${qs}` : ""}`,
+        { signal },
       )
     ).body;
   }
@@ -174,7 +357,7 @@ export class ApiClient {
     return (await this.request<{ items: WorkerCapability[] }>(`${projectBase(scope)}/worker-capabilities`)).body.items;
   }
 
-  async patchProject(scope: ProjectScope, body: { name?: string; status?: "archived" }) {
+  async patchProject(scope: ProjectScope, body: { name?: string; status?: "archived" | "active" }) {
     return (await this.request<ProjectView>(projectBase(scope), {
       method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
     })).body;
@@ -230,6 +413,7 @@ export class ApiClient {
   async listCampaigns(
     scope: ProjectScope,
     page: { limit?: number; cursor?: string } = {},
+    signal?: AbortSignal,
   ): Promise<Page<CampaignView>> {
     const params = new URLSearchParams();
     if (page.limit) params.set("limit", String(page.limit));
@@ -238,6 +422,7 @@ export class ApiClient {
     return (
       await this.request<Page<CampaignView>>(
         `${projectBase(scope)}/campaigns${qs ? `?${qs}` : ""}`,
+        { signal },
       )
     ).body;
   }
@@ -268,6 +453,30 @@ export class ApiClient {
     return (await this.request<DatasetVersionView | DatasetImportView>(`${projectBase(scope)}/datasets`, {
       method: "POST", headers: { "Idempotency-Key": key }, body: form,
     })).body;
+  }
+
+  async developmentInputsAvailable(scope: ProjectScope, planId?: string): Promise<boolean> {
+    const path = planId ? `/research/intakes/${encodeURIComponent(planId)}/public-development-source` : "/datasets/development-inputs";
+    return (await this.request<boolean>(projectBase(scope) + path)).body;
+  }
+
+  async importDevelopmentInputs(scope: ProjectScope, form: FormData, key: string): Promise<DatasetImportView> {
+    return (await this.request<DatasetImportView>(projectBase(scope) + "/datasets/development-inputs", {
+      method: "POST", headers: { "Idempotency-Key": key }, body: form,
+    })).body;
+  }
+
+  async getDatasetImport(scope: ProjectScope, id: string): Promise<DatasetImportView> {
+    return (await this.request<DatasetImportView>(projectBase(scope) + "/dataset-imports/" + encodeURIComponent(id))).body;
+  }
+
+  async importedVersion(scope: ProjectScope, datasetId: string): Promise<DatasetVersionView> {
+    const page = (await this.request<Page<DatasetVersionView>>(projectBase(scope) + "/datasets/" +
+      encodeURIComponent(datasetId) + "/versions?limit=2")).body;
+    const version = page.items[0];
+    if (!version || page.items.length !== 1 || version.dataset_id !== datasetId)
+      throw new Error("The import must resolve to one exact dataset version.");
+    return version;
   }
 
   async listDatasetImports(scope: ProjectScope): Promise<DatasetImportView[]> {
@@ -352,10 +561,10 @@ export class ApiClient {
     })).body;
   }
 
-  async listBudgetApprovals(scope: CampaignScope, cursor?: string): Promise<Page<ApprovalView>> {
+  async listBudgetApprovals(scope: CampaignScope, cursor?: string, signal?: AbortSignal): Promise<Page<ApprovalView>> {
     const query = new URLSearchParams({ limit: "100", status: "pending" });
     if (cursor) query.set("cursor", cursor);
-    return (await this.request<Page<ApprovalView>>(`${campaignBase(scope)}/approvals?${query}`)).body;
+    return (await this.request<Page<ApprovalView>>(`${campaignBase(scope)}/approvals?${query}`, { signal })).body;
   }
 
   async requestBudgetIncrease(scope: CampaignScope, amount: number, reason: string, key: string): Promise<ApprovalView> {
@@ -577,6 +786,22 @@ export class ApiClient {
     return this.download(`${campaignBase(scope)}/report/download`);
   }
 
+  async downloadResearchPatch(scope: ProjectScope, planId: string) {
+    return this.download(`${projectBase(scope)}/research/intakes/${encodeURIComponent(planId)}/patch`);
+  }
+
+  async downloadObjectiveReport(scope: ProjectScope, planId: string) {
+    return this.download(`${projectBase(scope)}/research/intakes/${encodeURIComponent(planId)}/objective-report`);
+  }
+
+  async downloadComputationReport(scope: ProjectScope, planId: string) {
+    return this.download(`${projectBase(scope)}/research/intakes/${encodeURIComponent(planId)}/computation-report`);
+  }
+
+  async downloadSandboxArtifact(scope: ProjectScope, planId: string, attemptId: string) {
+    return this.download(`${projectBase(scope)}/research/intakes/${encodeURIComponent(planId)}/sandbox-attempts/${encodeURIComponent(attemptId)}/artifact`);
+  }
+
   private async download(path: string): Promise<{ blob: Blob; sha256: string | null; filename: string | null }> {
     let response: Response;
     try {
@@ -594,7 +819,7 @@ export class ApiClient {
       if (response.status === 401) this.onUnauthorized();
       const parsed: unknown = await response.json().catch(() => null);
       if (isProblem(parsed)) throw new ApiError(parsed);
-      throw networkProblem(`Download failed with HTTP ${response.status}.`);
+      throw httpFailure(response, "Download");
     }
     const disposition = response.headers.get("Content-Disposition") ?? "";
     const match = /filename="([^"]+)"/.exec(disposition);

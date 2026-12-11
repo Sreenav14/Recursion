@@ -1,0 +1,120 @@
+"""Scoped, no-spend API seam for automatically prepared Python evaluation."""
+
+from contextlib import nullcontext
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+
+from research.api import Hs256Verifier, create_app
+from research.api.contracts import ProjectView
+from research.api.durable_reports import PostgresReportCatalog
+from research.kernel import Scope
+from research.persistence.python_plan_review import PythonPlanReviews
+
+from .test_api import AUDIENCE, ISSUER, SECRET, _headers
+
+
+class PythonEvaluationEntryPointTest(TestCase):
+    def setUp(self):
+        self.scope = Scope.parse(uuid4(), uuid4())
+        self.actor, self.plan = uuid4(), uuid4()
+        self.digest = "a" * 64
+        self.now = datetime.now(timezone.utc)
+        self.cursor = Mock()
+        self.path = (f"/api/v1/workspaces/{self.scope.workspace_id}/projects/{self.scope.project_id}"
+                     f"/research/intakes/{self.plan}/python-review")
+        self.body = {"plan_sha256": self.digest, "revision": 1}
+        self.catalog = Mock(spec=PostgresReportCatalog)
+        self.catalog.project.side_effect = lambda scope, who: (
+            ProjectView(id=scope.project_id, workspace_id=scope.workspace_id, name="Scoped QA", durable=True)
+            if scope == self.scope and who.subject in {"alice", "viewer"} else None
+        )
+        self.catalog.research = Mock()
+        self.catalog.research_runs = Mock()
+        self.catalog.python_plan_reviews = PythonPlanReviews(
+            Mock(return_value=nullcontext((self.cursor, self.actor))),
+        )
+        self.catalog.python_evaluation_packages = Mock()
+        self.catalog.python_evaluation_packages.discover.return_value = SimpleNamespace(
+            status="missing_assets", suggested_metric="rmse", suggested_k=None, suggested_metric_reason=None,
+            automatic_setup_blocker="approved_runtime_required", private_targets=[314159],
+        )
+        self.client = TestClient(create_app(Hs256Verifier(SECRET, ISSUER, AUDIENCE), report_catalog=self.catalog))
+        self.addCleanup(self.client.close)
+
+    def test_authenticated_prepare_only_returns_actionable_exact_scoped_runtime_blocker(self):
+        self.cursor.fetchone.side_effect = [
+            (True,), (self.digest, 1, "true", "owner"), None, (True,), None, None, (True,),
+            ("pending", None, self.now, None),
+        ]
+        saved = self.client.post(self.path, json=self.body, headers=_headers())
+        self.assertEqual(saved.status_code, 202, saved.text)
+        self.assertEqual(saved.json()["status"], "pending")
+        self.assertIsNone(saved.json()["automatic_start"])
+        inserts = [(args[0], args[1]) for args, _ in self.cursor.execute.call_args_list if "INSERT INTO" in args[0]]
+        self.assertEqual(len(inserts), 1)
+        self.assertIn("ar.python_plan_review_requests", inserts[0][0])
+        self.assertEqual(inserts[0][1], (self.scope.workspace_id, self.scope.project_id, self.plan, self.digest, self.actor))
+        self.cursor.fetchone.side_effect = [
+            (self.digest,), (True,), ("pending", None, self.now, None), (False,), (False,),
+        ]
+        status = self.client.get(self.path, headers=_headers())
+        self.assertEqual(status.status_code, 200, status.text)
+        self.assertEqual((status.json()["status"], status.json()["suggested_evaluation_metric"],
+                          status.json()["automatic_setup_blocker"]),
+                         ("pending", "rmse", "approved_runtime_required"))
+        self.assertNotIn("314159", status.text)
+        self.assertIsNone(status.json()["automatic_start"])
+        self.catalog.research_runs.approve.assert_not_called()
+
+    def test_source_availability_checks_exact_plan_without_fetching_or_queueing(self):
+        endpoint = self.path.replace("/python-review", "/public-development-source")
+        self.catalog.content = Mock()
+        self.catalog.content.numeric_import_ready.return_value = True
+        with patch.dict("os.environ", {"RECURSION_ENABLE_NUMERIC_IMPORT": "1", "RECURSION_DATASET_PUBLIC_HOSTS": "gml.noaa.gov"}):
+            for objective, review, attached, superseded, expected in (
+                ("Forecast monthly NOAA Mauna Loa carbon dioxide", True, None, None, True),
+                ("Forecast monthly NOAA Mauna Loa carbon dioxide", True, uuid4(), None, False),
+                ("Forecast monthly NOAA Mauna Loa carbon dioxide", True, None, uuid4(), False),
+                ("Compare stable sorting algorithms using generated edge cases", False, None, None, False),
+                ("Investigate web accessibility standards", False, None, None, False),
+                ("Train a classifier using local incident records", True, None, None, False),
+            ):
+                with self.subTest(objective=objective, attached=attached, superseded=superseded):
+                    self.catalog.research.read.return_value = SimpleNamespace(
+                        objective=objective, python_evaluation_draft=review,
+                        development_dataset=attached, superseded_by_id=superseded)
+                    result = self.client.get(endpoint, headers=_headers())
+                    self.assertEqual(result.status_code, 200, result.text)
+                    self.assertIs(result.json(), expected)
+            self.catalog.research.read.return_value = SimpleNamespace(
+                objective="Forecast monthly NOAA Mauna Loa carbon dioxide", python_evaluation_draft=True,
+                development_dataset=None, superseded_by_id=None)
+            self.catalog.content.numeric_import_ready.return_value = False
+            self.assertIs(self.client.get(endpoint, headers=_headers()).json(), False)
+            self.catalog.content.numeric_import_ready.return_value = True
+            with patch.dict("os.environ", {"RECURSION_DATASET_PUBLIC_HOSTS": ""}):
+                self.assertIs(self.client.get(endpoint, headers=_headers()).json(), False)
+            foreign = endpoint.replace(str(self.scope.project_id), str(uuid4()))
+            self.assertEqual(self.client.get(foreign, headers=_headers()).status_code, 404)
+        self.catalog.content.discover_development_inputs.assert_not_called()
+        self.catalog.research_runs.approve.assert_not_called()
+
+    def test_no_metered_consent_or_wrong_scope_can_attempt_automatic_start(self):
+        denied = self.client.post(self.path, headers=_headers(), json={**self.body, "accept_metered_usage": True})
+        self.assertEqual(denied.status_code, 422)
+        self.assertEqual(denied.json()["code"], "PYTHON_AUTO_BUDGET_INVALID")
+        unavailable = self.client.post(self.path, headers=_headers(), json={
+            **self.body, "model_budget": {"max_calls": 4, "max_tokens": 1800, "max_iterations": 1},
+        })
+        self.assertEqual(unavailable.status_code, 409)
+        self.assertEqual(unavailable.json()["code"], "PYTHON_AUTO_MODEL_UNAVAILABLE")
+        foreign = self.path.replace(str(self.scope.project_id), str(uuid4()))
+        self.assertEqual(self.client.get(foreign, headers=_headers()).status_code, 404)
+        self.cursor.execute.assert_not_called()
+        self.catalog.python_evaluation_packages.discover.assert_not_called()
+

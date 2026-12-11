@@ -16,27 +16,28 @@ import { ProblemNotice } from "../../components/ui/Notice";
 import { SkeletonRows } from "../../components/ui/Skeleton";
 import { Select } from "../../components/ui/Select";
 import { OutcomeChip, StatusChip } from "../../components/ui/Status";
+import { researchHistoryKey } from "../research/ResearchHistory";
 
 /**
  * Campaign list + draft creation, shaped to CampaignSpec
- * (campaigns/core.py): objective, hypothesis, candidate limit, budget
+ * (campaigns/service.py): objective, hypothesis, candidate limit, budget
  * cap and a predeclared minimum gain. Creating a draft spends nothing;
  * the spec is sealed later by freezing.
  */
-export function CampaignsTab({ scope, durable = false, archived = false }: {
-  scope: ProjectScope; durable?: boolean; archived?: boolean;
+export function CampaignsTab({ scope, durable = false, archived = false, initialObjective, researchPlanId }: {
+  scope: ProjectScope; durable?: boolean; archived?: boolean; initialObjective?: string; researchPlanId?: string;
 }) {
   const { client } = useSession();
   const queryClient = useQueryClient();
-  const campaigns = useCampaigns(scope);
+  const campaigns = useCampaigns(scope, initialObjective === undefined);
   const action = useIdempotentAction();
   const role = useMe().data?.workspace_roles?.[scope.workspaceId];
   const writable = !archived && (role === "owner" || role === "developer");
 
-  const [objective, setObjective] = useState("");
+  const [objective, setObjective] = useState(initialObjective ?? "");
   const [hypothesis, setHypothesis] = useState("");
   const [candidateLimit, setCandidateLimit] = useState(10);
-  const [budget, setBudget] = useState("5.00");
+  const [budget, setBudget] = useState(researchPlanId ? "0.00" : "5.00");
   const [minimumGain, setMinimumGain] = useState("0.05");
   const [protocolId, setProtocolId] = useState("");
   const [baselineWeight, setBaselineWeight] = useState("0.75");
@@ -72,7 +73,8 @@ export function CampaignsTab({ scope, durable = false, archived = false }: {
           budget_limit_micros: budgetMicros ?? 0,
           minimum_gain: selectedProtocol?.minimum_gain ?? gain,
           ...(durable ? { durable: { protocol_id: protocolId, baseline_config: bm25(baselineWeight),
-            candidates: [...weights.map(bm25), ...semanticCandidates], start_immediately: false } } : {}),
+            candidates: [...weights.map(bm25), ...semanticCandidates], start_immediately: false,
+            research_plan_id: researchPlanId } } : {}),
       };
       const digest = await sha256Hex(new Blob([JSON.stringify(input)]));
       return action.run(`${actionKey}:${digest}`, (key) => client.createCampaign(scope, input, key));
@@ -80,9 +82,20 @@ export function CampaignsTab({ scope, durable = false, archived = false }: {
     onSuccess: (campaign) => {
       void refreshAfterMutation(queryClient, ["campaigns", scope.workspaceId, scope.projectId]);
       void refreshAfterMutation(queryClient, ["campaigns-across"]);
+      if (researchPlanId) {
+        void queryClient.invalidateQueries({ queryKey: researchHistoryKey(scope) });
+        void queryClient.invalidateQueries({ queryKey: ["research-plan", scope.workspaceId, scope.projectId, researchPlanId] });
+      }
       navigate(`/w/${scope.workspaceId}/p/${scope.projectId}/c/${campaign.id}`);
     },
-    onError: (err) => setCreateError(err),
+    onError: (err) => {
+      setCreateError(err);
+      if (researchPlanId && err instanceof ApiError &&
+          (err.code === "RESEARCH_PLAN_ALREADY_LINKED" || err.code === "RESEARCH_PLAN_SUPERSEDED")) {
+        void queryClient.invalidateQueries({ queryKey: researchHistoryKey(scope) });
+        void queryClient.invalidateQueries({ queryKey: ["research-plan", scope.workspaceId, scope.projectId, researchPlanId] });
+      }
+    },
   });
 
   const validate = (): boolean => {
@@ -117,7 +130,7 @@ export function CampaignsTab({ scope, durable = false, archived = false }: {
 
   return (
     <div className="grid gap-8">
-      <section aria-label="Campaigns" className="grid gap-3">
+      {initialObjective === undefined && <section aria-label="Campaigns" className="grid gap-3">
         {campaigns.isPending ? (
           <SkeletonRows rows={2} />
         ) : campaigns.isError ? (
@@ -149,7 +162,7 @@ export function CampaignsTab({ scope, durable = false, archived = false }: {
             </div>
           ))
         )}
-      </section>
+      </section>}
 
       {!writable && (archived || role === "viewer") && (
         <p className="text-sm text-muted">
@@ -157,7 +170,7 @@ export function CampaignsTab({ scope, durable = false, archived = false }: {
         </p>
       )}
       {writable && <section aria-label="New campaign" className="rounded-lg border border-line bg-panel p-5">
-        <h2 className="text-[15px] font-semibold">{durable ? "New campaign" : "New campaign draft"}</h2>
+        <h2 className="text-[15px] font-semibold">{initialObjective !== undefined ? "Retrieval experiment setup" : durable ? "New campaign" : "New campaign draft"}</h2>
         <p className="mt-1 text-sm text-muted">
           A candidate must clear the minimum Recall@10 gain on validation and confirmation to qualify.
         </p>
@@ -173,6 +186,7 @@ export function CampaignsTab({ scope, durable = false, archived = false }: {
             <Textarea
               id="objective"
               value={objective}
+              readOnly={Boolean(researchPlanId)}
               onChange={(event) => setObjective(event.target.value)}
               placeholder="Improve document retrieval recall while meeting the latency constraint"
               rows={2}

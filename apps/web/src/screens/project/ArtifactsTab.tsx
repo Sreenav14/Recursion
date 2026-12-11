@@ -117,10 +117,13 @@ export function ArtifactsTab({ scope, archived = false }: { scope: ProjectScope;
         </form>
       </section>}
 
-      <section aria-label="Artifacts" className="grid gap-3">
+      <section aria-label="Artifacts" className="studio-panel grid gap-3 p-4 sm:p-5">
         <h2 className="text-[15px] font-semibold">Project artifacts</h2>
         {catalog.isPending ? <p role="status">Loading artifacts…</p> : catalog.isError ? (
-          <ProblemNotice error={catalog.error} />
+          <div className="grid justify-items-start gap-3">
+            <ProblemNotice error={catalog.error} />
+            <Button disabled={catalog.isFetching} onClick={() => void catalog.refetch()}>Retry artifacts</Button>
+          </div>
         ) : artifacts.length === 0 ? (
           <EmptyState
             title="No artifacts in this project"
@@ -128,27 +131,31 @@ export function ArtifactsTab({ scope, archived = false }: { scope: ProjectScope;
               "Registered evidence will appear here."}
           />
         ) : (
-          artifacts.map((artifact) => (
-            <div
-              key={artifact.id}
-              className="flex flex-wrap items-center gap-3 rounded-lg border border-line bg-panel px-4 py-3.5"
-            >
+          <ul className="divide-y divide-line border-y border-line">
+          {artifacts.map((artifact) => (
+            <li key={artifact.id} className="flex flex-wrap items-center gap-3 py-3">
               <div className="min-w-0 flex-1">
-                <p className="truncate font-medium">{artifact.name}</p>
-                <p className="tnum truncate font-mono text-[11px] text-subtle">
-                  {artifact.media_type} · {artifact.size_bytes.toLocaleString("en-US")} bytes ·
-                  sha {artifact.content_sha256.slice(0, 12)}…
+                <h3 className="break-words text-sm font-semibold">{artifact.name}</h3>
+                <p className="mt-1 break-words text-xs text-muted">
+                  {artifact.media_type} · {artifact.size_bytes.toLocaleString("en-US")} bytes
                 </p>
+                <details className="mt-1 text-xs text-muted">
+                  <summary className="w-fit cursor-pointer">File checksum</summary>
+                  <code className="mt-1 block break-all">{artifact.content_sha256}</code>
+                </details>
               </div>
               <Button
                 disabled={busyId !== null}
+                className="min-h-11"
+                aria-label={`Download ${artifact.name}`}
                 onClick={() => void download(artifact.id, artifact.name)}
               >
                 <Download size={15} aria-hidden />
                 {busyId === artifact.id ? "Downloading…" : "Download"}
               </Button>
-            </div>
-          ))
+            </li>
+          ))}
+          </ul>
         )}
       </section>
 

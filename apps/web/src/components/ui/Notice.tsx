@@ -37,7 +37,7 @@ export function ProblemNotice({ error }: { error: unknown }) {
         <p className="font-medium">{problem.title}</p>
         <p className="text-muted">{problem.detail}</p>
         <p className="mt-1 font-mono text-[11px] text-subtle">
-          {problem.code} · request {problem.request_id}
+          {problem.code}{problem.request_id && problem.request_id !== "unavailable" && ` · request ${problem.request_id}`}
         </p>
       </Notice>
     );
