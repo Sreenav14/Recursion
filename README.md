@@ -239,3 +239,13 @@ uv run --locked python -m unittest discover -s tests/integration -v
 See [planning.md](planning.md) for milestones, [research.md](research.md) for research findings, and [progress.md](progress.md) for measured results and open verification gates.
 
 Implemented code lives in `src/research/` with Docker entry points under `workers/`. Public fixtures live under `benchmarks/`, schema revisions under `migrations/`, and the React application under `apps/web/`. The Alembic head is `0065_research_work_limits`. M7 release engineering is deferred. See [progress.md](progress.md) for current verification and open gates.
+
+### Reviewing research permissions and results
+
+On the selected primary, run `research dev setup --rehearse-migration` and then `research dev setup --migrate` for pending revisions after taking a verified backup. Use the existing owner startup command above. Startup checks the research login and waits for its first successful project health sweep. Check `research dev logs worker:research` if this step fails.
+
+Start with the objective. Method and experiment controls are optional. An offline review consults past results and lists criteria. Model research requires explicit provider consent and may incur charges. The local route enforces a call count when supplied and uses estimated tokens for admission. It does not enforce a dollar ceiling.
+
+For web evidence, set `RECURSION_OBJECTIVE_PUBLIC_HOSTS` in the ignored root `.env` to the exact comma-separated hostnames approved by the operator. The default is empty. Restart through the owner CLI. Enter up to three references on separate lines, then opt in to public reading for that run. Prefer direct HTTPS document links without credentials, queries or fragments. Without supplied URLs the reader starts at approved homepages and may follow relevant same-host links. Its three-page limit includes failed requests. Each page has a 128 KiB read limit and produces at most a 2,200-character excerpt. Missing passages appear as gaps. The dataset importer has separate workspace and host permissions.
+
+The research plan can propose methods and resources. These proposals grant no permissions. Match claims against the source passages and check independent results before treating proposals as verified. Previous research receipts remain unchanged.

@@ -69,3 +69,32 @@ src/research/orchestration/objective_research.py
 tests/unit/test_objective_research.py
 
 The documentation commit updates planning.md, research.md and progress.md and restores docs/architecture/Research_V1_Implementation_Plan.md, docs/architecture/Research_V1_Feature_and_Codebase_Specification.md and docs/database/Research_V1_Complete_Data_Architecture.md.
+
+## Source reading, startup and intake follow-up · 2026-12-11
+
+Live verification after canonical restart showed both research capabilities ready in Testing_1 and matching fresh health timestamps across seven active projects. Six historical fences remained intact. The revision 3 report matched the plan digest with two unverified proposals and zero public sources. Model ledger remained at two calls and 4,434 tokens, with no additional provider use. Direct reader probes were separate from the persisted investigation.
+
+Local checks passed 1,212 backend and 212 frontend tests and the production build. Initial compressed JavaScript dropped from 193.79 kB to 142.62 kB. Opening the research screen loads another 53.44 kB. The new plan fields were exercised with controlled responses only. The live evaluation, import and sandbox gates remain open. No new numeric workspace was authorized.
+
+Changed files by local commit follow. Documentation updates are in README.md, planning.md, research.md and progress.md.
+- d164b0a Verify shared research readiness and reduce idle database work
+
+src/research/development/commands.py
+src/research/development/primary_runtime.py
+src/research/persistence/research_kafka.py
+src/research/persistence/worker_health.py
+tests/unit/test_dev_environment.py
+tests/unit/test_pre_live_recovery.py
+workers/api/main.py
+- 64b53fc Collect bounded public passages and preserve competing investigation proposals
+
+src/research/knowledge/public_references.py
+src/research/orchestration/objective_research.py
+tests/unit/test_objective_research.py
+- 2abe3f3 Simplify objective intake, disclose source gaps and load research on demand
+
+apps/web/src/App.tsx
+apps/web/src/screens/research/ObjectiveRunViews.tsx
+apps/web/src/screens/research/ResearchScreen.test.tsx
+apps/web/src/screens/research/ResearchScreen.tsx
+apps/web/src/screens/research/ResearchWorkspace.tsx

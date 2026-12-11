@@ -41,3 +41,7 @@ Discover active projects for the promoted research worker through PostgreSQL. Us
 | 13. Reproducibility | Restored the historical V1 references and generated OpenAPI. Local suites and migration checks are recorded in progress.md. | Remote Linux workflow has not rerun. Private owner credentials and local runtimes remain machine-specific. | Partial |
 
 M1 and M2 live acceptance remain open. This M3 recovery covers ordinary investigation only. Scenario A was exercised with limited tokens. B–F have no new end-to-end acceptance in this audit.
+
+### Reference and startup follow-up
+
+Update to rows 1–7 and 11–13 above. Startup now checks the scoped login and waits for the first successful shared research health sweep. Direct public reading is enabled locally for three approved hosts and still requires consent on each run. Recheck the new investigation methodology and resource suggestions in a future authorized live run. The prior study remains unverified. No changes to dataset workspace permissions, Python enrollment or independent evaluator authority.

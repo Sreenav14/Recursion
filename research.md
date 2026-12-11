@@ -37,3 +37,11 @@ The previous approval stored empty job payloads. The investigation branch theref
 The limited follow-up used a separate revision and preserved the saved interpretation. It compared a shared memory service backed by durable events with per-agent stores and explicit messages. No evidence was acquired. The two ideas require a common workload, retention checks, latency and cost measurements before recommending either. The local model ledger checks estimated token admission and call count. Local provider billing is not capped by the zero monetary field.
 
 The configured reference reader follows approved HTTPS inputs and bounded same-host links. It is not a general web search engine. The capabilities response enables local models while the separate metered flag is false. Provider readiness alone proves neither free usage nor evidence access.
+
+### Reference and polling decisions
+
+The first live HTTPS probe included navigation and embedded page metadata. The bounded reader now prefers main content and paragraphs, selects a contiguous passage with objective terms and rejects a truncated shell with no readable article. Live checks found relevant text on arxiv.org and www.postgresql.org. The sampled redis.io page filled the existing read limit before the article. This is a source gap. External access is operator-scoped and still opt-in on each run. No changes to the separate NOAA authorization.
+
+Identical proposal bodies retain variant titles. Similar wording alone is insufficient to merge hypotheses because a single negation can reverse the conclusion. Investigation proposals can specify methodology and needs. These are advisory and pass through the existing specialist context without granting tools, data or execution.
+
+The supervisor previously reported readiness while the API returned false for both project research capabilities. It now checks the first successful health sweep after the launch log offset. Both capabilities are written in the same transaction for each project. Idle Kafka polling waits up to one second per empty poll, reducing repeated outbox scans while retaining the same consumer group, manual acknowledgments and database fallback. A newly committed outbox event can wait longer for its next sweep.
