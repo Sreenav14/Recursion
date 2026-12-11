@@ -159,8 +159,8 @@ def regular_knowledge_workspace(env):
 
 
 def valid_local_offline_investigation(body, plan):
-    """Admit only an explicit no-model approval of a saved investigation-only plan."""
-    if (not isinstance(body, dict) or body.get("model_execution") != "offline"
+    """Admit no-model approval of a saved investigation-only plan."""
+    if (not isinstance(body, dict) or body.get("model_execution", "offline") != "offline"
             or body.get("model_budget") is not None
             or body.get("fetch_public_references", False) is not False
             or body.get("automatic_restricted_execution", False) is not False
@@ -174,22 +174,15 @@ def valid_local_offline_investigation(body, plan):
                     ("fixture", "fixture_sha256", "snapshot_id", "restricted_contract")))
 
 
-def valid_local_objective_approval(body, *, regular=False):
-    """Enforce local limits without imposing a call-count ceiling on investigation."""
-    if not isinstance(body, dict) or body.get("model_execution") != "local_development":
+def valid_local_experiment_approval(body):
+    """Enforce the promoted profile's limits for automatic restricted execution."""
+    if body.get("model_execution") != "local_development":
         return False
     budget = body.get("model_budget")
-    if not isinstance(budget, dict) or body.get("fetch_public_references", False):
-        return False
-    automatic = body.get("automatic_restricted_execution", False)
-    if type(automatic) is not bool or (regular and automatic):
+    if not isinstance(budget, dict) or body.get("fetch_public_references", False) is not False:
         return False
     calls, tokens, iterations = (budget.get(k) for k in ("max_calls", "max_tokens", "max_iterations"))
-    if automatic:
-        valid_calls = type(calls) is int and 2 <= calls <= 6
-    else:
-        valid_calls = calls is None or type(calls) is int and 2 <= calls < 2**53
-    return (valid_calls and type(tokens) is int and 512 <= tokens <= 24_000
+    return (type(calls) is int and 2 <= calls <= 6 and type(tokens) is int and 512 <= tokens <= 24_000
             and type(iterations) is int and 0 <= iterations <= 1)
 
 

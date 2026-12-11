@@ -24,7 +24,7 @@ from ..intelligence.litellm_adapter import LiteLLMRequestError
 from ..kernel import fingerprint
 from ..knowledge.project_evidence import ProjectEvidenceUnavailable
 from ..kernel.contracts import Contract
-from ..kernel.research_contracts import ObjectiveModelBudget, PlannedScalarReference
+from ..kernel.research_contracts import ObjectiveModelBudget, PlannedScalarReference, ReviewedObjective
 from .objective_completeness import (
     ObjectiveRequirement, ObjectiveRequirements, approved_python_resource_requirements, assess_objective_workspace,
     objective_requirements_receipt,
@@ -418,6 +418,15 @@ def checkpointed_restricted_feedback(
 
 
 def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budget=None, collect_public=None):
+    saved_review = plan.get("objective_understanding")
+    review = ReviewedObjective.model_validate(saved_review) if saved_review is not None else None
+    review_context = {}
+    if review is not None:
+        review_context["objective_understanding"] = review.model_dump(mode="json")
+        requested_method = plan.get("requested_domain")
+        if requested_method and requested_method != "auto":
+            review_context["requested_method"] = requested_method
+
     budget = budget or ObjectiveModelBudget()
     specialist_policy = getattr(budget, "specialist_budget", None)
     local_pool, per_agent, max_active = reasoning_budget(budget) if specialist_policy is not None else (None, None, 3)
@@ -530,10 +539,12 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
         references = sources_worker.submit(collect_public) if collect_public and alive() else None
         prior = plan.get("prior_evidence") or {}
         plan_payload = {
-            "task": "Interpret this objective and propose distinct specialists with testable success criteria. "
+            "task": ("Plan the research using the saved objective understanding. " if review is not None
+                     else "Interpret this objective and propose distinct specialists with testable success criteria. ") +
                     "Use objective-specific roles. Treat unsupplied external sources as gaps." + (
                         " Propose objective-specific implementation alternatives and measurable evaluation." if generate_workspace else ""),
-            "objective": plan["objective"], "constraints": plan.get("constraints", []), "experiment": experiment_context,
+            "objective": plan["objective"], "constraints": plan.get("constraints", []),
+            **review_context, "experiment": experiment_context,
             "prior_outcome": {field: prior[field] for field in ("outcome", "evidence", "receipt_sha256") if field in prior} or None,
         }
         if registered is not None:
@@ -604,6 +615,13 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
                 "State briefly why no extra dependencies are needed, or list them. The application writes the final report."
             )
             proposal_contract = ApprovedPythonWorkspacePlan
+        if review is not None:
+            plan_payload["task"] += (
+                " Propose distinct specialist assignments. Use the saved intent in the interpretation field. "
+                "Keep the user's constraints, clarification answers, success criteria and any selected method. "
+                "Plan testable checks for those criteria and surface unresolved gaps. "
+                "Use only the data and actions already approved for this run."
+            )
         planning_stop = None
         try:
             proposal = ask("plan", runtime.plan_route_id, "plan", plan_payload, proposal_contract, 1800)
@@ -623,6 +641,8 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
         public_sources, unresolved = references.result() if references else ([], [])
     execution_requirements = proposal.execution_requirements if strict_completeness and proposal else None
     requirement_receipt = objective_requirements_receipt(execution_requirements) if execution_requirements else None
+    criteria = (review.interpretation.success_criteria if review is not None
+                else proposal.success_criteria if proposal is not None else [])
     specs, seen = eligible_objective_specialists(proposal, runtime)
     if specialist_policy is None and budget.max_calls is not None:
         specs = specs[:budget.max_calls - 1]
@@ -701,10 +721,12 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
             "task": "Develop competing benign approaches and testable hypotheses. Use exact quotations from "
                     "supplied evidence. Keep each field concise. Leave prototype null when a decision expression is sufficient. "
                     "Make gaps explicit. A prototype is inert review text and must not contain "
-                    "exploit code, credential collection, bypass instructions, or network actions.",
+                    "exploit code, credential collection, bypass instructions, or network actions." + (
+                        " Apply the saved objective understanding and success criteria to this assignment."
+                        if review is not None else ""),
             "objective": plan["objective"], "specialist": spec.model_dump(exclude={"resource_request"}),
-            "criteria": proposal.success_criteria,
-            "constraints": plan.get("constraints", []),
+            "criteria": criteria,
+            "constraints": plan.get("constraints", []), **review_context,
             "experiment": experiment_context,
             "experiment_instruction": ("Provide a decision_expression, a single Python boolean expression using only the named integer features, "
                                        "integer literals, arithmetic, comparison, and/or/not and conditionals. No calls, imports, loops or attributes. "
@@ -935,7 +957,7 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
             "specialists": summaries, "citation_audit": audits, "iteration_history": decisions,
             "specialist_failures": failures,
             "experimental_workspaces": workspace_versions,
-            "hypotheses": prioritize_hypotheses(runs, proposal.success_criteria if proposal else []), "resource_gaps": gaps,
+            "hypotheses": prioritize_hypotheses(runs, criteria), "resource_gaps": gaps,
             "research_status": ("partial" if runs else "awaiting_guidance") if limits or deferred else "reviewed",
             "model_limits": limits, "response_retries": [response_retries[key] for key in sorted(response_retries)],
             "collected_public_sources": public_sources,

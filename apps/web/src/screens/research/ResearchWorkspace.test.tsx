@@ -206,7 +206,7 @@ it("requires a positive explicit dollar cap before starting a paid objective", a
   }));
 });
 
-it("starts explicitly enabled native model research without a monetary approval field", async () => {
+it("uses general research limits and optional public references for local model research", async () => {
   const scope = { workspaceId: "w", projectId: "p" };
   const plan: ResearchPlan = {
     id: "local-model-objective", revision: 1, domain: "exploratory_research", objective: "Compare scheduling policies",
@@ -217,15 +217,18 @@ it("starts explicitly enabled native model research without a monetary approval 
   client.approveResearchPlan.mockResolvedValue(null);
   window.history.replaceState(null, "", "/w/w/p/p/research/local-model-objective");
   render(<QueryClientProvider client={new QueryClient()}>
-    <ResearchWorkspace scope={scope} plan={plan} canApprove objectiveModelReady localObjectiveModels />
+    <ResearchWorkspace scope={scope} plan={plan} canApprove objectiveModelReady localObjectiveModels publicReferencesEnabled />
   </QueryClientProvider>);
   fireEvent.click(await screen.findByRole("checkbox", { name: /matched project excerpts/ }));
   expect(screen.queryByRole("textbox", { name: "Authorized spend (USD)" })).toBeNull();
   expect(screen.getByText(/provider may charge/)).toBeVisible();
+  fireEvent.change(screen.getByRole("spinbutton", { name: "Token limit" }), { target: { value: "30000" } });
+  fireEvent.change(screen.getByRole("spinbutton", { name: "Follow-up iterations" }), { target: { value: "2" } });
+  fireEvent.click(screen.getByRole("checkbox", { name: /Read up to three public HTTPS pages/ }));
   fireEvent.click(screen.getByRole("button", { name: "Approve and start model research" }));
   await waitFor(() => expect(client.approveResearchPlan).toHaveBeenCalledWith(scope, plan, "local_development", {
-    max_spend_micros: 0, max_tokens: 24_000, max_calls: null, max_iterations: 1,
-  }, false));
+    max_spend_micros: 0, max_tokens: 30_000, max_calls: null, max_iterations: 2,
+  }, true));
 });
 
 it("shows the pinned prior receipt and the stop reason before report publication", async () => {
@@ -884,14 +887,14 @@ it("allows no fixed local call cap without removing token or iteration limits", 
   expect(tokens).toHaveValue(24_000);
   expect(calls).toHaveValue(null);
   expect(start).toBeEnabled();
-  fireEvent.change(tokens, { target: { value: "240000" } });
+  fireEvent.change(tokens, { target: { value: "250001" } });
   expect(start).toBeDisabled();
   fireEvent.change(tokens, { target: { value: "24000" } });
   fireEvent.change(calls, { target: { value: "12" } });
   expect(start).toBeEnabled();
   fireEvent.change(calls, { target: { value: "" } });
   expect(start).toBeEnabled();
-  fireEvent.change(screen.getByLabelText("Follow-up iterations"), { target: { value: "2" } });
+  fireEvent.change(screen.getByLabelText("Follow-up iterations"), { target: { value: "4" } });
   expect(start).toBeDisabled();
 });
 

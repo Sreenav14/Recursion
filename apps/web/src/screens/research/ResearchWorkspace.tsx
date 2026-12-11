@@ -413,9 +413,9 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
   const experimentScope = plan.experimental_execution_scope;
   const blockedExperimentScope = experimentScope?.mode === "unsupported";
   const needsExperimentConsent = experimentScope?.mode === "reviewed_python" || experimentScope?.mode === "registered_development";
-  const boundedLocalBudget = localObjectiveModels === true || pythonEvaluation;
-  const requiresCallCap = pythonEvaluation || Boolean(plan.restricted_contract) ||
+  const boundedLocalBudget = pythonEvaluation || Boolean(plan.restricted_contract) ||
     (localObjectiveModels === true && automaticExecution);
+  const requiresCallCap = boundedLocalBudget;
   const minimumCalls = pythonEvaluation ? 4 : 2;
   const maximumTokens = boundedLocalBudget ? 24_000 : 250_000;
   const maximumIterations = boundedLocalBudget ? 1 : 3;
@@ -530,7 +530,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
         const mode = localObjectiveModels ? "local_development" : modelRequiresBudget ? "approved_budget" : "verified_free";
         const budget = modelRequiresBudget && !localObjectiveModels
           ? { ...modelBudget, max_spend_micros: spendMicros } : modelBudget;
-        return client.approveResearchPlan(scope, plan, mode, budget, allowPublic, true);
+        return client.approveResearchPlan(scope, plan, mode, budget, boundedLocalBudget ? false : allowPublic, true);
       }
       if (localObjectiveModels) return client.approveResearchPlan(scope, plan, "local_development", modelBudget, allowPublic);
       if (allowPublic) return client.approveResearchPlan(scope, plan, modelRequiresBudget ? "approved_budget" : "verified_free",
@@ -1036,7 +1036,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           {!modelRequiresBudget && <p className="text-sm text-muted">
             {localObjectiveModels ? "Local development · Your provider may charge for model calls." : "Authorized spend · $0"}
           </p>}
-          {publicReferencesEnabled && !pythonEvaluation &&
+          {publicReferencesEnabled && !boundedLocalBudget &&
             <label className="flex items-start gap-2 text-sm sm:col-span-2">
               <input type="checkbox" checked={allowPublic} onChange={event => setAllowPublic(event.target.checked)} />
               Read up to three public HTTPS pages from approved hosts and follow relevant links on those hosts.

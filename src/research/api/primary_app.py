@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from research.development.primary_profile import (
     REGULAR_NEW_PROJECTS_SINCE, REGULAR_WORKSPACE, private_directory, regular_feature_for_write, regular_knowledge_workspace,
-    valid_local_objective_approval, valid_local_offline_investigation,
+    valid_local_experiment_approval, valid_local_offline_investigation,
 )
 from research.development.python_commissioning import commissioned_python_scopes
 from research.development.python_storage_live import public_hot_python_projects
@@ -101,7 +101,7 @@ def create():
                 (workspace_id,project_id,REGULAR_NEW_PROJECTS_SINCE),
             ).fetchone() == (True,)
 
-    def regular_offline_plan(workspace_id, project_id, plan_id):
+    def offline_plan(workspace_id, project_id, plan_id):
         with connector(env['RECURSION_API_REPORT_CATALOG_DSN'])() as conn, conn.transaction():
             conn.execute('SET LOCAL ROLE ar_control')
             conn.execute("SELECT set_config('app.workspace_id', %s, true)", (workspace_id,))
@@ -148,18 +148,22 @@ def create():
         if commit and verb=='POST' and APPROVE.fullmatch(suffix):
             try:
                 body=await request.json()
-                if regular and isinstance(body, dict) and body.get('model_execution') == 'offline':
-                    plan = await run_in_threadpool(regular_offline_plan, regular['workspace'], regular['project'], suffix.split('/')[-2])
-                    accepted = valid_local_offline_investigation(body, plan)
-                else:
+            except ValueError:
+                body=None  # The approval route handles malformed bodies.
+            # The UI relies on ResearchApproval's offline default.
+            if isinstance(body, dict) and body.get('model_execution', 'offline') == 'offline':
+                scope = PROJECT_PATH.fullmatch(path)
+                plan = await run_in_threadpool(offline_plan, scope['workspace'], scope['project'], suffix.split('/')[-2])
+                if not valid_local_offline_investigation(body, plan):
+                    return JSONResponse({'title':'Offline investigation required','detail':'Offline approval requires a saved investigation-only plan without model use or external reference reads.','status':422,'code':'OFFLINE_INVESTIGATION_REQUIRED'},422)
+            elif isinstance(body, dict) and body.get('automatic_restricted_execution') is True:
+                if regular:
                     hot_scopes = await run_in_threadpool(public_hot_python_projects, env)
                     current_scopes = regular_python_ids if hot_scopes is None else hot_scopes
-                    regular_not_commissioned = bool(regular and (regular['workspace'] != REGULAR_WORKSPACE or regular['project'] not in current_scopes))
-                    accepted = valid_local_objective_approval(body, regular=regular_not_commissioned)
-                if not accepted:
-                    raise ValueError('outside local approval scope')
-            except (TypeError,ValueError,AttributeError):
-                return JSONResponse({'title':'Bounded Luna approval required','detail':'Use local Luna, at most 24,000 tokens and one follow-up, and keep external references off. The call limit is optional for investigation.','status':422,'code':'LAB_BUDGET_REQUIRED'},422)
+                    if regular['workspace'] != REGULAR_WORKSPACE or regular['project'] not in current_scopes:
+                        return JSONResponse({'title':'Automatic execution is not enabled','detail':'Automatic experiments require a commissioned project.','status':403,'code':'WORKSPACE_EXECUTION_UNAVAILABLE'},403)
+                if not valid_local_experiment_approval(body):
+                    return JSONResponse({'title':'Bounded experiment approval required','detail':'Automatic experiments require local Luna, 2 to 6 model calls, at most 24,000 tokens and one follow-up, and no external reference reads.','status':422,'code':'LAB_BUDGET_REQUIRED'},422)
         if not commit and verb not in {'GET','HEAD','OPTIONS'} and not (verb=='POST' and path=='/_local/session'):
             feature = regular_feature_for_write(verb, regular['suffix'] or '') if regular else None
             if feature == 'knowledge':

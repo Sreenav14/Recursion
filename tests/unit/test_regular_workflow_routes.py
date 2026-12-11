@@ -1,4 +1,7 @@
-from uuid import uuid4
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+from uuid import UUID, uuid4
 
 from research.development.primary_profile import regular_feature_for_write
 
@@ -39,20 +42,77 @@ def test_fresh_knowledge_uses_new_namespaces_only_when_explicitly_enabled():
     assert search.index_path(Scope(workspace_id=other, project_id=project), build).startswith(f"/ar-knowledge-{other.hex}-")
 
 
-def test_no_fixed_call_cap_does_not_open_other_approval_limits():
-    from research.development.primary_profile import valid_local_objective_approval
+def test_automatic_experiments_keep_their_existing_limits():
+    from research.development.primary_profile import valid_local_experiment_approval
 
-    budget = {"max_calls": None, "max_tokens": 24000, "max_iterations": 1}
-    approval = {"model_execution": "local_development", "model_budget": budget}
-    assert valid_local_objective_approval(approval, regular=True)
-    assert valid_local_objective_approval({**approval, "model_budget": {**budget, "max_calls": 12}})
-    assert not valid_local_objective_approval({**approval, "fetch_public_references": True})
-    for field, value in [("max_tokens", 24001), ("max_iterations", 2), ("max_calls", True)]:
-        assert not valid_local_objective_approval({**approval, "model_budget": {**budget, field: value}})
-    auto = {**approval, "automatic_restricted_execution": True}
-    assert not valid_local_objective_approval(auto)
-    assert valid_local_objective_approval({**auto, "model_budget": {**budget, "max_calls": 6}})
-    assert not valid_local_objective_approval({**auto, "model_budget": {**budget, "max_calls": 6}}, regular=True)
+    budget = {"max_calls": 6, "max_tokens": 24000, "max_iterations": 1}
+    approval = {"model_execution": "local_development", "model_budget": budget, "automatic_restricted_execution": True}
+    assert valid_local_experiment_approval(approval)
+    assert not valid_local_experiment_approval({**approval, "fetch_public_references": True})
+    for field, value in [("max_tokens", 24001), ("max_iterations", 2), ("max_calls", None), ("max_calls", 7)]:
+        assert not valid_local_experiment_approval({**approval, "model_budget": {**budget, field: value}})
+
+
+def test_primary_approval_applies_pilot_policy_only_to_automatic_experiments():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from research.api import primary_app
+    from research.development.primary_profile import DATABASE, REGULAR_WORKSPACE
+    from research.kernel.research_contracts import ResearchApproval
+
+    app = FastAPI()
+
+    @app.post(primary_app.WORKSPACES + "/{workspace}/projects/{project}/research/intakes/{plan}/approve")
+    def approve(workspace: UUID, project: UUID, plan: UUID, body: ResearchApproval):
+        assert primary_app.COMMIT.get()
+        return body
+
+    project, plan = uuid4(), uuid4()
+    path = f"{primary_app.REGULAR_ROOT}/{project}/research/intakes/{plan}/approve"
+    ui_body = {"plan_sha256": "a" * 64, "revision": 2}
+    model_body = {**ui_body, "model_execution": "local_development", "fetch_public_references": True,
+                  "model_budget": {"max_calls": 12, "max_tokens": 30_000, "max_iterations": 2}}
+    saved = {"experimental_execution_scope": {"mode": "investigation_only"}}
+    env = {"RECURSION_API_REPORT_CATALOG_DSN": f"host=127.0.0.1 port=60485 dbname={DATABASE}",
+           "RECURSION_API_S3_ENDPOINT": "http://127.0.0.1:19000"}
+    connection = MagicMock()
+    result = connection.__enter__.return_value.execute.return_value
+    with ExitStack() as stack:
+        stack.enter_context(patch.dict(primary_app.os.environ, env, clear=True))
+        stack.enter_context(patch.object(primary_app.Connection, "connect", return_value=connection))
+        stack.enter_context(patch.object(primary_app, "commissioned_python_scopes", return_value=()))
+        commissioned = stack.enter_context(patch.object(primary_app, "public_hot_python_projects", return_value=set()))
+        stack.enter_context(patch.object(primary_app, "private_directory", return_value=Path("unused")))
+        stack.enter_context(patch.object(primary_app.bootstrap, "build_configured_application", return_value=app))
+        connection.execute.return_value.fetchone.return_value = (DATABASE, False)
+        client = stack.enter_context(TestClient(primary_app.create()))
+
+        result.fetchone.side_effect = [(True,), (saved,)]
+        offline = client.post(path, json=ui_body)
+        assert offline.status_code == 200
+        assert offline.json()["model_execution"] == "offline"
+        assert connection.__enter__.return_value.execute.call_args.args[1] == (REGULAR_WORKSPACE, str(project), str(plan))
+
+        result.fetchone.side_effect = [(True,), ({"generate_workspace": True},)]
+        assert client.post(path, json=ui_body).json()["code"] == "OFFLINE_INVESTIGATION_REQUIRED"
+
+        result.fetchone.side_effect = [(True,)]
+        live = client.post(path, json=model_body)
+        assert live.status_code == 200
+        assert live.json()["fetch_public_references"] is True
+        assert live.json()["model_budget"]["max_tokens"] == 30_000
+        commissioned.assert_not_called()
+
+        result.fetchone.side_effect = [(True,)]
+        auto = {**model_body, "automatic_restricted_execution": True}
+        assert client.post(path, json=auto).json()["code"] == "WORKSPACE_EXECUTION_UNAVAILABLE"
+        commissioned.return_value = {str(project)}
+        result.fetchone.side_effect = [(True,)]
+        assert client.post(path, json=auto).json()["code"] == "LAB_BUDGET_REQUIRED"
+
+        result.fetchone.side_effect = [(False,)]
+        assert client.post(path, json=ui_body).json()["code"] == "PROJECT_HISTORY_READ_ONLY"
 
 
 def test_python_commissioning_cannot_select_a_whole_or_foreign_workspace():
@@ -86,7 +146,8 @@ def test_offline_route_only_allows_saved_investigation_without_model_or_experime
     body = {"model_execution": "offline"}
     plan = {"experimental_execution_scope": {"mode": "investigation_only"}}
     assert valid_local_offline_investigation(body, plan)
-    for request in ({}, {**body, "model_execution": "local_development"},
+    assert valid_local_offline_investigation({"plan_sha256": "a" * 64, "revision": 2}, plan)
+    for request in ({**body, "model_execution": "local_development"},
                     {**body, "model_budget": {}}, {**body, "fetch_public_references": True},
                     {**body, "automatic_restricted_execution": True}):
         assert not valid_local_offline_investigation(request, plan)

@@ -75,6 +75,62 @@ class ObjectiveResearchTests(unittest.TestCase):
         gather.assert_called_once_with("0", "What evidence is in the source?")
         self.assertEqual(validate.call_count, 3)
 
+    def test_saved_understanding_drives_planner_and_specialist_inputs(self):
+        objective = "Compare persistent agent memory architectures without writing code."
+        criteria = ["Retain important memory across restarts.", "Explain how to measure communication latency."]
+        review = {"interpretation": {
+            "intent": "Compare architectures for shared, persistent agent memory.",
+            "problem": "Agents need to retain and share important information.",
+            "expected_outcomes": ["Explain cost and latency trade-offs."],
+            "deliverables": ["An architecture comparison."],
+            "declared_constraints": ["Stay within the existing database."],
+            "explicit_constraint_quotes": ["without writing code"],
+            "inferred_constraints": [], "assumptions": [], "unspecified_information": [],
+            "success_criteria": criteria, "clarifying_questions": [],
+        }, "clarification_answers": [{"question": "Which agents share state?", "answer": "Agents in one workspace only."}]}
+        plan = {"objective": objective, "constraints": ["Stay within the existing database."],
+                "objective_understanding": review, "domain": "exploratory_research",
+                "evaluation_criteria": ["Legacy generic criterion"]}
+
+        runtime = SimpleNamespace(plan_route_id="planner", model_profiles={"research": "research"},
+                                  specialist_route_by_logical_model={"research": "specialist"})
+        proposal = ObjectiveProposal.model_validate({
+            "title": "Memory designs", "interpretation": "Compare memory designs.",
+            "questions": ["How do the alternatives compare?"],
+            "success_criteria": ["Planner suggested a different criterion."],
+            "specialists": [{"role": "Architecture reviewer", "question": "Compare memory designs.", "profile": "research"}],
+        })
+        finding = SpecialistResult.model_validate({"open_questions": [], "approaches": [{
+            "title": "Shared store", "hypothesis": "Retain important memory across restarts.",
+            "proposed_test": "Measure communication latency.", "claims": [],
+        }]})
+
+        for requested in ("auto", "architecture_comparison"):
+            with self.subTest(requested=requested):
+                captured = []
+
+                def call(route, operation, request):
+                    captured.append((route, operation, json.loads(request.structured_input)))
+                    return proposal if route == "planner" else finding
+
+                result = conduct_objective_study(plan_id=uuid4(), plan=plan | {"requested_domain": requested},
+                    runtime=runtime, call=call, gather=lambda *_: [], alive=lambda: True,
+                    budget=SimpleNamespace(max_calls=2, max_iterations=0))
+                self.assertEqual([route for route, _, _ in captured], ["planner", "specialist"])
+                for _, _, body in captured:
+                    self.assertEqual(body["objective"], objective)
+                    self.assertEqual(body["objective_understanding"], review)
+                    self.assertEqual(body["constraints"], plan["constraints"])
+                    self.assertNotIn("workspace_request", body)
+                    self.assertNotIn("evaluation_criteria", body)
+                    if requested == "auto":
+                        self.assertNotIn("requested_method", body)
+                    else:
+                        self.assertEqual(body["requested_method"], requested)
+                self.assertIn("Plan the research using the saved objective understanding", captured[0][2]["task"])
+                self.assertEqual(captured[1][2]["criteria"], criteria)
+                self.assertGreater(result["hypotheses"][0]["criterion_overlap"], 0)
+
     def test_shorter_retry_can_recover_or_skip_without_losing_another_specialist(self):
         runtime = SimpleNamespace(plan_route_id="planner", model_profiles={"research": "research"},
                                   specialist_route_by_logical_model={"research": "specialist"})
@@ -95,7 +151,12 @@ class ObjectiveResearchTests(unittest.TestCase):
                 def call(route, operation, request):
                     payload = json.loads(request.structured_input)
                     if route == "planner":
+                        self.assertNotIn("objective_understanding", payload)
                         return proposal
+                    self.assertEqual(payload["criteria"], proposal.success_criteria)
+                    if operation.endswith(":concise") is False:
+                        self.assertEqual(list(payload)[:6], ["task", "objective", "specialist", "criteria",
+                                                            "constraints", "experiment"])
                     if payload["specialist"]["role"] == "Reviewer":
                         calls.append(operation)
                         if not operation.endswith(":concise"):
