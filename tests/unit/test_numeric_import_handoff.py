@@ -66,7 +66,7 @@ def test_import_heartbeat_distinguishes_idle_and_recent_failed_write_without_sto
     config = {
         "RECURSION_ENABLE_NUMERIC_IMPORT": "1",
         "RECURSION_PYTHON_IMPORT_KEYS": json.dumps({
-            str(scope.project_id): {"feature-import": ["feature", "one"], "case-import": ["case", "two"]}}),
+            f"{scope.workspace_id}/{scope.project_id}": {"feature-import": ["feature", "one"], "case-import": ["case", "two"]}}),
     }
     results = iter([None, False, None, True])
 

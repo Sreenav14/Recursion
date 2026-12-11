@@ -1,5 +1,6 @@
 """Hot owner generation reload, with only synthetic isolated credential strings."""
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -18,6 +19,21 @@ from research.kernel import Scope
 
 class PythonHotStorageTests(TestCase):
     def setUp(self):
+        if os.name != "nt":
+            # Simulate opaque owner and lane-bound handles. Windows exercises real DPAPI.
+            packets = {}
+
+            def seal(data, key=None, *, decrypt=False):
+                if decrypt:
+                    if (key, data) not in packets:
+                        raise PermissionError("Unknown test envelope")
+                    return packets[key, data]
+                handle = uuid4().bytes
+                packets[key, handle] = data
+                return handle
+
+            for function in ("_dpapi", "_crypt"):
+                self.enterContext(patch("research.development.python_storage_live." + function, seal))
         self.home = Path(self.enterContext(TemporaryDirectory()))
         self.scope = Scope(workspace_id=UUID(REGULAR_WORKSPACE), project_id=uuid4())
         self.project = str(self.scope.project_id)

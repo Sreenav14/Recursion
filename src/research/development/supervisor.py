@@ -73,6 +73,9 @@ def process_create_time(pid: int) -> int | None:
             if rparen != -1:
                 fields = raw[rparen + 2 :].split()
                 if len(fields) > 19:
+                    # kill(pid, 0) also succeeds for exited children awaiting reaping.
+                    if fields[0] in {"Z", "X"}:
+                        return None
                     return int(fields[19])
         except (OSError, ValueError):
             return None
