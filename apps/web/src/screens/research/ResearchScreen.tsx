@@ -100,6 +100,8 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
     (domain === "auto" || domain === "exploratory_research" || domain === "greenfield_engineering" ||
       domain === "architecture_comparison" || domain === "algorithm_experimentation");
   const effectiveDomain = restrictedContractId ? "greenfield_engineering" : domain;
+  const references = pythonEvaluation ? [] : [...new Set(reference.split(/\r?\n/).map(line => line.trim()).filter(Boolean))];
+  const invalidReferences = references.length > 3 || references.some(line => line.length > 1000);
   const previewInput: ObjectiveInterpretationInput = {
     objective: objective.trim(), constraints: constraint.trim() ? [constraint.trim()] : [],
     requested_method: effectiveDomain,
@@ -108,7 +110,7 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
     ...(pythonEvaluation ? { python_evaluation_draft: true } : {}),
     ...(restrictedContractId ? { restricted_contract_id: restrictedContractId } : {}),
     ...(!independentMode && (domain === "auto" || domain === "repository") && snapshot ? { snapshot_id: snapshot.id } : {}),
-    ...(!pythonEvaluation && reference.trim() ? { supplied_references: [reference.trim()] } : {}),
+    ...(references.length ? { supplied_references: references } : {}),
   };
   const previewAvailable = !capabilities.isError && capabilities.data?.objective_preview_available === true;
   const previewKey = JSON.stringify(previewInput);
@@ -159,7 +161,7 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
         ) : (
           <form className="grid gap-4" onSubmit={event => {
             event.preventDefault();
-            if (!objective.trim() || busy || interpretationNeeded || restrictedContractUnavailable || pythonUnavailable || referenceUnavailable ||
+            if (!objective.trim() || busy || invalidReferences || interpretationNeeded || restrictedContractUnavailable || pythonUnavailable || referenceUnavailable ||
                 (!independentMode && (domain === "auto" || domain === "repository") && archive && !snapshot)) return;
             let benchmark: unknown;
             if (!independentMode && benchmarkText.trim()) {
@@ -181,7 +183,7 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
             save.mutate({ objective: objective.trim(), domain: effectiveDomain,
               ...(currentReview ? { objective_understanding: currentReview.value, interpretation_receipt: currentReview.receipt } : {}),
               snapshot_id: !independentMode && (domain === "auto" || domain === "repository") ? snapshot?.id ?? null : null,
-              external_references: !pythonEvaluation && reference.trim() ? [reference.trim()] : undefined,
+              external_references: references.length ? references : undefined,
               constraints: constraint.trim() ? [constraint.trim()] : undefined,
               decision_benchmark: benchmark,
               restricted_contract_id: restrictedContract?.id,
@@ -198,7 +200,7 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
               <Textarea id="research-objective" placeholder="Describe the outcome and behavior to preserve" rows={4}
                 maxLength={1000} required value={objective} disabled={busy} onChange={event => setObjective(event.target.value)} />
             </Field>
-            <ObjectivePreview key={previewKey} scope={scope} input={previewInput} disabled={busy}
+            <ObjectivePreview key={previewKey} scope={scope} input={previewInput} disabled={busy || invalidReferences}
               onUnavailable={setInterpretationUnavailable}
               available={previewAvailable} checking={capabilities.isPending}
               metered={capabilities.data?.local_objective_models === true}
@@ -206,103 +208,108 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
                 const { receipt, ...interpretation } = value;
                 if (receipt) setReviewed({ key, receipt, value: { interpretation, clarification_answers } });
               }} />
-            <label className="flex items-start gap-2 text-sm">
-              <input type="checkbox" checked={experimentRequired || independentMode} disabled={busy || independentMode}
-                onChange={event => setExperimentRequired(event.target.checked)} />
-              This objective requires a sandbox experiment and independent evaluation
-            </label>
-            {experimentRequired && !independentMode && <p className="text-sm text-muted">
-              Select an available evaluation workflow below. Without one, the plan will identify the blocker and cannot be approved as investigation only.
-            </p>}
-            {workspaceDraftAvailable && <label className="flex items-start gap-2 text-sm">
-              <input type="checkbox" checked={generateWorkspace} disabled={busy}
-                onChange={event => setGenerateWorkspace(event.target.checked)} />
-              Generate an experimental workspace for code review.
-            </label>}
-            <Field label="Research method" htmlFor="research-method">
-              <Select id="research-method" value={effectiveDomain} disabled={busy || Boolean(restrictedContractId)}
-                onChange={event => setDomain(event.target.value as ResearchDomain)}>
-                <option value="auto">No preset method</option>
-                <option value="exploratory_research">Explore a research question</option>
-                <option value="greenfield_engineering">Design a new solution</option>
-                <option value="architecture_comparison">Compare technologies or architectures</option>
-                <option value="algorithm_experimentation">Compare algorithms</option>
-                <option value="repository">Improve software in a repository</option>
-                <option value="rag_retrieval">Improve search and retrieval</option>
-                <option value="controlled_computation">Controlled computation</option>
-              </Select>
-            </Field>
-            {(pythonDraftAllowed || pythonEvaluation) && (
-              <div className="grid gap-1 text-sm">
-                <label className="flex items-start gap-2">
-                  <input type="checkbox" checked={pythonEvaluation} disabled={busy}
-                    onChange={event => {
-                      setPythonEvaluation(event.target.checked);
-                      if (!event.target.checked) setReferenceBaselineId("");
-                      if (event.target.checked) setRestrictedContractId("");
-                      setBenchmarkError("");
-                    }} />
-                  Request an independently evaluated Python experiment
+            <details className="border-t border-line pt-3">
+              <summary className="cursor-pointer text-sm font-medium">Method and experiment settings (optional)</summary>
+              <div className="mt-3 grid gap-4">
+                <label className="flex items-start gap-2 text-sm">
+                  <input type="checkbox" checked={experimentRequired || independentMode} disabled={busy || independentMode}
+                    onChange={event => setExperimentRequired(event.target.checked)} />
+                  This objective requires a sandbox experiment and independent evaluation
                 </label>
-                {pythonEvaluation && datasets.isPending && <p role="status">Loading prepared development datasets.</p>}
-                {pythonEvaluation && datasets.isError && <div className="grid gap-2">
-                  <ProblemNotice error={datasets.error} />
-                  <Button className="w-fit" onClick={() => void datasets.refetch()} disabled={datasets.isFetching}>Retry dataset list</Button>
-                </div>}
-                {pythonEvaluation && datasets.data?.items.some(row => row.latest.corpus_version_id === null) &&
-                  <Field label="Prepared development dataset (optional)" htmlFor="research-development-dataset">
-                    <Select id="research-development-dataset" value={datasetVersion} disabled={busy}
+                {experimentRequired && !independentMode && <p className="text-sm text-muted">
+                  Select an available evaluation workflow below. Without one, the plan will identify the blocker and cannot be approved as investigation only.
+                </p>}
+                {workspaceDraftAvailable && <label className="flex items-start gap-2 text-sm">
+                  <input type="checkbox" checked={generateWorkspace} disabled={busy}
+                    onChange={event => setGenerateWorkspace(event.target.checked)} />
+                  Generate an experimental workspace for code review.
+                </label>}
+                <Field label="Research method" htmlFor="research-method">
+                  <Select id="research-method" value={effectiveDomain} disabled={busy || Boolean(restrictedContractId)}
+                    onChange={event => setDomain(event.target.value as ResearchDomain)}>
+                    <option value="auto">No preset method</option>
+                    <option value="exploratory_research">Explore a research question</option>
+                    <option value="greenfield_engineering">Design a new solution</option>
+                    <option value="architecture_comparison">Compare technologies or architectures</option>
+                    <option value="algorithm_experimentation">Compare algorithms</option>
+                    <option value="repository">Improve software in a repository</option>
+                    <option value="rag_retrieval">Improve search and retrieval</option>
+                    <option value="controlled_computation">Controlled computation</option>
+                  </Select>
+                </Field>
+                {(pythonDraftAllowed || pythonEvaluation) && (
+                  <div className="grid gap-1 text-sm">
+                    <label className="flex items-start gap-2">
+                      <input type="checkbox" checked={pythonEvaluation} disabled={busy}
+                        onChange={event => {
+                          setPythonEvaluation(event.target.checked);
+                          if (!event.target.checked) setReferenceBaselineId("");
+                          if (event.target.checked) setRestrictedContractId("");
+                          setBenchmarkError("");
+                        }} />
+                      Request an independently evaluated Python experiment
+                    </label>
+                    {pythonEvaluation && datasets.isPending && <p role="status">Loading prepared development datasets.</p>}
+                    {pythonEvaluation && datasets.isError && <div className="grid gap-2">
+                      <ProblemNotice error={datasets.error} />
+                      <Button className="w-fit" onClick={() => void datasets.refetch()} disabled={datasets.isFetching}>Retry dataset list</Button>
+                    </div>}
+                    {pythonEvaluation && datasets.data?.items.some(row => row.latest.corpus_version_id === null) &&
+                      <Field label="Prepared development dataset (optional)" htmlFor="research-development-dataset">
+                        <Select id="research-development-dataset" value={datasetVersion} disabled={busy}
+                          onChange={event => {
+                            setDatasetVersion(event.target.value);
+                            setReferenceBaselineId("");
+                          }}>
+                          <option value="">No dataset selected</option>
+                          {datasets.data.items.filter(row => row.latest.corpus_version_id === null).map(row =>
+                            <option key={row.latest.id} value={row.latest.id}>{row.name}</option>)}
+                        </Select>
+                      </Field>}
+                    {pythonEvaluation && (referenceOptions.length > 0 || referenceBaselineId) && (
+                      <Field label="Use an existing reference workspace (optional)" htmlFor="research-reference-workspace"
+                        hint="Leave blank to let Recursion look for a reference. A selected source still needs independent validation."
+                        error={referenceUnavailable ? "This reference workspace is no longer available. Choose another or clear the selection." : undefined}>
+                        <Select id="research-reference-workspace" value={referenceBaselineId} disabled={busy}
+                          onChange={event => setReferenceBaselineId(event.target.value)}>
+                          <option value="">Let Recursion resolve the reference</option>
+                          {referenceUnavailable && <option value={referenceBaselineId}>Unavailable reference workspace</option>}
+                          {referenceOptions.map(row => <option key={row.id} value={row.id}>
+                            {row.name} · {row.content_sha256.slice(0, 12)}
+                          </option>)}
+                        </Select>
+                      </Field>
+                    )}
+                    {pythonUnavailable
+                      ? <p role="alert" className="text-sm text-failure">Only a workspace owner can prepare this request.</p>
+                      : !pythonAvailable
+                      ? <p className="text-muted">Review the proposed scope before starting. Recursion checks the evaluation requirements automatically before running code.</p>
+                      : <p className="text-muted">Recursion will propose a Python workspace and evaluation requirements. Experiments wait for a separate, trusted evaluation approval before sandbox execution.</p>}
+                  </div>
+                )}
+                {!pythonEvaluation && (restrictedContracts.length > 0 || restrictedContractId) && (
+                  <Field label="Independent development evaluation" htmlFor="research-restricted-contract"
+                    hint="Optional. Choose a registered contract to generate a sandbox-compatible workspace. Cases and answers stay with the independent evaluator."
+                    error={restrictedContractUnavailable ? "This contract is no longer available. Choose an available contract or clear the selection." : undefined}>
+                    <Select id="research-restricted-contract" value={restrictedContractId} disabled={busy}
                       onChange={event => {
-                        setDatasetVersion(event.target.value);
-                        setReferenceBaselineId("");
+                        const id = event.target.value;
+                        setRestrictedContractId(id);
+                        setBenchmarkError("");
+
                       }}>
-                      <option value="">No dataset selected</option>
-                      {datasets.data.items.filter(row => row.latest.corpus_version_id === null).map(row =>
-                        <option key={row.latest.id} value={row.latest.id}>{row.name}</option>)}
-                    </Select>
-                  </Field>}
-                {pythonEvaluation && (referenceOptions.length > 0 || referenceBaselineId) && (
-                  <Field label="Use an existing reference workspace (optional)" htmlFor="research-reference-workspace"
-                    hint="Leave blank to let Recursion look for a reference. A selected source still needs independent validation."
-                    error={referenceUnavailable ? "This reference workspace is no longer available. Choose another or clear the selection." : undefined}>
-                    <Select id="research-reference-workspace" value={referenceBaselineId} disabled={busy}
-                      onChange={event => setReferenceBaselineId(event.target.value)}>
-                      <option value="">Let Recursion resolve the reference</option>
-                      {referenceUnavailable && <option value={referenceBaselineId}>Unavailable reference workspace</option>}
-                      {referenceOptions.map(row => <option key={row.id} value={row.id}>
-                        {row.name} · {row.content_sha256.slice(0, 12)}
-                      </option>)}
+                      <option value="">No registered evaluation</option>
+                      {restrictedContractUnavailable && <option value={restrictedContractId}>Unavailable contract</option>}
+                      {restrictedContracts.map(contract => <option key={contract.id} value={contract.id}>{contract.title}</option>)}
                     </Select>
                   </Field>
                 )}
-                {pythonUnavailable
-                  ? <p role="alert" className="text-sm text-failure">Only a workspace owner can prepare this request.</p>
-                  : !pythonAvailable
-                  ? <p className="text-muted">Review the proposed scope before starting. Recursion checks the evaluation requirements automatically before running code.</p>
-                  : <p className="text-muted">Recursion will propose a Python workspace and evaluation requirements. Experiments wait for a separate, trusted evaluation approval before sandbox execution.</p>}
+                {restrictedContract && <p className="text-sm text-muted">
+                  Metric: {restrictedContract.metric}. Approved inputs: {restrictedContract.feature_names.join(", ")}.
+                  Execution still requires approval of the proposed plan.
+                </p>}
               </div>
-            )}
-            {!pythonEvaluation && (restrictedContracts.length > 0 || restrictedContractId) && (
-              <Field label="Independent development evaluation" htmlFor="research-restricted-contract"
-                hint="Optional. Choose a registered contract to generate a sandbox-compatible workspace. Cases and answers stay with the independent evaluator."
-                error={restrictedContractUnavailable ? "This contract is no longer available. Choose an available contract or clear the selection." : undefined}>
-                <Select id="research-restricted-contract" value={restrictedContractId} disabled={busy}
-                  onChange={event => {
-                    const id = event.target.value;
-                    setRestrictedContractId(id);
-                    setBenchmarkError("");
-
-                  }}>
-                  <option value="">No registered evaluation</option>
-                  {restrictedContractUnavailable && <option value={restrictedContractId}>Unavailable contract</option>}
-                  {restrictedContracts.map(contract => <option key={contract.id} value={contract.id}>{contract.title}</option>)}
-                </Select>
-              </Field>
-            )}
-            {restrictedContract && <p className="text-sm text-muted">
-              Metric: {restrictedContract.metric}. Approved inputs: {restrictedContract.feature_names.join(", ")}.
-              Execution still requires approval of the proposed plan.
-            </p>}
+            </details>
             {!independentMode && (domain === "auto" || domain === "repository") && <details>
               <summary className="cursor-pointer text-sm font-medium">Attach an existing repository (optional)</summary>
               <RepositoryAttachment attachment={attachment} id="research-source" disabled={busy} />
@@ -310,8 +317,10 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
             <details className="border-t border-line pt-3" onToggle={event => setShowSettings(event.currentTarget.open)}>
               <summary className="cursor-pointer text-sm font-medium">References, constraints and work limits</summary>
               <div className="mt-3 grid gap-3">
-                {!pythonEvaluation && <Field label="Reference or URL" htmlFor="research-reference" hint="A public URL can be read only when you allow it at approval.">
-                  <Textarea id="research-reference" rows={2} maxLength={1000} value={reference}
+                {!pythonEvaluation && <Field label="Reference or URL" htmlFor="research-reference"
+                  error={invalidReferences ? "Enter up to three references, each at most 1,000 characters." : undefined}
+                  hint="One reference per line, up to three. Reading public HTTPS pages requires permission at approval.">
+                  <Textarea id="research-reference" rows={3} maxLength={3002} value={reference}
                     disabled={busy} onChange={event => setReference(event.target.value)} />
                 </Field>}
                 <Field label="Research constraints" htmlFor="research-constraints" hint="Include behaviors to preserve or measurable limits.">
@@ -354,7 +363,7 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
             {interpretationNeeded && <p role="status" className="text-sm text-muted">
               {capabilities.isPending ? "Checking planner availability." : "Interpret the current objective and answer any essential questions."}
             </p>}
-            <div><Button type="submit" variant="primary" disabled={!objective.trim() || busy || interpretationNeeded || restrictedContractUnavailable || pythonUnavailable || referenceUnavailable ||
+            <div><Button type="submit" variant="primary" disabled={!objective.trim() || busy || invalidReferences || interpretationNeeded || restrictedContractUnavailable || pythonUnavailable || referenceUnavailable ||
               Boolean(!independentMode && (domain === "repository" || domain === "auto") && archive && !snapshot)}>
               {save.isPending ? "Saving…" : interpretationNeeded || currentReview ? "Review research plan" : "Save objective as pending"}
             </Button></div>

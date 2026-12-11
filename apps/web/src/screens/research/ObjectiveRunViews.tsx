@@ -160,6 +160,12 @@ export function objectiveOutcome(plan: ResearchPlan, run?: ResearchRun | null) {
   if (study?.research_status === "partial") return "Partial research; guidance available";
   if (measured) return "Measured; confirmation pending";
   if (activeLane(run.experiment.status)) return "Investigation complete; reviewing criteria";
+  if (run.experiment.status === "failed") return "Criteria review failed";
+  if (run.experiment.status === "cancelled") return "Criteria review canceled";
+  if (study?.review_kind === "live_objective_study" && !plan.generate_workspace && !plan.decision_benchmark &&
+      !records(study.citation_audit).some(item => records(item.claims).some(claim => claim.quote_matched === true))) {
+    return "Hypotheses only · no verified quotations";
+  }
   if (plan.domain === "exploratory_research" && !plan.generate_workspace && !plan.decision_benchmark) return "Investigation complete";
   if (execution?.status === "blocked" || study?.execution_status === "blocked" || plan.generate_workspace) {
     return "Investigation complete; execution blocked";
@@ -423,6 +429,16 @@ export function ObjectiveOverview({ run, study }: { run: ResearchRun; study: Rec
   const gaps = Array.isArray(study?.resource_gaps) ? study.resource_gaps.filter((item): item is string => typeof item === "string") : [];
   return <section className={`${panel} grid gap-3`}>
     <h2 className="font-semibold">Research activity</h2>
+    {text(record(study?.proposal)?.methodology) && <p className="text-sm">{text(record(study?.proposal)?.methodology)}</p>}
+    {records(record(study?.proposal)?.needs).length > 0 && <details>
+      <summary className="cursor-pointer text-sm font-medium">Proposed resources and why they matter</summary>
+      <ul className="mt-2 grid gap-2 text-sm">
+        {records(record(study?.proposal)?.needs).map((need, index) => <li key={index}>
+          <strong>{text(need.resource)}</strong> · {need.required === true ? "Required" : "Optional"} — {text(need.purpose)}
+        </li>)}
+      </ul>
+      <p className="mt-2 text-xs text-muted">Only retrieved sources appear as evidence.</p>
+    </details>}
     {run.investigation.status === "failed" && <p className="text-sm text-failure">The investigation ended before it published findings. Open Agents for recorded assignment outcomes.</p>}
     {!people.length && !study && <p className="text-sm text-muted">Research activity will appear as the worker admits assignments and records evidence.</p>}
     {people.slice(0, 8).map(item => <p key={text(item.id)} className="flex gap-2 text-sm"><Bot className="shrink-0" size={16} aria-hidden />
@@ -433,6 +449,11 @@ export function ObjectiveOverview({ run, study }: { run: ResearchRun; study: Rec
       {item.status === "succeeded" ? "A shorter model response recovered an interrupted assignment." : "A shorter response was requested for an interrupted assignment."}
     </p>)}
     {hypotheses.length > 0 && <p className="text-sm">{hypotheses.length} prioritized hypotheses. Open Findings for the proposed tests.</p>}
+    {records(study?.public_reference_issues).map((issue, index) => <p key={index} className="break-words text-sm text-muted">
+      {text(issue.reason) === "reference_timeout" ? "Request timed out" :
+        text(issue.reason) === "no_readable_passage" ? "No readable passage" : "Reference unavailable or outside approved hosts"}
+      {" · "}{text(issue.url)?.split(/[?#]/)[0]?.replace(/\/\/[^/]*@/, "//")}
+    </p>)}
     {workspaces.map(item => <p key={text(item.version_sha256)} className="flex gap-2 text-sm"><FileCode2 className="shrink-0" size={16} aria-hidden /> Generated workspace · {text(item.title)}</p>)}
     {evaluations.length > 0 && <p className="text-sm">{evaluations.length} candidate checks recorded during investigation.</p>}
     {gaps.filter(gap => !hasIndependentExperimentResult(run.restricted_execution) ||

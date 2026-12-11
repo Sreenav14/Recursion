@@ -20,6 +20,25 @@ vi.mock("./RepositoryAttachment", () => ({
 
 afterEach(() => { cleanup(); vi.clearAllMocks(); currentRole.value = "developer"; });
 
+it("keeps the source list bounded and preserves the supplied order without duplicates", async () => {
+  const scope = { workspaceId: "workspace", projectId: "project" };
+  client.researchCapabilities.mockResolvedValue({ objective_review: true });
+  client.createResearchPlan.mockResolvedValue({ id: "plan" });
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ResearchScreen scope={scope} initialObjective="Compare the published durability guarantees." />
+  </QueryClientProvider>);
+  fireEvent.click(await screen.findByText("References, constraints and work limits"));
+  const field = screen.getByLabelText("Reference or URL");
+  const save = await screen.findByRole("button", { name: "Save objective as pending" });
+  fireEvent.change(field, { target: { value: "a\nb\nc\nd" } });
+  expect(save).toBeDisabled();
+  fireEvent.change(field, { target: { value: "https://a.example/\nhttps://b.example/\nhttps://a.example/" } });
+  fireEvent.click(save);
+  await waitFor(() => expect(client.createResearchPlan).toHaveBeenCalledWith(scope, expect.objectContaining({
+    external_references: ["https://a.example/", "https://b.example/"],
+  }), expect.any(String)));
+});
+
 it.each([false, true])("keeps code drafting explicit in an automatically suggested method (%s)", async draftCode => {
   const scope = { workspaceId: "workspace", projectId: "project" };
   client.researchCapabilities.mockResolvedValue({ objective_review: true });
@@ -27,6 +46,7 @@ it.each([false, true])("keeps code drafting explicit in an automatically suggest
   render(<QueryClientProvider client={new QueryClient()}>
     <ResearchScreen scope={scope} initialObjective="Build an argument about prime numbers." />
   </QueryClientProvider>);
+  fireEvent.click(await screen.findByText(/Method and experiment settings/));
   const draft = await screen.findByRole("checkbox", { name: "Generate an experimental workspace for code review." });
   expect(draft).not.toBeChecked();
   if (draftCode) fireEvent.click(draft);
@@ -47,6 +67,7 @@ it("opts in explicitly without sending labeled cases or attaching a repository",
   render(<QueryClientProvider client={new QueryClient()}>
     <ResearchScreen scope={scope} initialObjective="Compare queue prioritization strategies." />
   </QueryClientProvider>);
+  fireEvent.click(await screen.findByText(/Method and experiment settings/));
   const field = await screen.findByRole("combobox", { name: "Independent development evaluation" });
   const method = screen.getByRole("combobox", { name: "Research method" });
   expect(screen.queryByLabelText("Request an independently evaluated Python experiment")).toBeNull();
@@ -75,6 +96,7 @@ it("creates an owner-opted complete Python draft without carrying references, la
   render(<QueryClientProvider client={new QueryClient()}>
     <ResearchScreen scope={scope} initialObjective="Predict a bounded numerical outcome." />
   </QueryClientProvider>);
+  fireEvent.click(await screen.findByText(/Method and experiment settings/));
   const optIn = await screen.findByLabelText("Request an independently evaluated Python experiment");
   expect(optIn).not.toBeChecked();
   fireEvent.change(screen.getByLabelText("Reference or URL"), { target: { value: "https://example.com" } });
@@ -106,6 +128,7 @@ it("pins a prepared dataset from the current project without requiring a forecas
   render(<QueryClientProvider client={new QueryClient()}>
     <ResearchScreen scope={scope} initialObjective="Compare two ranking algorithms." />
   </QueryClientProvider>);
+  fireEvent.click(await screen.findByText(/Method and experiment settings/));
   fireEvent.click(await screen.findByLabelText("Request an independently evaluated Python experiment"));
   const select = await screen.findByLabelText("Prepared development dataset (optional)");
   expect(screen.queryByRole("option", { name: "Search corpus" })).not.toBeInTheDocument();
@@ -129,6 +152,7 @@ it("offers a retry instead of hiding a failed prepared-dataset lookup", async ()
   render(<QueryClientProvider client={queryClient}>
     <ResearchScreen scope={scope} initialObjective="Compare two ranking algorithms." />
   </QueryClientProvider>);
+  fireEvent.click(await screen.findByText(/Method and experiment settings/));
   fireEvent.click(await screen.findByLabelText("Request an independently evaluated Python experiment"));
   expect(await screen.findByText("Dataset list unavailable")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Retry dataset list" }));
@@ -159,6 +183,7 @@ it("offers only project-scoped reference sources positively marked eligible by t
     <ResearchScreen scope={scope} initialObjective="Compare predictions on fixed inputs." />
   </QueryClientProvider>);
   expect(client.listArtifacts).not.toHaveBeenCalled();
+  fireEvent.click(await screen.findByText(/Method and experiment settings/));
   fireEvent.click(await screen.findByLabelText("Request an independently evaluated Python experiment"));
   const dataset = await screen.findByRole("combobox", { name: "Prepared development dataset (optional)" });
   expect(client.listArtifacts).not.toHaveBeenCalled();
@@ -192,6 +217,7 @@ it("does not carry a previous reference selection after changing the prepared da
   render(<QueryClientProvider client={queryClient}>
     <ResearchScreen scope={scope} initialObjective="Compare predictions on fixed inputs." />
   </QueryClientProvider>);
+  fireEvent.click(await screen.findByText(/Method and experiment settings/));
   fireEvent.click(await screen.findByLabelText("Request an independently evaluated Python experiment"));
   const dataset = await screen.findByRole("combobox", { name: "Prepared development dataset (optional)" });
   fireEvent.change(dataset, { target: { value: "prepared-version" } });
@@ -232,6 +258,8 @@ it("shows a separate model interpretation without saving or changing the draft, 
     requested_method: "auto", draft_code: false, require_experiment: false,
   }), expect.any(String));
   expect(client.createResearchPlan).not.toHaveBeenCalled();
+  expect(screen.getByLabelText("Research method")).not.toBeVisible();
+  fireEvent.click(screen.getByText(/Method and experiment settings/));
   expect(screen.getByRole("combobox", { name: "Research method" })).toHaveValue("auto");
   fireEvent.change(screen.getByLabelText("Research objective"), { target: { value: "Promote a new research objective." } });
   expect(screen.queryByRole("heading", { name: "Objective interpretation" })).not.toBeInTheDocument();

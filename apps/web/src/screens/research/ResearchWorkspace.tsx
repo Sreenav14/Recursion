@@ -526,14 +526,15 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
         return client.approveResearchPlan(scope, plan, "local_development", modelBudget, false, true);
       }
       if (!allowModel) return client.approveResearchPlan(scope, plan);
+      const readPublic = publicReferencesEnabled === true && allowPublic && !boundedLocalBudget;
       if (canOptIntoExecution && automaticExecution && run.data === null) {
         const mode = localObjectiveModels ? "local_development" : modelRequiresBudget ? "approved_budget" : "verified_free";
         const budget = modelRequiresBudget && !localObjectiveModels
           ? { ...modelBudget, max_spend_micros: spendMicros } : modelBudget;
-        return client.approveResearchPlan(scope, plan, mode, budget, boundedLocalBudget ? false : allowPublic, true);
+        return client.approveResearchPlan(scope, plan, mode, budget, readPublic, true);
       }
-      if (localObjectiveModels) return client.approveResearchPlan(scope, plan, "local_development", modelBudget, allowPublic);
-      if (allowPublic) return client.approveResearchPlan(scope, plan, modelRequiresBudget ? "approved_budget" : "verified_free",
+      if (localObjectiveModels) return client.approveResearchPlan(scope, plan, "local_development", modelBudget, readPublic);
+      if (readPublic) return client.approveResearchPlan(scope, plan, modelRequiresBudget ? "approved_budget" : "verified_free",
         { ...modelBudget, max_spend_micros: modelRequiresBudget ? spendMicros : 0 }, true);
       if (modelRequiresBudget) return client.approveResearchPlan(scope, plan, "approved_budget",
         { ...modelBudget, max_spend_micros: spendMicros });
@@ -1015,10 +1016,15 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           <input type="checkbox" checked={allowModel} disabled={approve.isPending}
             onChange={event => {
               setAllowModel(event.target.checked);
-              if (!event.target.checked) setAutomaticExecution(false);
+              if (!event.target.checked) {
+                setAutomaticExecution(false);
+                setAllowPublic(false);
+              }
             }} />
           Send the objective, constraints and matched project excerpts to the approved model provider.
         </label>}
+        {allowModel && localObjectiveModels && !modelRequiresBudget &&
+          <p className="mb-3 text-sm text-muted">Luna can incur provider charges. These limits control calls and estimated tokens. They do not cap the bill.</p>}
         {objectiveReview && modelRequiresBudget && !canAuthorizeBudget &&
           <p className="mb-3 text-sm text-muted">A workspace owner must approve the budget for the configured metered routes.</p>}
         {allowModel && <div className="mb-3 grid gap-2 sm:grid-cols-2">

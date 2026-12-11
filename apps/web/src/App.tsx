@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { SessionProvider, useSession } from "./api/session";
 import { AppShell } from "./components/AppShell";
 import { Button, buttonClass } from "./components/ui/Button";
@@ -16,9 +16,10 @@ import { ProjectScreen } from "./screens/ProjectScreen";
 import { Sample } from "./screens/Sample";
 import { SettingsScreen } from "./screens/Settings";
 import { WorkspaceScreen } from "./screens/WorkspaceScreen";
-import { ResearchScreen } from "./screens/research/ResearchScreen";
 import { ResearchHistory } from "./screens/research/ResearchHistory";
 import type { ResearchDraft } from "./lib/research";
+
+const ResearchScreen = lazy(async () => ({ default: (await import("./screens/research/ResearchScreen")).ResearchScreen }));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -183,6 +184,7 @@ function Routes() {
       ) : pathname === "/settings" ? (
         <SettingsScreen />
       ) : research ? (
+        <Suspense fallback={<p role="status">Loading research…</p>}>
         <ResearchScreen
           key={`${research.workspaceId}/${research.projectId}`}
           scope={{ workspaceId: research.workspaceId!, projectId: research.projectId! }}
@@ -192,6 +194,7 @@ function Routes() {
             pendingObjective.current.draft.projectId === research.projectId
             ? pendingObjective.current.draft.objective : undefined}
         />
+        </Suspense>
       ) : campaign ? (
         <CampaignScreen
           key={campaign.campaignId}
