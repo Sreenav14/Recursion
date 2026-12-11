@@ -94,8 +94,11 @@ class ObjectiveResearchTests(unittest.TestCase):
 
         runtime = SimpleNamespace(plan_route_id="planner", model_profiles={"research": "research"},
                                   specialist_route_by_logical_model={"research": "specialist"})
-        proposal = ObjectiveProposal.model_validate({
+        from research.orchestration.objective_research import InvestigationProposal
+        proposal = InvestigationProposal.model_validate({
             "title": "Memory designs", "interpretation": "Compare memory designs.",
+            "methodology": "Compare recovery guarantees and communication costs.",
+            "needs": [{"resource": "Design documentation", "purpose": "Check durability claims", "required": True}],
             "questions": ["How do the alternatives compare?"],
             "success_criteria": ["Planner suggested a different criterion."],
             "specialists": [{"role": "Architecture reviewer", "question": "Compare memory designs.", "profile": "research"}],
@@ -117,6 +120,9 @@ class ObjectiveResearchTests(unittest.TestCase):
                     runtime=runtime, call=call, gather=lambda *_: [], alive=lambda: True,
                     budget=SimpleNamespace(max_calls=2, max_iterations=0))
                 self.assertEqual([route for route, _, _ in captured], ["planner", "specialist"])
+                self.assertEqual(captured[1][2]["methodology"], proposal.methodology)
+                self.assertEqual(captured[1][2]["needs"], result["proposal"]["needs"])
+                self.assertFalse(result["collected_public_sources"])
                 self.assertEqual(result["limitations"], [
                     "No quotations were verified. Treat the proposed approaches as hypotheses."])
                 self.assertFalse(any("experimental result" in gap for gap in result["resource_gaps"]))
@@ -208,7 +214,7 @@ class ObjectiveResearchTests(unittest.TestCase):
     def test_public_discovery_with_no_reference_starts_only_at_approved_hosts(self):
         with patch("research.knowledge.public_references._fetch", return_value=("Public source excerpt", [])) as fetch:
             sources, issues = collect_public_references([], {"docs.example.com"}, objective="Estimate maintenance effort")
-        fetch.assert_called_once_with("https://docs.example.com/", {"docs.example.com"})
+        fetch.assert_called_once_with("https://docs.example.com/", {"docs.example.com"}, objective="Estimate maintenance effort")
         self.assertEqual([source["url"] for source in sources], ["https://docs.example.com/"])
         self.assertEqual(issues, [])
 
@@ -221,6 +227,10 @@ class ObjectiveResearchTests(unittest.TestCase):
         self.assertEqual([item["title"] for item in ranked], ["B"])
         self.assertEqual(ranked[0]["variant_titles"], ["A"])
         self.assertEqual(ranked[0]["verification"], "unverified_hypothesis")
+        opposite = result.approaches[1].model_copy(update={"hypothesis": "Isolated test sessions do not preserve reproducible browser outcomes"})
+        result = result.model_copy(update={"approaches": [result.approaches[0], opposite]})
+        ranked = prioritize_hypotheses([("agent", None, [], result, [{"matching_quotes": 0}, {"matching_quotes": 1}])], [])
+        self.assertEqual([item["title"] for item in ranked], ["B", "A"])
 
     def test_workspace_records_portable_files_and_stable_lineage_without_execution(self):
         design = {"entrypoint": "src/merge.py", "metric": "Exact output agreement", "baseline": "In-memory sort",
@@ -432,6 +442,20 @@ class ObjectiveResearchTests(unittest.TestCase):
         self.assertEqual([receipt[:4] for receipt in settlements], [(120, 35, 35, "provider")])
         self.assertFalse(any("INSERT INTO ar.provider_route_suspensions" in call.args[0]
                              for call in cursor.execute.call_args_list))
+
+    def test_passage_selection_is_contiguous_and_bounded(self):
+        from research.knowledge.public_references import _passage
+        text = "header " * 500 + "Durable memory protects agent history. " + "footer " * 500
+        excerpt = _passage(text, "durable agent memory")
+        self.assertIn("Durable memory protects agent history.", excerpt)
+        self.assertIn(excerpt, text)
+        self.assertLessEqual(len(excerpt), 2200)
+
+    def test_unreadable_reference_does_not_turn_navigation_into_evidence(self):
+        with patch("research.knowledge.public_references._fetch", return_value=("", [])):
+            evidence, issues = collect_public_references(["https://docs.example.com/page"], {"docs.example.com"})
+        self.assertEqual(evidence, [])
+        self.assertEqual(issues[0]["reason"], "no_readable_passage")
 
     def test_public_reference_does_not_connect_to_a_private_resolution_or_redirect(self):
         approved = frozenset({"public.example"})

@@ -20,11 +20,21 @@ class _VisibleText(HTMLParser):
         self.links = []
         self.anchor = None
         self.navigation = []
+        self.main = []
+        self.content = []
+        self.paragraphs = []
+        self.in_paragraph = False
 
     def handle_starttag(self, tag, attrs):
-        if tag in {"style", "script", "template", "noscript"}:
+        if tag in {"style", "script", "template", "noscript", "svg"}:
             self.hidden.append(tag)
-        if tag in {"head", "nav", "footer", "aside"}:
+        if self.hidden:
+            return
+        if tag in {"main", "article"}:
+            self.main.append(tag)
+        if tag == "p":
+            self.in_paragraph = True
+        if tag in {"head", "nav", "footer", "aside", "form"}:
             self.navigation.append(tag)
         if not self.hidden and tag == "a" and len(self.links) < 80:
             href = dict(attrs).get("href")
@@ -32,6 +42,10 @@ class _VisibleText(HTMLParser):
                 self.anchor = (href, [])
 
     def handle_endtag(self, tag):
+        if tag == "p":
+            self.in_paragraph = False
+        if self.main and self.main[-1] == tag:
+            self.main.pop()
         if self.hidden and self.hidden[-1] == tag:
             self.hidden.pop()
         if self.navigation and self.navigation[-1] == tag:
@@ -43,8 +57,12 @@ class _VisibleText(HTMLParser):
 
     def handle_data(self, data):
         if not self.hidden:
-            if not self.navigation:
+            if not self.navigation and not data.lstrip().startswith(('{"', '[{"')):
                 self.parts.append(data)
+                if self.main:
+                    self.content.append(data)
+                if self.in_paragraph:
+                    self.paragraphs.append(data)
             if self.anchor:
                 self.anchor[1].append(data)
 
@@ -63,7 +81,24 @@ def _approved_connection(url, allowed_hosts):
     return parsed, _PinnedConnection(parsed.hostname, addresses[0])
 
 
-def _fetch(url, allowed_hosts):
+def _passage(text, objective):
+    """Keep one contiguous, quotable passage within the existing context budget."""
+    text = " ".join(text.split())
+    if len(text) <= 2200 or not objective:
+        return text[:2200]
+    terms = set(re.findall(r"[a-z0-9]{4,}", objective.casefold()))
+    def score(start):
+        return len(terms.intersection(re.findall(r"[a-z0-9]{4,}", text[start:start+2200].casefold())))
+    starts = [*range(0, len(text) - 2200, 550), len(text) - 2200]
+    start = max(starts, key=score)
+    if start and text[start-1] != " ":
+        space = text.find(" ", start, start+100)
+        if space >= 0:
+            start = space + 1
+    return text[start:start+2200]
+
+
+def _fetch(url, allowed_hosts, *, objective=""):
     parsed, connection = _approved_connection(url, allowed_hosts)
     with connection:
         connection.request("GET", parsed.path or "/", headers={"Accept": "text/plain, text/html", "Accept-Encoding": "identity"})
@@ -80,9 +115,13 @@ def _fetch(url, allowed_hosts):
     if media == "text/html":
         parser = _VisibleText()
         parser.feed(decoded)
-        decoded = " ".join(parser.parts)
+        paragraphs = " ".join(parser.paragraphs)
+        decoded = " ".join(parser.content) or (paragraphs if len(paragraphs.strip()) >= 200 else " ".join(parser.parts))
+        if len(body) == MAX_RESPONSE_BYTES and not parser.content and len(paragraphs.strip()) < 200:
+            # Large shells can fill the entire read budget before any article content.
+            decoded = ""
         links = parser.links
-    return " ".join(decoded.split())[:2200], links
+    return _passage(decoded, objective), links
 
 
 class _PinnedConnection(HTTPSConnection):
@@ -119,8 +158,9 @@ def _same_host_links(source_url, links, objective):
 def collect_public_references(urls, allowed_hosts, *, objective=""):
     evidence, unresolved = [], []
     queue = list(dict.fromkeys(url for url in urls if url.startswith("https://")))[:3]
-    if not queue and objective:
-        queue = [f"https://{host}/" for host in sorted(allowed_hosts)[:2]]
+    discover = not queue and bool(objective)
+    if discover:
+        queue = [f"https://{host}/" for host in sorted(allowed_hosts)[:3]]
     seen = set()
     while queue and len(seen) < 3:
         url = queue.pop(0)
@@ -128,18 +168,25 @@ def collect_public_references(urls, allowed_hosts, *, objective=""):
             continue
         seen.add(url)
         try:
-            excerpt, links = _fetch(url, allowed_hosts)
-            if not excerpt:
-                raise ValueError("The reference contains no readable text.")
-        except (HTTPException, OSError, ValueError):
-            unresolved.append({"url": url, "reason": "reference_denied_or_unavailable"})
+            excerpt, links = _fetch(url, allowed_hosts, objective=objective)
+        except (HTTPException, OSError, ValueError) as error:
+            reason = "reference_timeout" if isinstance(error, TimeoutError) else "reference_denied_or_unavailable"
+            unresolved.append({"url": url.split("?")[0].split("#")[0] if "@" not in url else "[redacted]", "reason": reason})
+            continue
+        if objective and len(seen) < 3:
+            for link in _same_host_links(url, links, objective)[:2]:
+                if link not in seen and link not in queue:
+                    if discover:
+                        queue.insert(0, link)
+                        break
+                    queue.append(link)
+        if not excerpt:
+            unresolved.append({"url": url, "reason": "no_readable_passage"})
             continue
         digest = sha256(excerpt.encode("utf-8")).hexdigest()
         evidence.append({"id": f"public:{digest}", "name": urlsplit(url).hostname, "excerpt": excerpt,
                          "url": url, "retrieved_at": datetime.now(timezone.utc).isoformat(),
                          "excerpt_sha256": digest})
-        if objective and len(seen) < 3:
-            queue.extend(_same_host_links(url, links, objective)[:2])
     return evidence, unresolved
 
 
