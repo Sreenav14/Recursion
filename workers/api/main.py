@@ -275,9 +275,11 @@ def main() -> None:
                 local_model_pin = fingerprint(objective_runtime.config.model_dump(mode="json"))
 
         def poll(lane):
+            awaiting_health = lane == "health" and promoted_shared
             while not stop.is_set():
                 try:
                     worked = False
+                    sweep_failed = False
                     python_scopes = (active_commissioned_python_scopes(connect_control, os.environ, dsn=report_dsn)
                                      if lane == "restricted_admission" else frozenset())
                     for scope in scopes():
@@ -288,9 +290,8 @@ def main() -> None:
                                 continue
                             if lane == "health":
                                 transaction = PostgresJobs(connect_control, scope)._transaction
-                                WorkerHealth(transaction, scope, "objective_review").record("ready")
-                                if objective_runtime is not None:
-                                    WorkerHealth(transaction, scope, "objective_model").record("ready")
+                                extra = ("objective_model",) if objective_runtime is not None else ()
+                                WorkerHealth(transaction, scope, "objective_review").record_capabilities("ready", *extra)
                             elif lane == "experiment":
                                 with connect_control() as connection, experiment_slot(connection) as acquired:
                                     if acquired:
@@ -356,8 +357,12 @@ def main() -> None:
                                     metered_enabled=os.environ.get("RECURSION_ENABLE_METERED_OBJECTIVE_RESEARCH") == "1",
                                     public_hosts=public_hosts, checkpoint_dsn=checkpoint_dsn) or worked
                         except Exception as error:
+                            sweep_failed = True
                             logging.warning("Repository worker %s needs recovery for project %s (%s).",
                                             lane, scope.project_id, type(error).__name__)
+                    if awaiting_health and not sweep_failed:
+                        print("Research health sweep completed.", flush=True)
+                        awaiting_health = False
                     if worked and not args.shared_projects:
                         continue
                 except Exception as error:

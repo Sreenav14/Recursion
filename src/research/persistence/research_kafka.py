@@ -101,7 +101,9 @@ def initiation_transport(settings: KafkaSettings, workspace, wakeup, *, scope_al
         send(settings.topic, key, payload)
 
     def receive():
-        message = consumer.poll(0.2)
+        # Kafka wakes this poll immediately on delivery. Idle polls also drive the
+        # full PostgreSQL outbox sweep, so do not scan every project five times/s.
+        message = consumer.poll(1.0)
         if message is None:
             return
         if message.error():

@@ -460,6 +460,17 @@ if __name__ == "__main__":
 
 
 class DetachedOwnerSupervisorTests(unittest.TestCase):
+    def test_previous_research_worker_cannot_mark_new_launch_ready(self):
+        from research.development.commands import _research_startup_check
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "worker-research.log"
+            log.write_text("Research health sweep completed.\n")
+            ready = _research_startup_check(log.parent)
+            self.assertFalse(ready())
+            with log.open("a") as stream:
+                stream.write("Research health sweep completed.\n")
+            self.assertTrue(ready())
+
     def test_hot_detach_reuses_existing_owner_and_requires_managed_workers(self):
         from types import SimpleNamespace
         from unittest.mock import Mock
@@ -478,6 +489,7 @@ class DetachedOwnerSupervisorTests(unittest.TestCase):
                   patch.object(commands, "probe_http_status", return_value=200),
                   patch.object(commands, "state_dir", return_value=root),
                   patch.object(commands, "load_supervisor_state", return_value=records),
+                  patch.object(commands, "_research_startup_check", return_value=Mock(side_effect=[False, True])),
                   patch.object(commands, "is_owned_process_alive", return_value=(True, None))):
                 self.assertEqual(commands._detach_owner_supervisor(root, settings, args, root), 0)
             self.assertEqual(popen.call_args.args[0][-4:], ["dev", "up", "--no-infra", "--local-sign-in"])

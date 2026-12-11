@@ -161,6 +161,13 @@ def build_primary_runtime(root, *, port, revision, old):
                     "rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication "
                     "FROM pg_roles WHERE rolname = session_user"
                 ).fetchone()
+                if name == 'research':
+                    if revision != REVISION:
+                        raise RuntimeError("Run research dev setup --migrate before starting shared research.")
+                    try:
+                        connection.execute("SELECT 1 FROM ar.shared_research_scopes(NULL, NULL) LIMIT 1").fetchone()
+                    except psycopg.Error:
+                        raise RuntimeError("The selected research login cannot discover active projects.") from None
         except psycopg.Error:
             raise RuntimeError(f"Selected primary database rejected the existing {name} login.") from None
         if identity != (DATABASE, user, False):

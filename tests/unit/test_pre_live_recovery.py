@@ -89,7 +89,10 @@ class TestPreLiveRecovery(unittest.TestCase):
         health.record("ready")
         health.record("ready")
         self.assertEqual(self.cursor.execute.call_count, 1)
-        self.assertEqual(self.cursor.execute.call_args.args[1][2:], ("research", "ready", 45, "ready"))
+        self.assertEqual(self.cursor.execute.call_args.args[1][2:], ("ready", 45, "ready", ["research"]))
+        health.record_capabilities("ready", "objective_model")
+        self.assertEqual(self.cursor.execute.call_count, 2)
+        self.assertEqual(self.cursor.execute.call_args.args[1][2:], ("ready", 45, "ready", ["research", "objective_model"]))
         self.cursor.fetchall.side_effect = [[("research", "stale", None, None)], [("ranking", 2, None)]]
         rows = read_worker_health(self.cursor, self.scope)
         statuses = {item["capability"]: item["state"] for item in rows}

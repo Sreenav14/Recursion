@@ -22,22 +22,27 @@ class WorkerHealth:
         self._state = None
 
     def record(self, state):
+        self.record_capabilities(state)
+
+    def record_capabilities(self, state, *additional):
         now = monotonic()
-        if state == self._state and now - self._last_write < 10:
+        if (state, additional) == self._state and now - self._last_write < 10:
             return
         with self._transaction() as cursor:
             cursor.execute("""
                 INSERT INTO ar.worker_health AS health
                     (workspace_id, project_id, capability, state, checked_at, expires_at, last_ready_at)
-                SELECT %s, %s, %s, %s, stamp, stamp + make_interval(secs => %s),
+                SELECT %s, %s, capability, %s, stamp, stamp + make_interval(secs => %s),
                     CASE WHEN %s = 'ready' THEN stamp END
                 FROM (SELECT clock_timestamp() AS stamp) validated
+                CROSS JOIN unnest(%s::text[]) AS capabilities(capability)
                 ON CONFLICT (workspace_id, project_id, capability) DO UPDATE
                 SET state = excluded.state, checked_at = excluded.checked_at, expires_at = excluded.expires_at,
                     last_ready_at = coalesce(excluded.last_ready_at, health.last_ready_at)
                 WHERE excluded.checked_at >= health.checked_at
-            """, (*self._identity, state, 1800 if state == "busy" else 45, state))
-        self._state = state
+            """, (*self._identity[:2], state, 1800 if state == "busy" else 45, state,
+                  list(dict.fromkeys((self._identity[2], *additional)))))
+        self._state = (state, additional)
         self._last_write = now
 
 

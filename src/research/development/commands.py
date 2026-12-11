@@ -667,10 +667,27 @@ def _select_startup_workers(settings, requested: str | None, workspace_id: str, 
     return chosen, notes
 
 
+def _research_startup_check(log_dir):
+    """Only accept the first completed health sweep from this launch."""
+    log = log_dir / "worker-research.log"
+    start = log.stat().st_size if log.exists() else 0
+
+    def ready():
+        try:
+            with log.open("rb") as stream:
+                stream.seek(max(start, stream.seek(0, 2) - 65536))
+                return b"Research health sweep completed." in stream.read().splitlines()
+        except OSError:
+            return False
+
+    return ready
+
+
 def _detach_owner_supervisor(root: Path, settings, args, log_dir: Path) -> int:
     """Let the existing foreground code supervise the app even after CLI exit."""
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / "owner-supervisor.log"
+    research_ready = _research_startup_check(log_dir)
     command = [sys.executable, "-B", "-m", "research.cli", "dev", "up"]
     if args.no_infra:
         command.append("--no-infra")
@@ -686,7 +703,8 @@ def _detach_owner_supervisor(root: Path, settings, args, log_dir: Path) -> int:
         if api_status == 200 and probe_http_status(f"http://127.0.0.1:{settings.web_port}/") == 200:
             managed = load_supervisor_state(state_dir(settings, root))
             expected = {"api", "web", "worker:knowledge", "worker:research", "worker:execution", "worker:evaluation"}
-            if set(managed) == expected and all(is_owned_process_alive(record)[0] for record in managed.values()):
+            if (set(managed) == expected and research_ready()
+                    and all(is_owned_process_alive(record)[0] for record in managed.values())):
                 print("Recursion is ready. The API, web app, and workers are running in the background.")
                 return 0
         time.sleep(0.5)
@@ -841,6 +859,7 @@ def cmd_up(args) -> int:
 
         if primary is not None:
             worker_names, worker_notes = [], []
+            research_ready = _research_startup_check(log_dir)
             for name, arguments, worker_env in primary["PRIMARY_WORKERS"]:
                 _spawn(f"worker:{name}", [sys.executable, "-B", *arguments], cwd=root, env=worker_env)
                 worker_names.append(name)
@@ -878,6 +897,15 @@ def cmd_up(args) -> int:
             shutdown_all()
             return 0
 
+        if primary is not None and api_ready_status == 200 and web_ready:
+            deadline = time.monotonic() + 90
+            while not research_ready():
+                if (stop_requested or time.monotonic() >= deadline
+                        or any(child.poll() is not None for child in children.values())):
+                    print("The research worker did not complete its initial health check.", file=sys.stderr)
+                    shutdown_all()
+                    return 1
+                time.sleep(0.5)
         dead_workers = [name for name, child in children.items() if name.startswith("worker:") and child.poll() is not None]
         if not api_live or not web_ready or (primary is not None and (api_ready_status != 200 or dead_workers)):
             if dead_workers:
