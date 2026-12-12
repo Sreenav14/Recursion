@@ -46,3 +46,7 @@ M1 and M2 live acceptance remain open. This M3 recovery covers ordinary investig
 ### Reference and startup follow-up
 
 Update to rows 1–7 and 11–13 above. Startup now checks the scoped login and waits for the first successful shared research health sweep. Direct public reading is enabled locally for three approved hosts and still requires consent on each run. Recheck the new investigation methodology and resource suggestions in a future authorized live run. The prior study remains unverified. No changes to dataset workspace permissions, Python enrollment or independent evaluator authority.
+
+### December 12 — Specialist handoffs and workspace navigation
+
+M1 and M2 live acceptance remain open. M3 now includes scoped study memory and an agent overview. Next, verify a fresh authorized multi-specialist run through checkpoint recovery, contradictory claims and report export. Verify a separate approved dataset worker publication and independent experiment before treating the full pipeline as autonomous.
