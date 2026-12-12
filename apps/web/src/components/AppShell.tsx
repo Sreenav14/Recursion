@@ -17,7 +17,7 @@ import {
   Sun,
   X,
 } from "lucide-react";
-import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from "react";
+import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useMe, useProject, useWorkspace } from "../api/queries";
 import { useSession } from "../api/session";
 import { researchPath } from "../lib/research";
@@ -141,7 +141,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const searchWorkspaceId = project?.workspaceId ?? matchPath("/w/:workspaceId", pathname)?.workspaceId;
   const research = project?.planId;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const open = (event: KeyboardEvent) => {
       if (!event.defaultPrevented && !event.isComposing && !event.repeat && !event.altKey &&
           (event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === "k" &&
