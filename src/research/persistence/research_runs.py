@@ -390,6 +390,7 @@ class PostgresResearchRuns:
             limits = ResearchWorkLimits.model_validate(saved_limits) if saved_limits else None
             if objective_review and live:
                 payload = {"model_execution": approval.model_execution, "model_budget": limits_policy.model_dump(),
+                           "analysis_output_policy": "shared-v1",
                            "model_runtime_sha256": model_runtime_sha256, "fetch_public_references": approval.fetch_public_references}
                 if approval.save_public_references:
                     payload["save_public_references"] = True
@@ -789,7 +790,7 @@ def run_fixture_job(connect, scope, owner, lane, *, objective_runtime=None, know
                     raise PolicyDeniedError("No approved objective model runtime is installed in this worker.")
                 from .objective_model_calls import ObjectiveModelCalls
                 from ..knowledge.project_evidence import project_source_versions_active, search_project_sources
-                from ..knowledge.public_references import collect_public_references
+                from ..knowledge.requirement_evidence import ApprovedReferenceReader
                 from ..orchestration.objective_research import checkpointed_objective_study, conduct_objective_study
 
                 runtime_sha = job.payload.get("model_runtime_sha256")
@@ -806,17 +807,10 @@ def run_fixture_job(connect, scope, owner, lane, *, objective_runtime=None, know
                 calls = ObjectiveModelCalls(queue, scope, plan_id, job, owner, objective_runtime,
                                             metered_enabled=metered_enabled)
                 with queue.maintain_lease(job, owner, lease_seconds=120) as active:
-                    def read_references():
-                        interpretation = (plan.get("objective_understanding") or {}).get("interpretation", {})
-                        # Rank passages locally. Only approved references and hosts supply destinations.
-                        terms = [plan["objective"]]
-                        for need in interpretation.get("needs") or []:
-                            terms.extend([need["resource"], need["purpose"]])
-                        return collect_public_references(plan.get("external_references", []), public_hosts,
-                                                         objective=" ".join(terms), alive=active)
-
-                    public = read_references if job.payload.get("fetch_public_references") else None
+                    public = (ApprovedReferenceReader(plan, frozenset(public_hosts), active)
+                              if job.payload.get("fetch_public_references") else None)
                     study = dict(plan_id=plan_id, plan=plan, runtime=objective_runtime,
+                        analysis_output_policy=job.payload.get("analysis_output_policy"),
                         call=calls.invoke, gather=gather, collect_public=public,
                         budget=ObjectiveModelBudget.from_job(job.payload), alive=active)
                     if checkpoint_dsn:

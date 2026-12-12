@@ -6,7 +6,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from research.knowledge.project_evidence import ProjectEvidenceUnavailable
 from research.knowledge.public_references import collect_public_references
-from research.knowledge.requirement_evidence import acquire_evidence
+from research.knowledge.requirement_evidence import ApprovedReferenceReader, acquire_evidence
 from research.orchestration.objective_research import checkpointed_objective_study
 
 
@@ -27,6 +27,39 @@ def passage(text):
 
 
 class AcquisitionTests(unittest.TestCase):
+    def test_rank_only_unmet_required_needs_within_approved_hosts(self):
+        study = plan(("Orchid recovery", True), ("Zephyr durability", True), ("Optional review", False))
+        study["objective"] = "Compare Orchid and Zephyr"
+        reader = ApprovedReferenceReader(study, frozenset({"orchid.example", "zephyr.example"}), lambda: True)
+        gather = Mock(side_effect=[[passage("Orchid recovery")], [], []])
+        with patch("research.knowledge.public_references._fetch", return_value=("Zephyr durability", [])) as fetch:
+            result = acquire_evidence(study, gather, reader, lambda: True)
+        fetch.assert_called_once_with("https://zephyr.example/", {"zephyr.example"},
+                                      objective="Zephyr durability Check durability")
+        self.assertEqual(result["public_sources"][0]["excerpt"], "Zephyr durability")
+        self.assertEqual(result["resource_matches"][2]["status"], "no_match")
+
+    def test_declared_limits_and_answers_override_public_read_even_with_explicit_url(self):
+        study = plan(("Durability", True)) | {"external_references": ["https://allowed.example/"]}
+        review = study["objective_understanding"]
+        read = Mock()
+        review["interpretation"]["declared_constraints"] = ["No internet access"]
+        result = acquire_evidence(study, lambda *_: [], read, lambda: True)
+        self.assertEqual(result["public_lookup"], "not_authorized")
+        review["interpretation"]["declared_constraints"] = []
+        review["clarification_answers"] = [{"question": "Where to look?", "answer": "Use only project sources"}]
+        acquire_evidence(study, lambda *_: [], read, lambda: True)
+        read.assert_not_called()
+
+    def test_explicit_url_does_not_whitelist_unrelated_follow_up_passages(self):
+        url = "https://allowed.example/"
+        study = plan(("Durability", True)) | {"external_references": [url]}
+        supplied = passage("Intro") | {"url": url, "retrieved_at": "2026-01-01T00:00:00Z"}
+        unrelated = supplied | {"id": "followup", "url": url + "pricing"}
+        result = acquire_evidence(study, lambda *_: [], lambda: ([supplied, unrelated], []), lambda: True)
+        self.assertEqual(result["public_sources"], [supplied])
+        self.assertEqual(result["resource_matches"][0]["status"], "no_match")
+
     def test_target_hosts_precede_follow_up_links_within_three_reads(self):
         with patch("research.knowledge.public_references._fetch",
                    return_value=("text", [("/memory", "memory")])) as fetch:

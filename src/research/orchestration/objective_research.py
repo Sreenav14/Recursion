@@ -146,6 +146,25 @@ def eligible_objective_specialists(proposal, runtime):
     return specs, seen
 
 
+def _analysis_output_limit(budget, specialist_count, policy):
+    """Share the output half of a run across planning, analysis and possible revisions.
+
+    The durable ledger still checks provider input, total tokens and cost before dispatch.
+    Explicit specialist grants already divide their own allowance inside ask().
+    """
+    if policy is None:
+        # Older jobs pin this allowance into each persisted operation digest.
+        return 2400
+    if policy != "shared-v1":
+        raise ValueError("Unknown analysis output policy.")
+    if budget.specialist_budget is not None:
+        return STRUCTURED_SPECIALIST_MAX_OUTPUT_TOKENS
+    calls = 1 + specialist_count + budget.max_iterations
+    if budget.max_calls is not None:
+        calls = min(calls, budget.max_calls)
+    return min(STRUCTURED_SPECIALIST_MAX_OUTPUT_TOKENS, max(1, budget.max_tokens // (2 * calls)))
+
+
 def reasoning_budget(budget):
     policy = budget.specialist_budget
     context = policy.max_context_bytes or 72_000
@@ -433,7 +452,7 @@ def checkpointed_restricted_feedback(
 
 
 def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budget=None, collect_public=None,
-                            acquired=None):
+                            acquired=None, analysis_output_policy=None):
     saved_review = plan.get("objective_understanding")
     review = ReviewedObjective.model_validate(saved_review) if saved_review is not None else None
     review_context = {}
@@ -782,7 +801,8 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
             "evidence": [{key: value for key, value in source.items() if key != "retrieved_at"}
                          for source in sources], "earlier_audit": feedback, **workspace_context,
         }, WorkspaceSpecialistResult if generate_workspace else SpecialistResult,
-            (3500 if registered else STRUCTURED_SPECIALIST_MAX_OUTPUT_TOKENS) if generate_workspace else 2400, assignment=assignments[task_id],
+            (3500 if registered else STRUCTURED_SPECIALIST_MAX_OUTPUT_TOKENS) if generate_workspace
+            else _analysis_output_limit(budget, len(specs), analysis_output_policy), assignment=assignments[task_id],
             record_sources=record_sent_evidence if specialist_policy is not None else None)
         if selected_evidence is not None:
             sources = [source for source in sources if source["id"] in selected_evidence]

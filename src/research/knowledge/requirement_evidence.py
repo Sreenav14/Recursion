@@ -1,9 +1,57 @@
 """Match reviewed needs to scoped excerpts without granting access to resources."""
 
+from dataclasses import dataclass
 from hashlib import sha256
 import re
+from typing import Callable
 
 from ..kernel.research_contracts import ReviewedObjective
+from .public_references import collect_public_references
+
+
+def public_lookup_restricted(plan):
+    """Explicit user restrictions can narrow an approved read, never authorize one."""
+    review = plan.get("objective_understanding") or {}
+    interpretation = review.get("interpretation", {})
+    instructions = [
+        plan.get("objective", ""), *plan.get("constraints", []),
+        *interpretation.get("declared_constraints", []),
+        *interpretation.get("explicit_constraint_quotes", []),
+        *(item["answer"] for item in review.get("clarification_answers", [])),
+    ]
+    restricted = re.compile(
+        r"\b(?:offline only|work offline|stay offline|offline research|local[- ]only|"
+        r"(?:project|local|provided|uploaded) (?:sources|documents|references|files) only|"
+        r"(?:only use|use only) (?:the )?(?:project|local|provided|uploaded) (?:sources|documents|references|files)|"
+        r"(?:no|without|avoid|never|do not|don['’]t) (?:(?:use|access|search|browse|fetch|read) )?"
+        r"(?:the )?(?:web|internet|network|(?:online|external|public) (?:access|sources|references|research|"
+        r"search|requests|calls|downloads|documents|data|lookups)))\b",
+        re.I,
+    )
+    return any(text.strip().casefold() == "offline" or restricted.search(text) for text in instructions)
+
+
+@dataclass(frozen=True)
+class ApprovedReferenceReader:
+    """Use missing requirements for local ranking within the existing host and read limits."""
+    plan: dict
+    hosts: frozenset[str]
+    alive: Callable[[], bool]
+
+    def __call__(self, missing=()):
+        if public_lookup_restricted(self.plan):
+            return [], []
+        urls = self.plan.get("external_references", [])
+        focus = [need for need in missing if need.required] or missing
+        terms = " ".join(f"{need.resource} {need.purpose}" for need in focus)
+        hosts = self.hosts
+        if terms and not any(url.startswith("https://") for url in urls):
+            # A named host only narrows the trusted set. Never derive a URL from a need.
+            words = set(re.findall(r"[a-z0-9]{4,}", terms.casefold()))
+            named = {host for host in hosts if words.intersection(host.casefold().split(".")[:-1])}
+            if named:
+                hosts = named
+        return collect_public_references(urls, hosts, objective=terms or self.plan["objective"], alive=self.alive)
 
 
 def _terms(text):
@@ -36,6 +84,8 @@ def acquire_evidence(plan, gather, collect_public, alive):
     """Only the worker can supply the scoped index and approved public reader."""
     review = plan.get("objective_understanding")
     needs = ReviewedObjective.model_validate(review).interpretation.needs if review else None
+    if public_lookup_restricted(plan):
+        collect_public = None
     if needs is None:
         sources, issues = collect_public() if collect_public else ([], [])
         return {"public_sources": sources, "unresolved_references": issues}
@@ -59,17 +109,18 @@ def acquire_evidence(plan, gather, collect_public, alive):
         raise RuntimeError("The objective lease is no longer active.")
     missing = [need for need in needs if not any(_score(need, item) for item in project.values())]
     public, issues = [], []
-    requested = any(url.startswith("https://") for url in plan.get("external_references", []))
+    requested = {url for url in plan.get("external_references", []) if url.startswith("https://")}
     read = bool(collect_public and (missing or requested))
     if read:
         if not alive():
             raise RuntimeError("The objective lease is no longer active.")
-        public, issues = collect_public()
+        public, issues = (collect_public(missing) if isinstance(collect_public, ApprovedReferenceReader)
+                          else collect_public())
         if not alive():
             raise RuntimeError("The objective lease is no longer active.")
         public = [source for source in public if _valid(source) and source.get("retrieved_at")
                   and source.get("url", "").startswith("https://")
-                  and (requested or any(_score(need, source) for need in missing))]
+                  and (source["url"] in requested or any(_score(need, source) for need in missing))]
 
     return {"project_sources": list(project.values()), "public_sources": public,
             "unresolved_references": issues, "resource_matches": match_resources(needs, [*project.values(), *public]),
