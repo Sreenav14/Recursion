@@ -1298,6 +1298,8 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         200: {"content": {"application/json": {"schema": {"type": "object"}}}},
     })
     def download_objective_report(plan_id: UUID, proj=Depends(content_project), who: Principal = Depends(principal)):
+        from .objective_report import objective_summary
+
         research_catalog(proj)
         run = report_catalog.research_runs.read(content_scope(proj), who, plan_id)
         if (run is None or run.control_state == "cancelled" or run.investigation.status != "succeeded"
@@ -1318,6 +1320,7 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         # Never load private evaluation inputs or raw guest receipts into an export.
         if run.experiment_history is not None:
             report["experiment_history"] = run.experiment_history.model_dump(mode="json", exclude_none=True)
+        report["summary"] = objective_summary(study, report.get("experiment_history"))
         content = json.dumps(report, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")
         return attachment(content, f"research-{plan_id}.json", "application/json", sha256_hex(content))
 
