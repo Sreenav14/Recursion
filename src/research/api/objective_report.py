@@ -83,8 +83,14 @@ def objective_summary(study, history):
     claims = [claim for audit in study.get("citation_audit", []) for claim in audit.get("claims", [])]
     unchecked = [claim for claim in claims if claim.get("quote_matched") is not True
                  or claim.get("evidence_id") not in retained]
+    decision = _decision(study, history, missing)
+    conflicts = (study.get("shared_memory") or {}).get("conflicts", [])
+    pending = sum(issue.get("status") == "unresolved" for issue in conflicts)
+    if pending:
+        decision["unresolved_disagreements"] = pending
+        decision["next_step"] = "Review conflicting findings against the original evidence. " + decision["next_step"]
     return {
-        **_decision(study, history, missing),
+        **decision,
         "missing_required_sources": missing,
         "quotation_checks": {"matched": len(claims) - len(unchecked), "unverified": len(unchecked)},
         "unverified_source_ids": sorted({claim["evidence_id"] for claim in unchecked if claim.get("evidence_id")}),
