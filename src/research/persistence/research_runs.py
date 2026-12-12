@@ -390,7 +390,7 @@ class PostgresResearchRuns:
             limits = ResearchWorkLimits.model_validate(saved_limits) if saved_limits else None
             if objective_review and live:
                 payload = {"model_execution": approval.model_execution, "model_budget": limits_policy.model_dump(),
-                           "analysis_output_policy": "shared-v1", "study_memory_version": 1,
+                           "analysis_output_policy": "shared-v1", "study_memory_version": 2,
                            "model_runtime_sha256": model_runtime_sha256, "fetch_public_references": approval.fetch_public_references}
                 if approval.save_public_references:
                     payload["save_public_references"] = True
@@ -811,11 +811,11 @@ def run_fixture_job(connect, scope, owner, lane, *, objective_runtime=None, know
                               if job.payload.get("fetch_public_references") else None)
                     if "study_memory_version" in job.payload:
                         version = job.payload["study_memory_version"]
-                        if type(version) is not int or version != 1:
+                        if type(version) is not int or version not in (1, 2):
                             raise PolicyDeniedError("Unsupported study memory version.")
                     study = dict(plan_id=plan_id, plan=plan, runtime=objective_runtime,
                         analysis_output_policy=job.payload.get("analysis_output_policy"),
-                        share_findings=job.payload.get("study_memory_version") == 1,
+                        share_findings=job.payload.get("study_memory_version", 0),
                         call=calls.invoke, gather=gather, collect_public=public,
                         budget=ObjectiveModelBudget.from_job(job.payload), alive=active)
                     def active_sources(excerpts):

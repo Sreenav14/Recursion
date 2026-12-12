@@ -11,20 +11,24 @@ from research.kernel import fingerprint
 from research.kernel.research_contracts import ObjectiveModelBudget
 from research.knowledge.project_evidence import ProjectEvidenceUnavailable
 from research.orchestration.objective_research import (
-    ObjectiveProposal, SpecialistResult, checkpointed_objective_study, conduct_objective_study,
+    ObjectiveProposal,
+    SpecialistResult,
+    checkpointed_objective_study,
+    conduct_objective_study,
 )
+from research.orchestration.study_memory import _opposes, _resolve_accuracy, validate_resolutions
 
 
 class StudyMemoryTests(TestCase):
     def setUp(self):
         self.requests = []
         self.source = {"id": "paper", "version_id": str(uuid4()), "excerpt": "A passage on the first sample."}
-        self.params = dict(plan_id=uuid4(), plan={"objective": "Evaluate the process",
+        self.params = {"plan_id": uuid4(), "plan": {"objective": "Evaluate the process",
             "prior_evidence": {"outcome": "inconclusive", "evidence": "static", "receipt_sha256": "a"*64,
                                "private": "never include"}},
-            runtime=SimpleNamespace(plan_route_id="planner", model_profiles={"research": "test"},
+            "runtime": SimpleNamespace(plan_route_id="planner", model_profiles={"research": "test"},
                                     specialist_route_by_logical_model={"test": "specialist"}),
-            call=self.call, gather=lambda *_: [self.source], alive=lambda: True, share_findings=True)
+            "call": self.call, "gather": lambda *_: [self.source], "alive": lambda: True, "share_findings": True}
 
     def call(self, route, operation, request):
         payload = json.loads(request.structured_input)
@@ -62,11 +66,90 @@ class StudyMemoryTests(TestCase):
         self.assertNotEqual(memory, conduct_objective_study(**(self.params | {"plan_id": uuid4()}))["shared_memory"])
 
     def test_directional_conflicts_require_the_same_context(self):
-        from research.orchestration.study_memory import _opposes
         self.assertTrue(_opposes("Caching increases latency.", "Caching reduces latency."))
         self.assertFalse(_opposes("Caching increases latency.", "Caching reduces cost."))
         self.assertFalse(_opposes("Caching increases latency.", "Caching increases latency."))
         self.assertFalse(_opposes("Caching is useful.", "Caching is not always useful."))
+
+    def test_qualified_claims_and_contractions(self):
+        self.assertTrue(_opposes("Caching lowers latency.", "Caching doesn’t reduce latency."))
+        self.assertTrue(_opposes("A is stable.", "A isn't stable."))
+        for other in ("Caching doesn't reduce cost.", "Caching doesn't lower latency under load.",
+                      "Caching may increase latency.", "Caching doesn't always lower latency."):
+            self.assertFalse(_opposes("Caching lowers latency.", other))
+        self.assertFalse(_opposes("Latency may increase.", "Latency may decrease."))
+        self.assertFalse(_opposes("A does not raise costs.", "A does not reduce costs."))
+
+    def measured_study(self, *, alternate=False, claims_disagree=False):
+        def call(route, operation, request):
+            result = self.call(route, operation, request)
+            if route == "planner":
+                return result
+            item = result.approaches[0].model_dump()
+            first = item["title"] == "First"
+            item["hypothesis"] = ("Candidate development accuracy is higher than the baseline." if first
+                                  else "Candidate development accuracy isn't higher than the baseline.")
+            item["decision_rule"] = {"feature": "x", "minimum": 3 if alternate and not first else 2,
+                                     "at_or_above": True}
+            if claims_disagree:
+                item["claims"][0]["claim"] = "Caching lowers latency." if first else "Caching doesn't lower latency."
+            return SpecialistResult.model_validate({"approaches": [item], "open_questions": []})
+
+        benchmark = {"baseline": {"feature": "x", "minimum": 3, "at_or_above": True},
+                     "cases": [{"features": {"x": i}, "expected": i >= 2} for i in range(4)]}
+        return self.params | {"call": call, "plan": self.params["plan"] | {"decision_benchmark": benchmark},
+                              "share_findings": 2, "budget": ObjectiveModelBudget(max_iterations=0)}
+
+    def test_development_measurement_resolves_only_the_pinned_predicate_on_replay(self):
+        saver = InMemorySaver()
+        args = self.measured_study()
+        first = checkpointed_objective_study(saver, "measured", **args, validate_project_evidence=lambda _: True)
+        memory = first["shared_memory"]
+        self.assertEqual(memory["conflicts"], [])
+        resolution, = memory["resolutions"]
+        self.assertEqual(resolution["supported_entry_id"], memory["entries"][0]["id"])
+        self.assertEqual(resolution["measurement_sha256"], fingerprint(first["citation_audit"][0]["experiment"]))
+        replay = checkpointed_objective_study(saver, "measured", **args, validate_project_evidence=lambda _: True)
+        self.assertEqual(memory, replay["shared_memory"])
+        self.assertTrue(validate_resolutions(memory, first["citation_audit"]))
+        self.assertFalse(validate_resolutions(memory | {"resolutions": []}, first["citation_audit"]))
+        changed = [audit | {"experiment": {}} for audit in first["citation_audit"]]
+        self.assertFalse(validate_resolutions(memory, changed))
+        self.assertEqual(len(self.requests), 2)
+        with self.assertRaises(ProjectEvidenceUnavailable):
+            checkpointed_objective_study(saver, "measured", **args, validate_project_evidence=lambda _: False)
+
+    def test_different_recipes_and_unrelated_claims_are_never_settled_by_accuracy(self):
+        args = self.measured_study()
+        result = conduct_objective_study(**(args | {"plan": self.params["plan"]}))
+        self.assertFalse(result["shared_memory"]["resolutions"])
+        self.assertEqual(result["research_status"], "partial")
+        result = conduct_objective_study(**self.measured_study(alternate=True))
+        self.assertFalse(result["shared_memory"]["resolutions"])
+        self.assertEqual(result["research_status"], "partial")
+        result = conduct_objective_study(**self.measured_study(claims_disagree=True))
+        self.assertEqual(len(result["shared_memory"]["resolutions"]), 1)
+        self.assertEqual(result["research_status"], "partial")
+        self.assertEqual(result["shared_memory"]["conflicts"][0]["statements"],
+                         ["Caching lowers latency.", "Caching doesn't lower latency."])
+
+    def test_legacy_projection_keeps_pinned_disagreement_semantics(self):
+        result = conduct_objective_study(**(self.measured_study() | {"share_findings": True}))
+        self.assertNotIn("resolutions", result["shared_memory"])
+        self.assertEqual(result["shared_memory"]["conflicts"], [])
+
+    def test_resolution_rejects_mismatched_cohorts_and_invalid_counts(self):
+        result = conduct_objective_study(**self.measured_study())
+        left, right = result["shared_memory"]["entries"]
+        receipt = result["citation_audit"][0]["experiment"]
+        self.assertIsNone(_resolve_accuracy(left, right, {
+            left["id"]: receipt, right["id"]: receipt | {"cohort_sha256": "f" * 64},
+        }))
+        for change in ({"status": "no_development_gain"}, {"candidate_correct": 5},
+                       {"candidate_sha256": None}, {"baseline_correct": True}):
+            with self.subTest(change=change):
+                invalid = {entry["id"]: receipt | change for entry in (left, right)}
+                self.assertIsNone(_resolve_accuracy(left, right, invalid))
 
     def test_retired_evidence_stops_before_peer_handoff(self):
         with self.assertRaises(ProjectEvidenceUnavailable):

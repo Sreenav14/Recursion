@@ -27,6 +27,40 @@ def passage(text):
 
 
 class AcquisitionTests(unittest.TestCase):
+    def test_adaptive_reader_uses_project_subject_for_generic_need_without_new_destinations(self):
+        study = plan(("Crash recovery", True)) | {"objective": "Compare recovery protocols"}
+        study["objective_understanding"]["clarification_answers"] = [
+            {"question": "Which storage engine?", "answer": "Focus on Orchid."}]
+        reader = ApprovedReferenceReader(study, frozenset({"orchid.example", "zephyr.example"}), lambda: True)
+        with patch("research.knowledge.public_references._fetch", return_value=("Crash recovery", [])) as fetch:
+            result = acquire_evidence(study, lambda *_: [], reader, lambda: True, adaptive=True)
+        self.assertEqual([c.args[0] for c in fetch.call_args_list], ["https://orchid.example/"])
+        self.assertEqual(result["resource_matches"][0]["status"], "candidate_evidence")
+
+    def test_adaptive_reader_respects_user_exclusions_and_offline_clarifications(self):
+        for restriction in ("Exclude Orchid", "Use only supplied files", "No outbound requests", "Work   offline"):
+            study = plan(("Orchid recovery", True)) | {"objective": "Review systems", "constraints": [restriction]}
+            reader = ApprovedReferenceReader(study, frozenset({"orchid.example", "zephyr.example"}), lambda: True)
+            with patch("research.knowledge.public_references._fetch") as fetch:
+                acquire_evidence(study, lambda *_: [], reader, lambda: True, adaptive=True)
+            fetch.assert_not_called()
+
+    def test_adaptive_relevance_does_not_let_a_shared_purpose_override_resource_identity(self):
+        study = plan(("Orchid recovery", True))
+        gather = lambda *_: [passage("Zephyr recovery and durability")]
+        legacy = acquire_evidence(study, gather, None, lambda: True)
+        revised = acquire_evidence(study, gather, None, lambda: True, adaptive=True)
+        self.assertEqual(legacy["resource_matches"][0]["status"], "candidate_evidence")
+        self.assertEqual(revised["resource_matches"][0]["status"], "no_match")
+
+    def test_project_subject_breaks_local_ties_before_public_lookup(self):
+        study = plan(("Crash recovery", True)) | {"objective": "Assess Orchid"}
+        hits = [passage("Zephyr crash recovery"), passage("Orchid crash recovery") | {"id": "local"}]
+        read = Mock()
+        result = acquire_evidence(study, lambda *_: hits, read, lambda: True, adaptive=True)
+        self.assertEqual(result["resource_matches"][0]["source_ids"], ["local"])
+        read.assert_not_called()
+
     def test_rank_only_unmet_required_needs_within_approved_hosts(self):
         study = plan(("Orchid recovery", True), ("Zephyr durability", True), ("Optional review", False))
         study["objective"] = "Compare Orchid and Zephyr"

@@ -1,5 +1,5 @@
 import { AgentBrief } from "./AgentBrief";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 import type { ResearchLane, ResearchRun } from "../../lib/research";
 import { ResearchAgentActivity, ResearchOutputs } from "./ResearchWorkPanels";
@@ -15,6 +15,30 @@ const run: ResearchRun = {
 const path = "/w/w/p/p/research/plan";
 
 afterEach(cleanup);
+
+it("directs an unresolved assignment to its exact record and keeps its brief expandable", () => {
+  const study = { specialist_failures: [{ id: "a/b", role: "Data review", status: "rejected", question: "Which samples are missing?" }] };
+  render(<ResearchAgentActivity study={study} path={path} run={run} />);
+  const summary = within(screen.getByRole("region", { name: "Agent activity summary" }));
+  expect(summary.getByRole("link", { name: "Inspect assignment" })).toHaveAttribute("href", path + "?view=agents&record=a%2Fb");
+  expect(summary.queryByText("Which samples are missing?")).toBeNull();
+  fireEvent.click(summary.getByRole("button", { name: "Assignment question" }));
+  expect(summary.getByText("Which samples are missing?")).toBeVisible();
+});
+
+it("reveals attributed hypotheses on demand and links to findings without implying a score", () => {
+  const study = {
+    specialists: [{ id: "team", role: "Latency analysis" }],
+    shared_memory: { entries: [{ id: "a", specialist_id: "team", hypothesis: "Prefetching could help." }] },
+  };
+  render(<ResearchOutputs study={study} path={path} reportAvailable />);
+  expect(screen.getByRole("link", { name: "Open findings" })).toHaveAttribute("href", path + "?view=findings");
+  expect(screen.queryByRole("link", { name: "View independent evaluation" })).toBeNull();
+  expect(screen.getByText("Prefetching could help.")).not.toBeVisible();
+  fireEvent.click(screen.getByText("Read specialist hypotheses"));
+  expect(screen.getByText("Latency analysis")).toBeVisible();
+  expect(screen.getByText("Prefetching could help.")).toBeVisible();
+});
 
 it("attributes unresolved shared findings without treating handoffs as confirmation", () => {
   const entries = [
@@ -58,6 +82,7 @@ it("identifies only required evidence gaps and links back to this plan's sources
     resource_matches: [
       { required: true, resource: "Missing sample", source_ids: ["unknown"] },
       { required: true, resource: "Missing sample", source_ids: [] },
+      { required: true, resource: "Unsent sample", source_ids: ["local"], reviewed_by: [] },
       { required: true, resource: "Covered sample", source_ids: ["specialist"] },
       { required: false, resource: "Optional control", source_ids: [] },
     ],
@@ -68,6 +93,7 @@ it("identifies only required evidence gaps and links back to this plan's sources
     ] }],
   }} />);
   const review = within(screen.getByRole("region", { name: "Evidence to review" }));
+  expect(review.getByText(/Unsent sample.*no completed assignment/)).toBeVisible();
   expect(review.getByText("Missing sample")).toBeVisible();
   expect(review.queryByText(/Covered sample|Optional control/)).toBeNull();
   expect(review.getByText(/Review 2 of 3 quotations/)).toBeVisible();

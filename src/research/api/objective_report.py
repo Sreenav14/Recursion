@@ -84,6 +84,13 @@ def objective_summary(study, history):
     unchecked = [claim for claim in claims if claim.get("quote_matched") is not True
                  or claim.get("evidence_id") not in retained]
     decision = _decision(study, history, missing)
+    undelivered = [row["resource"] for row in study.get("resource_matches", [])
+                   if row.get("required") and row.get("resource") and row.get("reviewed_by") == []
+                   and not retained.isdisjoint(row.get("source_ids") or [])]
+    if undelivered:
+        decision["undelivered_required_sources"] = undelivered
+        decision["next_step"] = (
+            "Review the collected passages that did not reach a completed assignment. " + decision["next_step"])
     conflicts = (study.get("shared_memory") or {}).get("conflicts", [])
     pending = sum(issue.get("status") == "unresolved" for issue in conflicts)
     if pending:

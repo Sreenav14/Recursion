@@ -40,10 +40,23 @@ def requested_project_names(plan):
     """A user-supplied reference, never a planner-selected cross-project ID."""
     if not eligible(plan):
         return None
-    names = [ref.partition(":")[2].strip() for ref in getattr(plan, "external_references", [])
-             if ref.casefold().startswith("dataset:")]
-    names.extend(re.findall(r'\buse project dataset "([^"\n]{1,120})"', plan.objective, re.I))
-    return names
+    review = getattr(plan, "objective_understanding", None)
+    names = []
+    for instruction in (plan.objective, *getattr(plan, "external_references", ()),
+                        *getattr(plan, "constraints", ()),
+                        *(answer.answer for answer in getattr(review, "clarification_answers", ()))):
+        if instruction.strip().casefold().startswith("dataset:"):
+            names.append(instruction.partition(":")[2].strip())
+        elif re.search(r"\bproject\s+dataset\b", instruction, re.I):
+            # An excluded, incomplete or ambiguous local reference must never
+            # trigger a guessed attachment or fall through to a download.
+            if re.search(r"\b(?:avoid|exclude|without|never|not|no|don['’]t)\b", instruction, re.I):
+                return [""]
+            matches = re.findall(r'\bproject\s+dataset\s*[:=]?\s*["“]([^"”\n]{1,120})["”]', instruction, re.I)
+            if len(matches) != len(re.findall(r"\bproject\s+dataset\b", instruction, re.I)):
+                return [""]
+            names.extend(name.strip() for name in matches)
+    return list({name.casefold(): name for name in names}.values())
 
 
 def project_dataset_name(plan):
@@ -74,14 +87,15 @@ def public_development_source(plan):
         constraints.extend(getattr(review.interpretation, "declared_constraints", ()))
         constraints.extend(getattr(review.interpretation, "explicit_constraint_quotes", ()))
     limits = _text(objective, *constraints)
-    if re.search(r"\b(?:project dataset|no datasets?|only use|use only|private data|proprietary)\b", limits):
+    if re.search(r"\b(?:project dataset|no datasets?|private data|proprietary)\b", limits):
         return None
     generated = bool(re.search(r"\bsynthetic\b", limits))
     if generated:
         if (not re.search(r"\b(?:use|generate|create|with|using|on)\s+(?:a\s+)?synthetic\b", limits)
                 or re.search(r"\b(?:no|not|without|never|avoid|don't|real|measured)\s+(?:use\s+)?synthetic\b", limits)):
             return None
-    elif public_lookup_restricted({"objective": objective, "constraints": constraints}) or re.search(
+    elif public_lookup_restricted({"objective": objective, "constraints": constraints}, adaptive=True) or re.search(
+                   r"\b(?:only use|use only)\b|"
                    r"\b(?:offline|local.only|no (?:external|network|downloads?|public|internet)|without (?:network|internet)|"
                    r"(?:do not|don't|never|without|avoid) (?:use|fetch|download|retrieve|access)\w*|"
                    r"uploaded (?:data|datasets?)|(?:local|project) (?:data|datasets?) only)\b", limits):
@@ -91,17 +105,25 @@ def public_development_source(plan):
     if review and review.interpretation.needs is not None and not needs:
         return None
     descriptions = [_text(n.resource, n.purpose) for n in needs]
+    # A reviewed local or generated requirement can veto a public fallback.
+    # A planner-proposed synthetic resource alone cannot authorize generation.
+    if not generated and any(re.search(
+        r"\b(?:synthetic|(?:project|local|private|uploaded|provided|existing|internal) "
+        r"(?:data(?:sets?)?|observations?|measurements?|ratings?|files?))\b", description
+    ) for description in descriptions):
+        return None
     context = _text(limits, *descriptions)
     matches = []
     for source in SOURCES:
         if (source.ORIGIN == "synthetic") != generated or not source.matches_target(objective):
             continue
-        if descriptions and not any(source.matches_resource(d) for d in descriptions):
+        relevant = [d for d in descriptions if source.matches_resource(d)]
+        if descriptions and not relevant:
             continue
         if source.conflicts(context):
             continue
         if source.supports_objective(objective) or any(
-            source.supports_objective(_text(objective, description)) for description in descriptions
+            source.supports_objective(_text(objective, description)) for description in relevant
         ):
             matches.append(source)
     return matches[0] if len(matches) == 1 else None

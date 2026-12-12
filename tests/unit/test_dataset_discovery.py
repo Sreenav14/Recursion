@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from research.api.durable_content import PostgresContentCatalog
 from research.evaluation import noaa_monthly_co, noaa_monthly_co2
-from research.evaluation.dataset_discovery import public_development_source
+from research.evaluation.dataset_discovery import project_dataset_name, public_development_source
 from research.kernel import Problem, Scope
 
 
@@ -29,6 +29,28 @@ def observations(missing=()):
 
 
 class DatasetDiscoveryTests(TestCase):
+    def test_project_reference_from_clarification_has_priority_and_cannot_fall_back(self):
+        draft = plan("Forecast NOAA Mauna Loa monthly CO2")
+        review = draft.objective_understanding
+        review.clarification_answers = [SimpleNamespace(answer='Use project dataset "Site logs"')]
+        draft.constraints = ['Project dataset: "Site logs"']
+        self.assertEqual(project_dataset_name(draft), "Site logs")
+        self.assertIsNone(public_development_source(draft))
+        for answer in ('Use project dataset "Other"', 'Avoid project dataset "Site logs"', "Use project dataset"):
+            review.clarification_answers = [SimpleNamespace(answer=answer)]
+            self.assertIsNone(project_dataset_name(draft))
+            self.assertIsNone(public_development_source(draft))
+
+    def test_reviewed_private_or_synthetic_need_cannot_trigger_public_fallback(self):
+        for resource in ("Local observations", "Uploaded dataset", "Synthetic monthly data", "Internal measurements"):
+            need = SimpleNamespace(resource=resource, purpose="Compare forecasts", required=True)
+            self.assertIsNone(public_development_source(plan("Forecast NOAA Mauna Loa monthly CO2", [need])))
+
+    def test_unrelated_need_cannot_complete_an_incomplete_dataset_request(self):
+        needs = [SimpleNamespace(resource="Movie ratings", purpose="Prepare a sample", required=True),
+                 SimpleNamespace(resource="Ranking methodology", purpose="Discuss design", required=True)]
+        self.assertIsNone(public_development_source(plan("Study movies", needs)))
+
     def test_review_completes_request_without_changing_target(self):
         need = SimpleNamespace(resource="NOAA Mauna Loa monthly observations", purpose="Verify forecasts", required=True)
         self.assertIs(public_development_source(plan("Forecast CO₂", [need])), noaa_monthly_co2)

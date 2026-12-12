@@ -4,6 +4,19 @@ from research.api.objective_report import objective_summary
 
 
 class ObjectiveReportTests(unittest.TestCase):
+    def test_distinguish_unsent_passage_from_missing_and_delivered(self):
+        summary = objective_summary({
+            "collected_project_sources": [{"id": "a"}, {"id": "b"}],
+            "resource_matches": [
+                {"required": True, "resource": "Cost", "source_ids": ["a"], "reviewed_by": []},
+                {"required": True, "resource": "Power", "source_ids": ["b"], "reviewed_by": ["agent"]},
+                {"required": True, "resource": "Time", "source_ids": [], "reviewed_by": []},
+            ],
+        }, None)
+        self.assertEqual(summary["undelivered_required_sources"], ["Cost"])
+        self.assertEqual(summary["missing_required_sources"], ["Time"])
+        self.assertIn("completed assignment", summary["next_step"])
+
     def test_quotes_and_proposed_results_cannot_prove_improvement(self):
         study = {"specialists": [{"evidence": [{"id": "verified"}]}], "citation_audit": [{"claims": [
             {"quote_matched": True, "evidence_id": "verified"},

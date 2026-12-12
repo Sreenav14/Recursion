@@ -26,7 +26,8 @@ from ..knowledge.project_evidence import ProjectEvidenceUnavailable
 from ..knowledge.requirement_evidence import acquire_evidence, match_resources
 from ..kernel.contracts import Contract
 from ..kernel.research_contracts import InvestigationNeed, ObjectiveModelBudget, PlannedScalarReference, ReviewedObjective
-from .study_memory import recall, snapshot
+from .resource_routing import assign_needs, prioritize_sources
+from .study_memory import recall, snapshot, validate_resolutions
 from .objective_completeness import (
     ObjectiveRequirement, ObjectiveRequirements, approved_python_resource_requirements, assess_objective_workspace,
     objective_requirements_receipt,
@@ -306,7 +307,8 @@ def checkpointed_objective_study(checkpointer, thread_id, *, collect_public=None
     def collect(_state):
         check_lease()
         lookup = gather if validate_project_evidence is not None else study.get("gather")
-        snapshot = acquire_evidence(study.get("plan", {}), lookup, collect_public, study["alive"])
+        snapshot = acquire_evidence(study.get("plan", {}), lookup, collect_public, study["alive"],
+                                    adaptive=study.get("share_findings") == 2)
         check_lease()
         return snapshot
 
@@ -369,6 +371,10 @@ def checkpointed_objective_study(checkpointer, thread_id, *, collect_public=None
         content = {key: value for key, value in memory.items() if key != "sha256"}
         if memory.get("plan_id") != str(study.get("plan_id")) or fingerprint(content) != memory.get("sha256"):
             raise ValueError("Shared findings do not match the checkpoint or plan.")
+        if memory.get("version", 1) != study.get("share_findings", 0):
+            raise ValueError("Shared findings version changed after dispatch.")
+        if memory.get("version") == 2 and not validate_resolutions(memory, receipt.get("citation_audit")):
+            raise ValueError("Shared decisions do not match the checkpoint measurements.")
     # A terminal replay skips all graph nodes, including the original source checks.
     pinned = [*receipt.get("collected_project_sources", []),
               *(source for row in receipt.get("specialists", []) for source in row.get("evidence", [])
@@ -476,7 +482,7 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
     if review is not None:
         review_context["objective_understanding"] = review.model_dump(mode="json")
         if acquired is None and review.interpretation.needs is not None:
-            acquired = acquire_evidence(plan, gather, collect_public, alive)
+            acquired = acquire_evidence(plan, gather, collect_public, alive, adaptive=share_findings == 2)
         requested_method = plan.get("requested_domain")
         if requested_method and requested_method != "auto":
             review_context["requested_method"] = requested_method
@@ -704,6 +710,10 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
                 "Plan testable checks for those criteria and surface unresolved gaps. "
                 "Use only the data and actions already approved for this run."
             )
+        if share_findings == 2 and acquired and acquired.get("resource_matches"):
+            plan_payload["task"] += (
+                " Prioritize missing required resources in specialist questions. Describe a feasible fallback "
+                "for each blocked check without changing the reviewed criteria or assuming extra permissions.")
         planning_stop = None
         try:
             proposal = ask("plan", runtime.plan_route_id, "plan", plan_payload, proposal_contract, 1800)
@@ -738,6 +748,10 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
         (assignment_id(index), index, spec.resource_request) for index, spec in enumerate(specs)
     ]))
 
+    needs = review.interpretation.needs if review and share_findings == 2 else None
+    routes = assign_needs(needs, acquired["resource_matches"], specs, initial_indices) if needs else {}
+    focus_by_agent = {assignment_id(i): indices for i, indices in routes.items()}
+
     def investigate(index, spec, feedback=(), parent=None, *, parent_agent=None, reason=None, iteration=0, memory=None):
         task_id = assignment_id(index)
         assignments[task_id] = {"id": task_id, "role": spec.role, "question": spec.question, "profile": spec.profile,
@@ -750,6 +764,12 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
                 unique.setdefault(row["id"], row)
             internal = list(unique.values())
         sources = [*internal[:2 if public_sources else 5], *public_sources]
+        focus = focus_by_agent.get(parent_agent or task_id, [])
+        if focus:
+            focus_by_agent[task_id] = focus
+            matches = match_resources(needs, [*internal, *public_sources], adaptive=True, objective=plan["objective"])
+            sources = prioritize_sources(focus, matches, internal, public_sources)
+            assignments[task_id]["assigned_resources"] = [needs[n].resource for n in focus]
         model = runtime.model_profiles[spec.profile]
         workspace_context = {} if not generate_workspace else {"workspace_request": (
             "Provide the smallest complete prototype for your specific assignment. Aim for at most three files "
@@ -803,6 +823,12 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
                 "Do not simulate missing resources or claim that a declared symbol proves behavior."
             )
         context = {}
+        if focus:
+            context["resource_focus"] = assignments[task_id]["assigned_resources"]
+            context["resource_instruction"] = (
+                "Check these reviewed needs against supplied excerpts. If a required input is missing, "
+                "state which conclusion is blocked and propose a feasible alternative within the approved scope. "
+                "A passage about a resource does not establish access to it.")
         if share_findings and plan_payload.get("prior_outcome"):
             context["prior_outcome"] = plan_payload["prior_outcome"]
         if memory:
@@ -914,7 +940,7 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
 
     audits = [item for _, _, _, _, checks in runs for item in checks]
     decisions = []
-    memory = snapshot(runs) if share_findings else None
+    memory = snapshot(runs, version=share_findings) if share_findings else None
     preceding_round = runs
     iterations = budget.max_iterations if budget.max_calls is None else min(
         budget.max_iterations, budget.max_calls - len(runs) - 1)
@@ -997,7 +1023,7 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
         record_workspace(followup_run, parent["version_sha256"] if parent else None)
         audits.extend(followup_run[4])
         if share_findings:
-            memory = snapshot(runs)
+            memory = snapshot(runs, version=share_findings)
         preceding_round = [followup_run]
 
     summaries = []
@@ -1044,11 +1070,21 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
     if acquired is not None:
         candidates = [*acquired["project_sources"], *public_sources,
                       *(source for item in summaries for source in item["evidence"])]
-        matches = match_resources(review.interpretation.needs, candidates)
+        matches = match_resources(review.interpretation.needs, candidates,
+                                  adaptive=share_findings == 2, objective=plan["objective"])
+        if needs:
+            for index, row in enumerate(matches):
+                row["assigned_to"] = [task for task in focus_by_agent if task in assignments and index in focus_by_agent[task]]
+                row["reviewed_by"] = [item["id"] for item in summaries
+                                      if any(s["id"] in row["source_ids"] for s in item["evidence"])]
         acquisition = {"resource_matches": matches,
                        "collected_project_sources": acquired["project_sources"],
                        "public_lookup": acquired["public_lookup"]}
         for row in matches:
+            if needs and row["required"] and row["source_ids"] and not row["reviewed_by"]:
+                missing_required = True
+                gaps.append(f"Candidate evidence for {row['resource']} did not reach a completed specialist. "
+                            "Review the excerpts or revise the assignment budget.")
             if row["required"] and not row["source_ids"]:
                 missing_required = True
                 gaps.append(f"No matching passage was found for {row['resource']}. Supply a source or revise the research scope.")
