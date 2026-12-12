@@ -498,7 +498,10 @@ class PostgresResearchIntake:
             scalar_reference = None
             if selected_dataset is not None and body.python_evaluation_draft and not review_pending:
                 from .python_evaluation_packages import infer_plan_development_metric
-                metric, _ = infer_plan_development_metric(cursor, scope, body.objective, selected_dataset)
+                review = body.objective_understanding
+                metric, _ = infer_plan_development_metric(
+                    cursor, scope, body.objective, selected_dataset,
+                    clarification_answers=review.clarification_answers if review else None)
                 if metric is not None and metric.k is None:
                     if chosen_reference is None:
                         scalar_reference = _trusted_scalar_reference(cursor, scope, selected_dataset, metric.metric)

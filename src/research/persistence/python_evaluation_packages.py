@@ -19,7 +19,7 @@ from ..experiments.workspace import ExperimentalWorkspace
 from ..experiments.runtime_catalog import RuntimeRequest
 from ..kernel import Problem, Scope, fingerprint
 from ..kernel.contracts import Contract
-from ..kernel.research_contracts import Digest, PlanRevision
+from ..kernel.research_contracts import ClarificationAnswer, Digest, PlanRevision
 from .execution_profiles import ExecutionProfiles, ProfileRegistration
 from .runtime_catalog import RuntimeCatalog
 
@@ -37,21 +37,39 @@ class PythonEvaluationMetricIntent(Contract):
     runtime_request: RuntimeRequest | None = None
 
 
-def infer_development_metric(objective, *, verified_scalar=False):
-    """Predeclare only supported objectives with an unambiguous score design."""
-    if type(objective) is not str or not 0 < len(objective) <= 6000:
-        return None
-    text = objective.casefold()
+def _metric_names(text):
     chosen = set()
     for metric, pattern in (
         ("mae", r"\b(?:mae|mean absolute error)\b"),
         ("rmse", r"\b(?:rmse|root mean square(?:d)? error)\b"),
         ("ndcg_at_k", r"\b(?:ndcg|normalized discounted cumulative gain)\b"),
-        ("recall_at_k", r"\brecall(?=\s*(?:@|at\s|top\s))"),
+        ("recall_at_k", r"\brecall\b"),
     ):
         if re.search(pattern, text):
             chosen.add(metric)
+    return chosen
+
+
+def infer_development_metric(objective, *, verified_scalar=False, clarification_answers=None):
+    """Only the objective and user answers may supply a metric or cutoff."""
+    if type(objective) is not str or not 0 < len(objective) <= 6000:
+        return None
+    if clarification_answers is None:
+        clarification_answers = []
+    if not isinstance(clarification_answers, list) or len(clarification_answers) > 6:
+        return None
+    try:
+        answers = [ClarificationAnswer.model_validate(item).answer.casefold() for item in clarification_answers]
+    except ValueError:
+        return None
+    text = "\n".join([objective.casefold(), *answers])
+    chosen = _metric_names(text)
+    if any(_metric_names(answer) and re.search(r"\b(?:no|not|avoid|exclude|never|without)\b", answer)
+           for answer in answers):
+        return None
     if len(chosen) > 1:
+        if any(_metric_names(answer) for answer in answers):
+            return None  # A verified scalar default cannot override contradictory user answers.
         # Both losses apply to one scalar target. Prefer typical absolute
         # error unless the objective explicitly prioritizes large misses.
         if (not verified_scalar or chosen != {"mae", "rmse"}
@@ -59,7 +77,12 @@ def infer_development_metric(objective, *, verified_scalar=False):
                 or re.search(r"\b(?:classification|ranking|retrieval|primary|prioriti[sz]\w*|outlier\w*)\b", text)):
             return None
         chosen = {"mae"}
-    cutoffs = {int(raw) for raw in re.findall(r"(?:@\s*|\btop[- ]|\b(?:recall|ndcg)\s+at\s+)([0-9]{1,3})\b", text)}
+    raw_cutoffs = re.findall(r"(?:@\s*|\btop[- ]|\b(?:recall|ndcg)\s+at\s+)([0-9]+)\b", text)
+    if chosen.intersection({"ndcg_at_k", "recall_at_k"}):
+        raw_cutoffs.extend(re.findall(r"\bk\s*=\s*([0-9]+)\b", text))
+    if any(len(raw) > 3 for raw in raw_cutoffs):
+        return None
+    cutoffs = {int(raw) for raw in raw_cutoffs}
     if len(cutoffs) > 1:
         return None
     k = next(iter(cutoffs), None)
@@ -79,12 +102,12 @@ def infer_development_metric(objective, *, verified_scalar=False):
         return None
 
 
-def infer_plan_development_metric(cursor, scope, objective, selected):
+def infer_plan_development_metric(cursor, scope, objective, selected, *, clarification_answers=None):
     """Require a trusted attestation for the exact dataset before defaulting."""
-    explicit = infer_development_metric(objective)
+    explicit = infer_development_metric(objective, clarification_answers=clarification_answers)
     if explicit is not None or selected is None:
         return explicit, False
-    inferred = infer_development_metric(objective, verified_scalar=True)
+    inferred = infer_development_metric(objective, verified_scalar=True, clarification_answers=clarification_answers)
     if inferred is None:
         return None, False
     from .research_intake import _trusted_scalar_reference
@@ -203,7 +226,10 @@ class PythonObjectiveEvaluationRequirements(Contract):
 
 
 def objective_evaluation_requirements(objective, *, verified_scalar=False):
-    metric = infer_development_metric(objective, verified_scalar=verified_scalar)
+    return _metric_requirements(infer_development_metric(objective, verified_scalar=verified_scalar))
+
+
+def _metric_requirements(metric):
     if metric is None:
         return PythonObjectiveEvaluationRequirements(score_design="needs_review")
     return PythonObjectiveEvaluationRequirements(score_design="inferred", metric=metric.metric,
@@ -456,7 +482,8 @@ class PythonEvaluationPackages:
             if not self._available(cursor):
                 return PythonEvaluationPackageDiscovery(status="unavailable")
             view = self._read(cursor, identity)
-            cursor.execute("""SELECT plan->>'objective',plan->'development_dataset'
+            cursor.execute("""SELECT plan->>'objective',plan->'development_dataset',
+                                     plan#>'{objective_understanding,clarification_answers}'
                               FROM ar.research_intakes WHERE (workspace_id,project_id,id)=(%s,%s,%s)""",
                            identity)
             plan = cursor.fetchone()
@@ -475,9 +502,10 @@ class PythonEvaluationPackages:
             if cursor.fetchone() == (True,):
                 cursor.execute("SELECT ar.python_project_has_review_profile(%s,%s)", identity[:2])
                 has_profile = cursor.fetchone() == (True,)
-            _, verified_scalar = infer_plan_development_metric(
-                cursor, scope, plan[0], selected if feature_state == "ready" else None)
-            requirements = objective_evaluation_requirements(plan[0], verified_scalar=verified_scalar)
+            metric, verified_scalar = infer_plan_development_metric(
+                cursor, scope, plan[0], selected if feature_state == "ready" else None,
+                clarification_answers=plan[2] if len(plan) > 2 else None)
+            requirements = _metric_requirements(metric)
             return PythonEvaluationPackageDiscovery(
                 status="existing_profile_needs_package" if has_profile else "missing_assets",
                 suggested_metric=requirements.metric,
@@ -501,7 +529,8 @@ class PythonEvaluationPackages:
                 require_current_plan(cursor, identity)
                 cursor.execute("""
                     SELECT i.plan_sha256,(i.plan->>'revision')::bigint,i.plan->>'objective',i.plan->'development_dataset',
-                           i.plan->'python_reference_baseline',i.plan->'python_execution_resources',i.plan->'python_scalar_reference'
+                           i.plan->'python_reference_baseline',i.plan->'python_execution_resources',i.plan->'python_scalar_reference',
+                           i.plan#>'{objective_understanding,clarification_answers}'
                     FROM ar.research_intakes i JOIN ar.python_plan_review_requests q
                       ON (i.workspace_id,i.project_id,i.id,i.plan_sha256)=(q.workspace_id,q.project_id,q.plan_id,q.plan_sha256)
                     JOIN ar.memberships m ON m.workspace_id=i.workspace_id AND m.user_id=%s AND m.role='owner'
@@ -526,7 +555,9 @@ class PythonEvaluationPackages:
                     raise Problem(409, "PYTHON_PACKAGE_DEVELOPMENT_SPLIT_UNAVAILABLE", "Conflict",
                                   "The plan's exact frozen numeric development split is not available for this package.")
                 if type(request.proposal) is PythonEvaluationMetricIntent:
-                    metric, _ = infer_plan_development_metric(cursor, scope, saved_plan[2], selected)
+                    metric, _ = infer_plan_development_metric(
+                        cursor, scope, saved_plan[2], selected,
+                        clarification_answers=saved_plan[7] if len(saved_plan) > 7 else None)
                     if metric is None:
                         raise Problem(409, "PYTHON_PACKAGE_METRIC_AMBIGUOUS", "Conflict",
                                       "Choose an independent scoring rule; the saved objective does not uniquely support one.")

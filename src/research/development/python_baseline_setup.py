@@ -45,6 +45,7 @@ def pending_python_reference(control_connect, scope):
         cursor.execute("""
             SELECT i.id,i.plan_sha256,i.plan->>'objective',i.plan->'development_dataset',
                    i.plan->'python_execution_resources',i.plan->'python_scalar_reference',
+                   i.plan#>'{objective_understanding,clarification_answers}',
                    a.bucket,a.object_key,a.object_version,a.sha256,a.size_bytes,a.media_type
             FROM ar.research_intakes i
             JOIN ar.python_plan_review_requests q
@@ -76,11 +77,12 @@ def pending_python_reference(control_connect, scope):
         row = cursor.fetchone()
     if row is None:
         return None
-    plan, plan_sha, objective, dataset, resources, planned_recipe, *stored = row
+    plan, plan_sha, objective, dataset, resources, planned_recipe, answers, *stored = row
     ref = ObjectRef(*stored[:-1]) if stored[0] is not None else None
     if ref is not None and not baseline_source_metadata_eligible(*ids, ref, stored[-1]):
         return None
-    metric = infer_development_metric(objective, verified_scalar=planned_recipe is not None)
+    metric = infer_development_metric(objective, verified_scalar=planned_recipe is not None,
+                                      clarification_answers=answers)
     if metric is None or metric.k is not None:
         return None  # No implicit ranking/output schema or unsupported score.
     try:
