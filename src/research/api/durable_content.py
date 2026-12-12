@@ -211,26 +211,60 @@ class PostgresContentCatalog:
         return self._queue_prepared_inputs(scope, who, key, name, digest, lambda _: (content, spec))
 
     def discover_development_inputs(self, scope, who, key, name, source, fetch):
-        def prepare(_):
+        digest = fingerprint(["discover-v1", source])
+
+        def reusable(cursor):
+            # Only the server discovery path emits this request hash. A name or
+            # source declaration supplied by an uploader cannot stand in for it.
+            cursor.execute("""
+                SELECT b.id FROM ar.benchmark_imports b
+                WHERE (b.workspace_id,b.project_id) = (%s,%s)
+                  AND EXISTS (SELECT FROM ar.content_requests r
+                    WHERE (r.workspace_id,r.project_id,r.result_id) = (b.workspace_id,b.project_id,b.id)
+                      AND r.operation='dataset_import' AND r.request_sha256=%s)
+                  AND (b.status='queued' OR (b.status='ready'
+                    AND b.created_at >= now() - interval '24 hours'
+                    AND EXISTS (SELECT FROM ar.dataset_versions v
+                      WHERE (v.workspace_id,v.project_id,v.dataset_id)=(b.workspace_id,b.project_id,b.dataset_id)
+                        AND v.status='frozen' AND v.corpus_version_id IS NULL)))
+                ORDER BY (b.status='ready') DESC, b.created_at DESC, b.id LIMIT 1
+            """, (*self._scope(scope), digest))
+            return row[0] if (row := cursor.fetchone()) else None
+
+        def prepare(existing):
+            if existing:
+                return None
             from hashlib import sha256
             from http.client import HTTPException
+            from ..evaluation.development_inputs import prepare_development_inputs
             try:
                 content = fetch()
+                spec = {"source_sha256": sha256(content).hexdigest()}
+                validated = prepare_development_inputs(content, **spec)
+                declaration = json.loads(validated.source_declaration)
+                if declaration["origin"] != "public_web" or declaration["reference"] != source:
+                    raise ValueError("Unexpected dataset provenance.")
             except (HTTPException, OSError, ValueError) as error:
                 raise Problem(503, "DATASET_SOURCE_UNAVAILABLE", "Dataset unavailable",
                               "The public observations could not be retrieved and validated.") from error
-            return content, {"source_sha256": sha256(content).hexdigest()}
+            return content, spec
 
-        return self._queue_prepared_inputs(scope, who, key, name, fingerprint(["discover-v1", source]), prepare)
+        return self._queue_prepared_inputs(scope, who, key, name, digest, prepare, reusable=reusable)
 
-    def _queue_prepared_inputs(self, scope, who, key, name, digest, prepare):
+    def _queue_prepared_inputs(self, scope, who, key, name, digest, prepare, *, reusable=None):
         def ready(cursor):
+            if reusable and (existing := reusable(cursor)):
+                return existing
             if not self._numeric_import_ready(cursor, scope):
                 raise Problem(409, "NUMERIC_IMPORT_UNAVAILABLE", "Conflict",
                               "The project's trusted numeric importer is not ready.")
 
         def save(cursor, prepared):
-            ready(cursor)
+            # The project lock in _write serializes publication across actors and plans.
+            if existing := ready(cursor):
+                return existing
+            if prepared is None:
+                raise Problem(409, "DATASET_IMPORT_CHANGED", "Conflict", "The dataset changed. Retry acquisition.")
             content, spec = prepared
             ident = uuid4()
             cursor.execute("""

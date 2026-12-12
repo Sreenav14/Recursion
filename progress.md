@@ -163,3 +163,23 @@ Final regression passed 1,225 backend tests, 213 web tests and the web productio
 - planning.md
 - research.md
 - progress.md
+
+### December 11 — Approved numeric dataset acquisition
+
+Added SJ_Test to the local import-only list with explicit owner approval. After restart the Testing_1 API reported a ready importer and skipped public dataset discovery for its current exploratory study. The eligible workflow still attaches one exact version to a new plan and requests fresh independent review. No sandbox or provider grants changed.
+
+Live bounded NOAA downloads yielded 359 CO and 800 CO2 training rows, each with 12 separate development targets. A rollback-only database probe queued each source and verified reuse for a second plan without another read. A separate rollback probe used two temporary in-memory stores, the real importer database role and required staging lifecycle. Both datasets froze and replayed successfully. No test datasets remained. Permanent MinIO dataset publication and model execution were not exercised. M1 and M2 acceptance gates remain open during M3 work.
+
+Passed 1,230 backend tests and 214 web tests. An intermittent global shortcut failure was addressed separately in e4a208f by binding the listener before paint in apps/web/src/components/AppShell.tsx. The original shortcut contract passed on the full rerun.
+
+- apps/web/src/screens/research/PublicDatasetSetup.tsx
+- apps/web/src/screens/research/ResearchWorkspace.test.tsx
+- apps/web/src/screens/research/ResearchWorkspace.tsx
+- src/research/api/app.py
+- src/research/api/durable_content.py
+- src/research/evaluation/noaa_monthly_co.py
+- src/research/evaluation/dataset_discovery.py
+- tests/unit/test_dataset_discovery.py
+- planning.md
+- research.md
+- progress.md

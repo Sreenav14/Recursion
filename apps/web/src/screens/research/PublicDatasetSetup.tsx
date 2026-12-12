@@ -29,7 +29,7 @@ export function PublicDatasetSetup({ scope, plan }: { scope: ProjectScope; plan:
   const id = submit.data?.id;
   const status = useQuery({
     queryKey: ["discovered-import", scope.workspaceId, scope.projectId, id],
-    enabled: Boolean(id),
+    enabled: Boolean(id) && submit.data?.status !== "ready",
     queryFn: () => client.getDatasetImport(scope, id!),
     refetchInterval: query => query.state.data?.status === "queued" ? 2000 : false,
   });
@@ -52,7 +52,8 @@ export function PublicDatasetSetup({ scope, plan }: { scope: ProjectScope; plan:
     onSuccess: revision => navigate(researchPath(scope, revision.id)),
   });
   const attachVersion = attach.mutate;
-  const ready = status.data?.status === "ready" ? status.data.dataset_id : undefined;
+  const current = submit.data?.status === "ready" ? submit.data : status.data;
+  const ready = current?.status === "ready" ? current.dataset_id : undefined;
   useEffect(() => {
     if (ready && !attaching.current) {
       attaching.current = true;
@@ -71,8 +72,12 @@ export function PublicDatasetSetup({ scope, plan }: { scope: ProjectScope; plan:
     else if (id) void status.refetch();
     else start();
   }}>Retry dataset setup</Button></div>;
-  if (status.data?.status === "failed") return <p role="status">The dataset importer could not publish the observations. Check the import under Benchmarks.</p>;
-  return <p role="status">{requestReview.isPending ? "Requesting independent review for the revised plan." :
+  if (current?.status === "failed") return <p role="status">The dataset importer could not publish the observations. Check the import under Benchmarks.</p>;
+  return <div role="status">{submit.data?.name && <strong>{submit.data.name} · </strong>}
+    {requestReview.isPending ? "Requesting independent review for the revised plan." :
+    ready && submit.data?.status === "ready" ? "Reusing the prepared project dataset…" :
     ready ? "Attaching the verified dataset to a plan revision…" :
-    id ? "Waiting for the dataset importer…" : "Resolving the requested public observations…"}</p>;
+    id ? "Waiting for the dataset importer…" : "Checking project datasets before downloading public observations…"}
+    <p className="text-muted">Training observations and development targets are kept separate. The revised plan requires a new review.</p>
+  </div>;
 }

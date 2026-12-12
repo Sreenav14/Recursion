@@ -465,6 +465,8 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
     importer.data === true && !importer.isError, plan.id);
   const setupExplanation = setupBlocker && Object.hasOwn(setupBlockerCopy, setupBlocker)
     ? setupBlockerCopy[setupBlocker] : undefined;
+  const acquiringDataset = canApprove && setupBlocker === "select_development_dataset" && importer.data === true &&
+    publicSource.data === true && !publicSource.isError && !importer.isError;
   const datasetGuidance = setupBlocker === "select_development_dataset" && importer.data !== undefined
     ? importer.data ? "Upload a development bundle under Project resources → Benchmarks."
       : "Dataset upload requires a ready importer for this project."
@@ -961,10 +963,8 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
       {pythonEvaluation && !archived && !plan.superseded_by_id && run.data === null && (
         <section aria-label="Independent plan review" className="grid gap-2 py-2 text-sm">
           {pythonReview.data?.status === "pending" && <p role="status">Independent review requested for this exact plan. Nothing runs until the evaluator validates the setup and the plan is approved to start.</p>}
-          {canApprove && setupBlocker === "select_development_dataset" && importer.data === true &&
-            publicSource.data === true && !publicSource.isError && !importer.isError &&
-            <PublicDatasetSetup key={plan.id} scope={scope} plan={plan} />}
-          {pythonReview.data?.status === "pending" && setupExplanation && <p role="status">{setupDetail}</p>}
+          {acquiringDataset && <PublicDatasetSetup key={plan.id} scope={scope} plan={plan} />}
+          {!acquiringDataset && pythonReview.data?.status === "pending" && setupExplanation && <p role="status">{setupDetail}</p>}
           {pythonReview.data?.status === "pending" && pythonReview.data.suggested_evaluation_metric && <p role="status">
             Suggested scoring rule: {pythonReview.data.suggested_evaluation_metric.replace(/_at_k$/, '').toUpperCase()}
             {pythonReview.data.suggested_evaluation_k ? "@" + pythonReview.data.suggested_evaluation_k : ""}.

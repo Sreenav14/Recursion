@@ -1113,7 +1113,7 @@ it.each([
   client.developmentInputsAvailable.mockReset().mockResolvedValue(false);
 });
 
-it("submits a dataset-bound revision for independent review without copying start authorization", async () => {
+it.each(["queued", "ready"])("reviews a %s dataset revision without copying start authorization", async status => {
   const scope = { workspaceId: "w", projectId: "p" };
   const plan: ResearchPlan = {
     id: "dataset-review-original", revision: 1, domain: "greenfield_engineering",
@@ -1129,8 +1129,9 @@ it("submits a dataset-bound revision for independent review without copying star
     automatic_setup_blocker: "select_development_dataset", automatic_start: "authorized",
   });
   client.developmentInputsAvailable.mockResolvedValue(true);
-  client.importDevelopmentInputs.mockResolvedValueOnce({ id: "import" });
-  client.getDatasetImport.mockResolvedValueOnce({ status: "ready", dataset_id: "dataset" });
+  const polls = client.getDatasetImport.mock.calls.length;
+  client.importDevelopmentInputs.mockResolvedValueOnce({ id: "import", status, dataset_id: "dataset" });
+  if (status === "queued") client.getDatasetImport.mockResolvedValueOnce({ status: "ready", dataset_id: "dataset" });
   client.importedVersion.mockResolvedValueOnce({ id: "exact-version" });
   client.reviseResearchPlan.mockResolvedValueOnce(revised);
   client.requestPythonPlanReview.mockRejectedValueOnce(new Error("Review temporarily unavailable"));
@@ -1140,6 +1141,7 @@ it("submits a dataset-bound revision for independent review without copying star
     canApprove canAuthorizeBudget automaticPythonModelAvailable={false} /></QueryClientProvider>);
   expect(await screen.findByText(/Automatic start is authorized for this exact revision for 24 hours/)).toBeVisible();
   fireEvent.click(await screen.findByRole("button", { name: "Retry independent review" }));
+  expect(client.getDatasetImport.mock.calls.length).toBe(polls + Number(status === "queued"));
   await waitFor(() => expect(window.location.pathname).toContain(revised.id));
   expect(client.reviseResearchPlan).toHaveBeenLastCalledWith(scope, plan, plan.objective,
     "attach-" + plan.id + "-exact-version", undefined, false, { dataset_version_id: "exact-version" });

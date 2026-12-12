@@ -1516,13 +1516,7 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         return await run_in_threadpool(idempotent, request, who, f"import_dataset:{scope}", payload, produce,
                                        required=True)
 
-    def public_development_source(plan):
-        from ..evaluation import noaa_monthly_co, noaa_monthly_co2
-
-        if plan is None or not plan.python_evaluation_draft or plan.development_dataset or plan.superseded_by_id:
-            return None
-        return next((adapter for adapter in (noaa_monthly_co2, noaa_monthly_co)
-                     if adapter.supports_objective(plan.objective)), None)
+    from ..evaluation.dataset_discovery import public_development_source
 
     def public_development_source_allowed(source):
         import os
