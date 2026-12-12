@@ -1,0 +1,143 @@
+.directory-banner, .sign-in-art {
+  background:
+    radial-gradient(ellipse 37% 125% at 103% 94%, color-mix(in srgb, #f68b47 18%, transparent), transparent),
+    linear-gradient(112deg, var(--panel), color-mix(in srgb, #ac4864 21%, var(--panel)));
+}
+[data-landing] header:first-child:not(.discovery-banner) {
+  background: #190f17;
+  color: #ffe8ca;
+  border-color: #ffcd9a20;
+  padding-inline: max(1rem, (100% - 1190px)/2);
+}
+[data-landing] header button { color: inherit; }
+[data-landing] header button:hover { background: #ffba7626; }
+[data-landing] .shell-search { background: #ffcd9a0c; border-color: #ffcd9a33; }
+[data-landing] main { container-type: inline-size; }
+[data-landing] .workspace-surface { padding-top: 0; padding-bottom: 4rem; }
+.discovery-composer { position: relative; isolation: isolate; margin-bottom: 1rem; }
+.discovery-banner {
+  position: relative;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 100cqw;
+  min-height: 490px;
+  padding: clamp(2.25rem, 5vw, 4.5rem) 1.25rem 12rem;
+  text-align: center;
+  overflow: hidden;
+  color: #ffe9cf;
+  background:
+    linear-gradient(transparent 60%, var(--bg)),
+    radial-gradient(ellipse 70% 56% at 50% 113%, #ffce65, transparent),
+    linear-gradient(#190f17, #391625 29%, #852935 57%, #e4602e 76%, #f9a257);
+}
+.discovery-banner::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(#ffdfab0c 1px,transparent 1px) center / 100px 80px,
+              linear-gradient(90deg,#ffdfab0c 1px,transparent 1px) center / 100px 80px;
+  mask-image: linear-gradient(#000,transparent);
+}
+.research-sky {
+  position: absolute;
+  pointer-events: none;
+  left: 50%;
+  top: 49%;
+  transform: translate(-50%,-50%);
+  width: clamp(900px, 100%, 1550px);
+  color: #ffd58b;
+  mask-image: radial-gradient(ellipse 35% 66% at 50% 23%, transparent 64%, #000 100%);
+}
+.discovery-banner > div { position: relative; z-index: 1; }
+.discovery-banner h1 {
+  font: 400 clamp(2.5rem, 5vw, 4.5rem)/1 Georgia, serif;
+  letter-spacing: -.045em;
+  text-wrap: balance;
+  max-width: 17ch;
+  margin: 1.35rem auto 1rem;
+  color: #ffebcd;
+}
+.discovery-banner p { margin-inline: auto; text-wrap: balance; }
+.discovery-banner .eyebrow { justify-content: center; color: #ffce85; }
+.discovery-composer > :last-child {
+  position: relative;
+  margin: -9.5rem auto 0;
+  width: min(100%, 840px);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 1.5rem;
+  box-shadow: 0 18px 44px #42112a20;
+}
+[data-landing] .studio-heading { font: 400 2rem/1.15 Georgia, serif; letter-spacing: -.03em; }
+[data-landing] .discovery-composer ~ * {
+  width: min(100%, 840px);
+  min-width: 0;
+  margin-inline: auto;
+}
+[data-landing] .directory-tiles {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+}
+[data-landing] .directory-tile,
+[data-landing] section[aria-label="Create workspace"] {
+  padding-inline: clamp(1rem, 3vw, 1.75rem);
+}
+[data-landing] section[aria-label="Create workspace"] .studio-heading {
+  font-size: 1.5rem;
+}
+[data-landing] section[aria-label="Create workspace"] :is(input, button) { min-height: 44px; }
+[data-landing] .directory-count {
+  font: 600 .8rem/1.6 system-ui, sans-serif;
+  vertical-align: middle;
+  letter-spacing: 0;
+}
+.discovery-scope .discovery-continue {
+  padding-inline: 1.25rem;
+  background: #ffce65;
+  border-color: #d19739;
+  color: #36140e;
+  border-radius: 99px;
+  font-weight: 650;
+}
+.discovery-continue:enabled:hover { background: #ffb540; }
+.discovery-scope .discovery-continue:disabled { background: #e6c89d; color: #60462c; opacity: 1; }
+.discovery-composer textarea { padding: .9rem 1rem; resize: vertical; font-size: 1rem; line-height: 1.5; }
+.discovery-scope { display: grid; align-items: end; gap: 1rem; }
+.discovery-scope select { min-height: 44px; }
+.directory-banner { display: flex; align-items: center; gap: 1rem; padding: 1.4rem; }
+.directory-banner .icon-tile { width: 48px; height: 48px; flex-shrink: 0; }
+.directory-count {
+  display: inline-block;
+  border-radius: 6px;
+  background: var(--select);
+  font-size: .75rem;
+  color: var(--accent);
+  padding: 1px 7px;
+  margin-left: 4px;
+  vertical-align: 1px;
+}
+.directory-tiles { display: grid; gap: .875rem; grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr)); }
+.directory-tile { display: flex; align-items: center; gap: .875rem; padding: 1.1rem; min-width: 0; }
+.directory-tile:hover { border-color: var(--accent); }
+.directory-project + .directory-project { border-top: 1px solid var(--border); }
+.sign-in-panel { display: grid; grid-template-columns: minmax(0, 1fr); overflow: hidden; }
+.sign-in-art { display: grid; gap: .6rem; padding: 2rem; align-content: center; }
+.sign-in-art .discovery-art { width: min(100%, 23rem); margin: 1rem auto 0; }
+@media (min-width: 800px) {
+  .sign-in-panel { grid-template-columns: .94fr 1.06fr; }
+  .discovery-scope { grid-template-columns: minmax(0, 1fr) auto; }
+  .discovery-scope > div > div:only-child { grid-column: 1 / -1; }
+}
+@media (max-width: 799px) {
+  .sign-in-art .discovery-art { display: none; }
+  .sign-in-art, .directory-banner { padding: 1.25rem; }
+}
+@media (max-width: 590px) {
+  .directory-banner .icon-tile { width: 38px; height: 38px; }
+}
+
+
+@media (max-width: 680px) {
+  .discovery-composer select { font-size: 1rem; }
+  .discovery-banner { min-height: 430px; }
+  .research-sky { top: 60%; width: 650px; opacity: .7; }
+}

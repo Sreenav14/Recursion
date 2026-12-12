@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
+import { ArrowUpRight, FileText, History } from "lucide-react";
 import { useProjects, useWorkspaces } from "../../api/queries";
 import { useSession } from "../../api/session";
 import { Chip } from "../../components/ui/Status";
@@ -33,26 +34,40 @@ export function ResearchPlanList({ scope }: { scope: ProjectScope }) {
   if (history.isPending) return <p role="status" className="text-sm text-muted">Loading research plans.</p>;
   if (history.isError && !history.data) return <ProblemNotice error={history.error} />;
   const plans = history.data?.pages.flatMap(page => page.items) ?? [];
-  if (!plans.length) return <p className="text-sm text-muted">No research plans in this project yet.</p>;
+  if (!plans.length && !history.hasNextPage) return <p className="text-sm text-muted">No research plans in this project yet.</p>;
+  const byId = new Map(plans.map(plan => [plan.id, plan]));
   return <div className="grid min-w-0 gap-3">
-    <p className="text-xs text-muted">Saved plans, newest first. Open a plan for execution and evaluation evidence.</p>
-    <ul aria-label="Saved research plans" className="divide-y divide-line border-y border-line">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <p className="text-sm font-semibold">Saved plans</p>
+      <span className="text-xs text-muted">{plans.length} loaded · Newest first</span>
+    </div>
+    <ul aria-label="Saved research plans" className="surface-card min-w-0 divide-y divide-line">
       {plans.map(plan => {
         const execution = plan.experimental_execution_scope;
-        return <li key={plan.id} className="grid gap-1 py-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-start sm:gap-4">
-          <div className="min-w-0">
-            <Link className="inline-block min-h-11 max-w-full break-words py-2.5 text-sm font-semibold text-brand underline-offset-4 hover:underline"
-              to={researchPath(scope, plan.id)}>{plan.objective}</Link>
-            <p className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted">
+        const previous = Boolean(plan.superseded_by_id);
+        const successor = plan.superseded_by_id && byId.get(plan.superseded_by_id);
+        const Icon = previous ? History : FileText;
+        return <li key={plan.id} className="group relative flex min-w-0 items-center gap-3 px-4 py-3 first:rounded-t-2xl last:rounded-b-2xl hover:bg-hover">
+          <span className={previous ? "hidden text-subtle sm:grid sm:w-9 sm:place-items-center" : "icon-tile"} aria-hidden>
+            <Icon size={18} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <Link className={`break-words text-sm underline-offset-4 after:absolute after:inset-0 group-hover:text-brand group-hover:underline ${previous ? "line-clamp-1 font-medium text-muted" : "line-clamp-2 font-semibold text-ink"}`}
+              title={plan.objective} to={researchPath(scope, plan.id)}>{plan.objective}</Link>
+            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted">
+              <Chip tone={previous ? "neutral" : plan.state === "needs_input" ? "warning" : "brand"}>
+                {previous ? "Superseded" : planState[plan.state] ?? "Current plan"}
+              </Chip>
               <span>Plan revision {plan.revision}</span>
+              {successor && successor.objective === plan.objective && <span>Same objective as revision {successor.revision}</span>}
               {plan.linked_campaign_id && <span>Retrieval campaign linked</span>}
               {execution?.requirement === "required" && <span>Experiment required</span>}
               {execution?.mode === "investigation_only" && <span>Investigation only</span>}
-            </p>
+            </div>
           </div>
-          <div className="justify-self-start pt-1 sm:justify-self-end">
-            <Chip>{plan.superseded_by_id ? "Superseded" : planState[plan.state]}</Chip>
-          </div>
+          <span aria-hidden className="flex shrink-0 items-center gap-1 text-xs font-semibold text-brand">
+            <span className="hidden sm:inline">{previous ? "View revision" : "Open study"}</span><ArrowUpRight size={16} />
+          </span>
         </li>;
       })}
     </ul>

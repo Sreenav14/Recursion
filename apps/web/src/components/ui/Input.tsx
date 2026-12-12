@@ -8,7 +8,7 @@ import {
 } from "react";
 
 const CONTROL =
-  "w-full min-w-0 rounded-md border border-control bg-panel px-3 py-2 text-sm text-ink placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-55";
+  "w-full min-w-0 field-control rounded-lg border border-control bg-panel px-3 py-2 text-sm text-ink placeholder:text-subtle disabled:cursor-not-allowed disabled:opacity-55";
 
 export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputElement>>(
   function Input({ className = "", ...props }, ref) {

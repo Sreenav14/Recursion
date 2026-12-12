@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { SessionProvider, useSession } from "./api/session";
 import { AppShell } from "./components/AppShell";
+import { BrandMark } from "./components/ui/BrandMark";
 import { Button, buttonClass } from "./components/ui/Button";
 import { Notice } from "./components/ui/Notice";
 import { ApiError } from "./lib/problem";
@@ -137,8 +138,11 @@ function Routes() {
   if (localAccess && !token) {
     return (
       <main className="mx-auto grid min-h-dvh w-full max-w-md content-center gap-4 px-4">
+        <div className="flex items-center gap-2.5 text-2xl font-bold tracking-tight">
+          <BrandMark /> Recursion
+        </div>
         {localState === "opening" ? (
-          <p role="status">Opening your local workspace…</p>
+          <p className="text-muted" role="status">Opening your local workspace…</p>
         ) : (
           <>
             {localState === "error" ? (
@@ -153,7 +157,7 @@ function Routes() {
                 </div>
               </>
             ) : (
-              <Button onClick={() => void openLocalSession()}>Open local workspace</Button>
+              <Button variant="primary" onClick={() => void openLocalSession()}>Open local workspace</Button>
             )}
           </>
         )}

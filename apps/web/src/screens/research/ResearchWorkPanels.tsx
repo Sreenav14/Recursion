@@ -1,9 +1,10 @@
 import type { ReactNode } from "react";
 import { Bot, ClipboardCheck, Code2, FileText, FlaskConical, Workflow } from "lucide-react";
+import { AgentFace } from "../../components/ui/AgentFace";
 import type { ResearchExperimentIteration, ResearchRun } from "../../lib/research";
 import { Link } from "../../lib/router";
 import {
-  ExperimentalCode, hasIndependentExperimentResult, ObjectiveAgents, objectiveAgents, objectiveSources, records, text,
+  ExperimentalCode, hasIndependentExperimentResult, ObjectiveAgents, objectiveAgents, objectiveSources, record, records, text,
 } from "./ObjectiveRunViews";
 
 type Study = Record<string, unknown> | null;
@@ -20,11 +21,15 @@ const attention = new Set(["failed", "rejected", "skipped", "unsettled", "cancel
 const submitted = new Set(["investigated", "succeeded"]);
 
 function WorkLedger({ stages, label }: { stages: readonly Stage[]; label: string }) {
-  return <dl aria-label={label} className="min-w-0 divide-y divide-line border-y border-line">
+  return <dl aria-label={label} className="my-2 grid min-w-0 gap-3 md:grid-cols-3">
     {stages.map(({ title, state, detail, tone = "quiet", icon: Icon }) =>
-      <div key={title} className="grid min-w-0 gap-1 py-3 sm:grid-cols-[9rem_minmax(0,1fr)] sm:gap-4">
-        <dt className="flex items-start gap-2 text-sm font-semibold text-ink"><Icon size={15} className="mt-0.5 shrink-0" aria-hidden />{title}</dt>
-        <dd className="grid min-w-0 gap-0.5 pl-6 sm:pl-0">
+      <div key={title} className="grid min-w-0 content-start gap-2 rounded-xl border border-line p-3">
+        <dt className="flex items-center gap-2 text-sm font-semibold text-ink">
+          <span className={"icon-tile " + (tone === "ready" ? "teal" : tone === "attention" ? "coral" : "")}>
+            <Icon size={18} aria-hidden />
+          </span>{title}
+        </dt>
+        <dd className="grid min-w-0 gap-1">
           <strong className={"break-words text-sm " + stageTone[tone]}>{state}</strong>
           <p className="break-words text-xs text-muted">{detail}</p>
         </dd>
@@ -42,8 +47,8 @@ function AgentContributions({ agents, workspaces, path, interrupted }: {
   if (!agents.length) return null;
   return <section aria-label="Recorded specialist contributions" className="grid min-w-0 gap-2">
     <h3 className="studio-kicker">Recorded specialist contributions</h3>
-    <ol className="min-w-0 divide-y divide-line border-y border-line">
-      {agents.slice(0, outputIndexLimit).map(agent => {
+    <ol className="grid min-w-0 gap-2 lg:grid-cols-2">
+      {agents.slice(0, outputIndexLimit).map((agent, index) => {
         const id = text(agent.id);
         const role = text(agent.role) || "Specialist";
         const status = text(agent.status) ?? "";
@@ -53,16 +58,17 @@ function AgentContributions({ agents, workspaces, path, interrupted }: {
         const accepted = submitted.has(status);
         const state = accepted ? "Findings returned" : attention.has(status) ? "No accepted result"
           : active.has(status) ? interrupted ? "Last recorded: assignment open" : "Assignment open" : "State not recorded";
-        return <li key={id} className="grid min-w-0 gap-1 py-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,12rem)]">
+        return <li key={id} className="flex min-w-0 items-start gap-3 rounded-xl bg-bg p-3">
+          <span aria-hidden className="shrink-0"><AgentFace index={index} size={42} /></span>
           <div className="min-w-0 break-words">
-            {path && id ? <Link className="inline-flex min-h-6 items-center text-sm font-semibold underline underline-offset-2"
+            {path && id ? <Link className="inline-flex min-h-6 items-center text-sm font-semibold text-brand hover:underline"
               to={recordHref(path, "agents", id)}>{role}<span className="sr-only"> · {id}</span></Link>
               : <p className="text-sm font-semibold">{role}</p>}
-          </div>
-          <div className="min-w-0 text-xs sm:text-right">
-            <p className="font-medium text-ink">{state}</p>
-            {sources > 0 && <p className="text-muted">{sources} evidence {sources === 1 ? "reference" : "references"}</p>}
-            {retained > 0 && <p className="text-muted">{retained} retained {retained === 1 ? "version" : "versions"}</p>}
+            <p className={"text-xs font-medium " + (accepted ? "text-positive" : attention.has(status) ? "text-failure" : "text-muted")}>{state}</p>
+            {(sources > 0 || retained > 0) && <div className="mt-1 flex flex-wrap gap-x-3 text-xs text-muted">
+              {sources > 0 && <p>{sources} evidence {sources === 1 ? "reference" : "references"}</p>}
+              {retained > 0 && <p>{retained} retained {retained === 1 ? "version" : "versions"}</p>}
+            </div>}
           </div>
         </li>;
       })}
@@ -96,14 +102,12 @@ export function ResearchAgentActivity({ study, run, recordId, path }: WorkPanelP
       tone: working && !paused && !stopped ? "active" : issues ? "attention" : completions ? "ready" : "quiet" },
     { title: "Synthesize", icon: FileText,
       state: investigationPublished ? "Investigation findings recorded" : problem ? "No findings published" : "No synthesis recorded",
-      detail: "Investigated findings are not independently measured experiments.",
+      detail: "Independent evaluation checks experimental claims.",
       tone: investigationPublished ? "ready" : problem ? "attention" : "quiet" },
   ];
   return <div className="grid min-w-0 gap-3">
     <section className="studio-panel studio-content" aria-label="Agent activity summary">
-      <p className="studio-kicker">Research notebook · Agents</p>
       <h2 className="studio-heading">Agent activity</h2>
-      <p className="text-sm text-muted">See what was assigned, what came back, and which outputs are on record.</p>
       <WorkLedger stages={stages} label="Agent activity stages" />
       <AgentContributions agents={agents} workspaces={records(study?.experimental_workspaces)} path={path} interrupted={paused || stopped} />
     </section>
@@ -115,6 +119,49 @@ function independentlyMeasured(iteration: ResearchExperimentIteration) {
   return iteration.status === "completed" && hasIndependentExperimentResult({
     status: iteration.status, result: iteration.result, numeric_result: iteration.numeric_result,
   });
+}
+
+function SharedFindings({ study }: Pick<WorkPanelProps, "study">) {
+  const memory = record(study?.shared_memory);
+  if (!memory) return null;
+  const entries = new Map<string, { author: string; title: string; hypothesis: string }>();
+  for (const entry of records(memory.entries)) {
+    const id = text(entry.id);
+    const author = text(entry.specialist_id);
+    const hypothesis = text(entry.hypothesis)?.trim();
+    if (id && author && hypothesis) entries.set(id, { author, title: text(entry.title) ?? "", hypothesis });
+  }
+  const pending = records(memory.conflicts).filter(conflict => conflict.status === "unresolved" &&
+    (conflict.kind === "opposing_statements" || conflict.kind === "source_changed"));
+  if (!entries.size && !pending.length) return null;
+  const recipients = new Set(records(memory.handoffs)
+    .filter(item => Array.isArray(item.entry_ids) && item.entry_ids.some(id => entries.has(id)))
+    .map(item => text(item.specialist_id)).filter(Boolean));
+  const roles = new Map(records(study?.specialists).map(agent => [text(agent.id), text(agent.role)]));
+  return <section aria-label="Shared findings" className="grid min-w-0 gap-2 break-words text-sm">
+    <h3 className="studio-kicker">Shared findings</h3>
+    <p>{entries.size} {entries.size === 1 ? "hypothesis" : "hypotheses"} recorded
+      {recipients.size > 0 && ` · Shared with ${recipients.size} ${recipients.size === 1 ? "specialist" : "specialists"}`}</p>
+    {pending.length > 0 && <>
+      <p className="font-medium text-warning">Verify the source evidence before relying on these findings.</p>
+      {pending.map((issue, index) => {
+        const ids = new Set<string>(Array.isArray(issue.entry_ids) ? issue.entry_ids : []);
+        return <div key={index} className="grid gap-1 border-l-2 border-line pl-3">
+          <strong>{issue.kind === "source_changed" ? "Source change to verify" : "Unresolved disagreement"}</strong>
+          {[...ids].map((id, side) => {
+            const entry = entries.get(id);
+            if (!entry) return null;
+            const role = roles.get(entry.author);
+            return <div key={id}>
+              <p className="text-xs text-muted">{role ? `${role} (${entry.author.slice(0, 8)})` : entry.author.slice(0, 8)}
+                {entry.title && ` · ${entry.title}`}</p>
+              <p>{Array.isArray(issue.statements) ? text(issue.statements[side]) ?? entry.hypothesis : entry.hypothesis}</p>
+            </div>;
+          })}
+        </div>;
+      })}
+    </>}
+  </section>;
 }
 
 function EvidenceReview({ study, path }: Pick<WorkPanelProps, "study" | "path">) {
@@ -175,7 +222,7 @@ export function ResearchOutputs({ study, run, recordId, path, children, reportAv
   const outputStages: Stage[] = [
     { title: "Generate", icon: Code2,
       state: retained.size ? `${retained.size} workspace ${retained.size === 1 ? "version" : "versions"}` : "No workspace retained",
-      detail: retained.size ? "Inspect the retained source. Generated code is not proof of execution." : "A workspace appears here only after its version is saved.",
+      detail: retained.size ? "Select a saved version to inspect its code." : "Saved workspace versions will appear here.",
       tone: retained.size ? "ready" : "quiet" },
     { title: "Measure", icon: FlaskConical,
       state: measured.size ? `${measured.size} independently measured` : interrupted ? interruption : evaluating ? "Scoring in progress"
@@ -183,19 +230,18 @@ export function ResearchOutputs({ study, run, recordId, path, children, reportAv
       detail: interrupted ? interruption + ". The latest round has no verified score."
          : measured.size && inProgress ? "The current round is still in progress."
         : measured.size && unverified ? "The latest round has no verified score."
-        : "A result counts only when it is bound to an exact version and verified receipts.",
+        : "Scores require a verified result for this exact version.",
       tone: inProgress ? "active" : measured.size ? "ready" : unverified ? "attention" : "quiet" },
     { title: "Report", icon: ClipboardCheck,
       state: reportAvailable ? "Investigation report ready" : "No investigation report ready",
-      detail: "Experiment results and stopping decisions belong to the Experiments tab.",
+      detail: "Open Experiments for scores and stopping decisions.",
       tone: reportAvailable ? "ready" : "quiet" },
   ];
   return <div className="grid min-w-0 gap-3">
     <section className="studio-panel studio-content" aria-label="Output evidence summary">
-      <p className="studio-kicker">Research notebook · Outputs</p>
       <h2 className="studio-heading">Outputs and verification</h2>
-      <p className="text-sm text-muted">Retained source, independent measurements, and the investigation report are separate records.</p>
       <WorkLedger stages={outputStages} label="Output verification stages" />
+      <SharedFindings study={study} />
       <EvidenceReview study={study} path={path} />
       {retained.size > 0 && <section aria-label="Retained workspace versions" className="grid min-w-0 gap-2">
         <h3 className="studio-kicker">Retained workspace versions</h3>
@@ -207,7 +253,10 @@ export function ResearchOutputs({ study, run, recordId, path, children, reportAv
                 className="inline-flex min-h-6 items-center text-sm font-semibold underline underline-offset-2">
                 {title}<span className="sr-only"> · version {digest.slice(0, 12)}</span>
               </Link> : <p className="text-sm font-semibold">{title}</p>}
-              <p className="text-xs text-muted">SHA-256 <code>{digest.slice(0, 12)}</code></p>
+              <details className="text-xs text-muted">
+                <summary className="cursor-pointer">Version {digest.slice(0, 12)}</summary>
+                <p className="mt-1">SHA-256 <code className="break-all">{digest}</code></p>
+              </details>
             </div>
             <p className="text-xs text-muted sm:text-right">{measured.has(digest) ? "Independent score recorded" : "No verified score for this version"}</p>
           </li>)}

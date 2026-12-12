@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { ArrowRight, BookOpen, ChevronDown, FlaskConical, FolderGit2, History, SlidersHorizontal } from "lucide-react";
+import { ResearchIntro } from "./ResearchIntro";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useArtifacts, useDatasets, useMe, useProject } from "../../api/queries";
 import { useSession } from "../../api/session";
@@ -154,9 +156,9 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
   }
 
   return (
-    <div className="mx-auto grid w-full min-w-0 max-w-4xl gap-5">
-      <section className="research-hero grid gap-4 rounded-xl border border-line p-5 sm:p-8">
-        <h1 className="workspace-title">Prepare your research</h1>
+    <div className="research-setup mx-auto grid w-full min-w-0 max-w-4xl gap-5">
+      <ResearchIntro title="Prepare your research" stage={!objective.trim() ? 0 : currentReview && !interpretationNeeded ? 2 : 1} />
+      <section className="surface-card research-hero grid gap-4 p-5 sm:p-7">
         {!writeable ? (
           <Notice tone="warning">You need an active project and write access to prepare a research plan.</Notice>
         ) : (
@@ -197,10 +199,13 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
               prior_plan_id: priorPlan || undefined, work_limits: effectiveLimits && effectiveDomain === "rag_retrieval"
                 ? { ...effectiveLimits, max_stages: Math.min(effectiveLimits.max_stages, 3) } : effectiveLimits });
           }}>
+            <div className="objective-editor">
             <Field label="Research objective" htmlFor="research-objective">
-              <Textarea id="research-objective" placeholder="Describe the outcome and behavior to preserve" rows={4}
+              <Textarea id="research-objective" placeholder="What do you want to investigate or build? Include how you’ll measure success." rows={4}
                 maxLength={1000} required value={objective} disabled={busy} onChange={event => setObjective(event.target.value)} />
             </Field>
+            <span className="tnum text-xs text-muted">{objective.length} / 1,000</span>
+            </div>
             <ObjectivePreview key={previewKey} scope={scope} input={previewInput} disabled={busy || invalidReferences}
               onUnavailable={setInterpretationUnavailable}
               available={previewAvailable} checking={capabilities.isPending}
@@ -209,8 +214,8 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
                 const { receipt, ...interpretation } = value;
                 if (receipt) setReviewed({ key, receipt, value: { interpretation, clarification_answers } });
               }} />
-            <details className="border-t border-line pt-3">
-              <summary className="cursor-pointer text-sm font-medium">Method and experiment settings (optional)</summary>
+            <details className="research-options">
+              <summary><SlidersHorizontal aria-hidden size={17} />Method and experiment settings (optional)<ChevronDown aria-hidden size={16} /></summary>
               <div className="mt-3 grid gap-4">
                 <label className="flex items-start gap-2 text-sm">
                   <input type="checkbox" checked={experimentRequired || independentMode} disabled={busy || independentMode}
@@ -311,12 +316,12 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
                 </p>}
               </div>
             </details>
-            {!independentMode && (domain === "auto" || domain === "repository") && <details>
-              <summary className="cursor-pointer text-sm font-medium">Attach an existing repository (optional)</summary>
+            {!independentMode && (domain === "auto" || domain === "repository") && <details className="research-options">
+              <summary><FolderGit2 aria-hidden size={17} />Attach an existing repository (optional)<ChevronDown aria-hidden size={16} /></summary>
               <RepositoryAttachment attachment={attachment} id="research-source" disabled={busy} />
             </details>}
-            <details className="border-t border-line pt-3" onToggle={event => setShowSettings(event.currentTarget.open)}>
-              <summary className="cursor-pointer text-sm font-medium">References, constraints and work limits</summary>
+            <details className="research-options" onToggle={event => setShowSettings(event.currentTarget.open)}>
+              <summary><BookOpen aria-hidden size={17} />References, constraints and work limits<ChevronDown aria-hidden size={16} /></summary>
               <div className="mt-3 grid gap-3">
                 {!pythonEvaluation && <Field label="Reference or URL" htmlFor="research-reference"
                   error={invalidReferences ? "Enter up to three references, each at most 1,000 characters." : undefined}
@@ -361,16 +366,19 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
                 </Field>}
               </div>
             </details>
+            <div className="research-submit">
             {interpretationNeeded && <p role="status" className="text-sm text-muted">
-              {capabilities.isPending ? "Checking planner availability." : "Interpret the current objective and answer any essential questions."}
+              {!capabilities.isPending && "Interpret the current objective and answer any essential questions."}
             </p>}
             <div><Button type="submit" variant="primary" disabled={!objective.trim() || busy || invalidReferences || interpretationNeeded || restrictedContractUnavailable || pythonUnavailable || referenceUnavailable ||
               Boolean(!independentMode && (domain === "repository" || domain === "auto") && archive && !snapshot)}>
               {save.isPending ? "Saving…" : interpretationNeeded || currentReview ? "Review research plan" : "Save objective as pending"}
+              <ArrowRight size={16} aria-hidden />
             </Button></div>
+            </div>
             {save.error && <ProblemNotice error={save.error} />}
-            {!independentMode && fixtures.length > 0 && <details className="border-t border-line pt-3">
-              <summary className="cursor-pointer text-sm font-medium">Try a registered experiment</summary>
+            {!independentMode && fixtures.length > 0 && <details className="research-options">
+              <summary><FlaskConical aria-hidden size={17} />Try a registered experiment<ChevronDown aria-hidden size={16} /></summary>
               <div className="mt-2 flex flex-wrap gap-2">{fixtures.map(fixture =>
                 <Button key={fixture.id} disabled={busy} onClick={() => save.mutate({
                   objective: fixture.objective, domain: fixture.domain ?? "repository", snapshot_id: null, fixture: fixture.id,
@@ -381,8 +389,8 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
         )}
       </section>
       {!planId && (
-        <section aria-labelledby="research-history" className="grid gap-3 rounded-xl border border-line bg-panel p-5">
-          <h2 id="research-history" className="font-semibold">Research plans</h2>
+        <section aria-labelledby="research-history" className="surface-card grid min-w-0 gap-3 p-5 sm:px-7">
+          <h2 id="research-history" className="flex items-center gap-2 text-base font-semibold"><History size={18} aria-hidden className="text-brand" />Research plans</h2>
           <ResearchPlanList scope={scope} />
         </section>
       )}
@@ -426,8 +434,9 @@ function PendingObjective({ scope, plan, available, checking, metered, writeable
     },
   });
   const editable = writeable && !plan.superseded_by_id;
-  return <section className="research-hero mx-auto grid w-full max-w-4xl gap-4 rounded-xl border border-line p-5 sm:p-8">
-    <h1 className="workspace-title">Objective interpretation pending</h1>
+  return <div className="research-setup mx-auto grid w-full min-w-0 max-w-4xl gap-5">
+    <ResearchIntro title="Objective interpretation pending" stage={current && !current.value.interpretation.clarifying_questions.length ? 2 : 1} />
+    <section className="surface-card research-hero grid gap-4 p-5 sm:p-7">
     <p>{plan.objective}</p>
     {plan.constraints?.length ? <ul className="list-disc pl-5">{plan.constraints.map(value => <li key={value}>{value}</li>)}</ul> : null}
     {plan.superseded_by_id ? <a href={researchPath(scope, plan.superseded_by_id)}>Open revised plan</a>
@@ -449,5 +458,5 @@ function PendingObjective({ scope, plan, available, checking, metered, writeable
         </Button>
         {save.error && <ProblemNotice error={save.error} />}
       </>}
-  </section>;
+  </section></div>;
 }

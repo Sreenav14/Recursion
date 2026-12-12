@@ -8,7 +8,7 @@ export function ResearchRunHeader({ scope, label, title, objective, summary, hyp
   scope: ProjectScope; label: string; title?: string | null; objective: string; hypothesis?: string | null;
   summary?: string; headingRef?: Ref<HTMLHeadingElement>; actions?: ReactNode; children?: ReactNode; compact?: boolean;
 }) {
-  return <header className="studio-header grid min-w-0 gap-2">
+  return <header className="studio-header surface-card grid min-w-0 gap-3">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <p className="studio-kicker flex items-center gap-2"><FlaskConical size={14} aria-hidden />{label}</p>
       <div className="flex flex-wrap items-center gap-2">

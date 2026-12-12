@@ -1,4 +1,6 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { Archive, ArrowLeft, BookOpen, ChartNoAxesCombined, Database, FlaskConical, Folder, Orbit, Plus, Settings2 } from "lucide-react";
+import "./dashboard.css";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { refreshAfterMutation, useMe, useProject } from "../api/queries";
 import { useSession } from "../api/session";
@@ -13,20 +15,24 @@ import { Tabs } from "../components/ui/Tabs";
 import { Button, buttonClass } from "../components/ui/Button";
 import { Dialog } from "../components/ui/Dialog";
 import { Field, Input } from "../components/ui/Input";
-import { BenchmarksTab } from "./project/BenchmarksTab";
-import { CampaignsTab } from "./project/CampaignsTab";
+import { ResearchPlanList } from "./research/ResearchHistory";
+
+
 import { ReportsTab } from "./project/ReportsTab";
 import { SourcesTab } from "./project/SourcesTab";
 import { DurableKnowledgeTab } from "./project/DurableKnowledgeTab";
 
-type TabId = "knowledge" | "benchmarks" | "campaigns" | "reports";
+const BenchmarksTab = lazy(async () => ({ default: (await import("./project/BenchmarksTab")).BenchmarksTab }));
+const CampaignsTab = lazy(async () => ({ default: (await import("./project/CampaignsTab")).CampaignsTab }));
+
+type TabId = "research" | "knowledge" | "benchmarks" | "campaigns" | "reports";
 
 function projectTab(): TabId {
   const tab = new URLSearchParams(window.location.search).get("tab");
-  return tab === "knowledge" || tab === "benchmarks" || tab === "reports" ? tab : "campaigns";
+  return tab === "knowledge" || tab === "benchmarks" || tab === "reports" || tab === "campaigns" ? tab : "research";
 }
 /**
- * Project home (handoff §5): Knowledge / Benchmarks / Campaigns /
+ * Durable projects open on research. Other views include Knowledge / Benchmarks / Campaigns /
  * Reports. Knowledge is the project's source corpus (the API's sources
  * surface); Reports carries published campaign reports plus the
  * evidence-artifact registry.
@@ -75,12 +81,17 @@ export function ProjectScreen({ scope }: { scope: ProjectScope }) {
     );
   }
 
+  const active = !project.data.durable && tab === "research" ? "campaigns" : tab;
   return (
-    <div className="grid min-w-0 grid-cols-1 gap-6">
-      <header className="border-b border-line pb-5">
-        <Link to={`/w/${encodeURIComponent(scope.workspaceId)}`}
-          className="text-xs font-medium text-brand underline-offset-4 hover:underline">Back to workspace</Link>
-        <p className="mt-3 text-xs font-medium text-muted">Project overview</p>
+    <div className="mx-auto grid w-full min-w-0 max-w-6xl grid-cols-1 gap-5">
+      <Link to={`/w/${encodeURIComponent(scope.workspaceId)}`}
+        className="flex w-fit items-center gap-2 text-sm font-medium text-brand underline-offset-4 hover:underline">
+        <ArrowLeft size={15} aria-hidden />Back to workspace
+      </Link>
+      <header className="directory-banner surface-card flex-wrap">
+        <span className="icon-tile"><Folder size={23} aria-hidden /></span>
+        <div className="min-w-0 flex-1 basis-56">
+        <p className="eyebrow mb-1">Project overview</p>
         <div className="flex flex-wrap items-center gap-2.5">
           <h1 className="workspace-title">{project.data.name}</h1>
           <Chip tone={project.data.status === "active" ? "positive" : "neutral"}>
@@ -92,13 +103,14 @@ export function ProjectScreen({ scope }: { scope: ProjectScope }) {
             ? "This project is archived. Its research records and files are retained."
             : "Find this project's sources, campaigns, benchmarks and reports."}
         </p>
-        <div aria-label="Project actions" className="mt-3 flex flex-wrap gap-2">
+        </div>
+        <div aria-label="Project actions" className="flex flex-wrap gap-2">
           {project.data.durable && project.data.status === "active" && (role === "owner" || role === "developer") && (
-            <Link className={buttonClass("primary", "min-h-11")} to={researchPath(scope)}>New research</Link>
+            <Link className={buttonClass("primary", "min-h-11")} to={researchPath(scope)}><Plus size={17} aria-hidden />New research</Link>
           )}
           {role === "owner" && project.data.status === "active" && (
-            <Button variant="danger" className="min-h-11" disabled={update.isPending}
-              onClick={() => { update.reset(); setArchiving(true); }}>Archive project</Button>
+            <Button className="min-h-11" disabled={update.isPending}
+              onClick={() => { update.reset(); setArchiving(true); }}><Archive size={15} aria-hidden />Archive project</Button>
           )}
           {role === "owner" && project.data.status === "archived" && (
             <Button className="min-h-11" disabled={update.isPending}
@@ -107,17 +119,18 @@ export function ProjectScreen({ scope }: { scope: ProjectScope }) {
         </div>
         {role === "owner" && project.data.status === "archived" && update.error && <ProblemNotice error={update.error} />}
       </header>
-      <Tabs
+      <Tabs<TabId>
         tabs={[
-          { id: "knowledge", label: "Knowledge" },
-          { id: "benchmarks", label: "Benchmarks" },
-          { id: "campaigns", label: "Campaigns" },
-          { id: "reports", label: "Reports" },
+          ...(project.data.durable ? [{ id: "research" as const, label: "Research", icon: Orbit }] : []),
+          { id: "knowledge", label: "Knowledge", icon: BookOpen },
+          { id: "benchmarks", label: "Benchmarks", icon: Database },
+          { id: "campaigns", label: "Campaigns", icon: FlaskConical },
+          { id: "reports", label: "Reports", icon: ChartNoAxesCombined },
         ]}
-        active={tab}
+        active={active}
         onChange={(next) => {
           const search = new URLSearchParams(window.location.search);
-          if (next === "campaigns") search.delete("tab");
+          if (next === "research") search.delete("tab");
           else search.set("tab", next);
           navigate(window.location.pathname + (search.size ? `?${search}` : ""));
         }}
@@ -125,18 +138,42 @@ export function ProjectScreen({ scope }: { scope: ProjectScope }) {
         appearance="studio"
         manualActivation
       >
-        {tab === "knowledge" && (project.data.durable
+        {active === "research" && <div className="grid gap-5">
+          <div className="grid gap-3 sm:grid-cols-3">
+            {([
+              ["knowledge", BookOpen, "Project knowledge", "Add documents and search their contents.", "teal"],
+              ["benchmarks", Database, "Datasets", "Check the data used to test ideas.", ""],
+              ["reports", ChartNoAxesCombined, "Campaign reports", "Review published comparisons.", "coral"],
+            ] as const).map(([section, Icon, title, hint, color]) => (
+              <Link key={section} to={window.location.pathname + "?tab=" + section}
+                className="surface-card flex items-start gap-3 p-4 transition-colors hover:border-brand">
+                <span className={"icon-tile shrink-0 " + color}><Icon size={18} aria-hidden /></span>
+                <span><strong className="text-sm">{title}</strong>
+                  <span className="mt-1 block text-sm text-muted">{hint}</span></span>
+              </Link>
+            ))}
+          </div>
+          <section className="surface-card grid min-w-0 gap-3 p-5">
+            <h2 className="studio-heading">Research in this project</h2>
+            <ResearchPlanList scope={scope} />
+          </section>
+        </div>}
+        {active === "knowledge" && (project.data.durable
           ? <SourcesTab key={scope.projectId} scope={scope} archived={project.data.status === "archived"}
               semanticSearch={<DurableKnowledgeTab scope={scope} archived={project.data.status === "archived"} />} />
           : <SourcesTab scope={scope} archived={project.data.status === "archived"} />)}
-        {tab === "benchmarks" && <BenchmarksTab scope={scope} durable={project.data.durable} archived={project.data.status === "archived"} />}
-        {tab === "campaigns" && <CampaignsTab scope={scope} archived={project.data.status === "archived"} durable={project.data.durable} />}
-        {tab === "reports" && <ReportsTab scope={scope} durable={project.data.durable}
+        {active === "benchmarks" && <Suspense fallback={<SkeletonRows rows={3} />}>
+          <BenchmarksTab scope={scope} durable={project.data.durable} archived={project.data.status === "archived"} />
+        </Suspense>}
+        {active === "campaigns" && <Suspense fallback={<SkeletonRows rows={3} />}>
+          <CampaignsTab scope={scope} archived={project.data.status === "archived"} durable={project.data.durable} />
+        </Suspense>}
+        {active === "reports" && <ReportsTab scope={scope} durable={project.data.durable}
           archived={project.data.status === "archived"} />}
       </Tabs>
       {(project.data.durable || (project.data.status === "active" && (role === "owner" || role === "developer"))) && (
         <section aria-label="Project management" className="studio-panel grid gap-4 p-4 sm:p-5">
-          <h2 className="studio-heading">Project management</h2>
+          <h2 className="studio-heading flex items-center gap-2"><Settings2 size={18} aria-hidden className="text-brand" />Project management</h2>
           {project.data.durable && <details className="text-sm">
             <summary className="w-fit cursor-pointer font-medium">Campaign and indexing workers</summary>
             <p className="mt-1 text-muted">Objective research and experiment readiness are shown on the research plan.</p>

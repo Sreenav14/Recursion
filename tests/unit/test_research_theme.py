@@ -15,7 +15,7 @@ def luminance(hex_color):
 class TestResearchTheme(unittest.TestCase):
     def test_text_and_control_contrast(self):
         css = (Path(__file__).resolve().parents[2] / "apps/web/src/index.css").read_text(encoding="utf-8")
-        for selector in (":root", '[data-theme="light"]'):
+        for selector in ('[data-theme="dark"]', '[data-theme="light"]'):
             theme = css.split(f"{selector} {{", 1)[1].split("}", 1)[0]
             colors = dict(re.findall(r"--([\w-]+): #([\da-f]{3,6});", theme))
             for foreground, background, minimum in (

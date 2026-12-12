@@ -49,7 +49,7 @@ export function Dialog({ open, title, onClose, onAfterClose, children, footer, w
         startedOnBackdrop.current = false;
         if (backdropClick) onClose();
       }}
-      className={`max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-lg border border-line bg-panel p-0 text-ink shadow-overlay backdrop:bg-black/60 ${wide ? "w-[min(840px,94vw)]" : "w-[min(480px,92vw)]"}`}
+      className={`max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-2xl border border-line bg-panel p-0 text-ink shadow-overlay backdrop:bg-black/45 backdrop:backdrop-blur-sm ${wide ? "w-[min(840px,94vw)]" : "w-[min(480px,92vw)]"}`}
     >
       <div className="flex items-center justify-between gap-3 border-b border-line px-5 py-3.5">
         <h2 className="min-w-0 break-words text-[15px] font-semibold">{title}</h2>

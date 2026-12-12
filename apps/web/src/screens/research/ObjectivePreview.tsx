@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Sparkles } from "lucide-react";
 import { useMutation } from "@tanstack/react-query";
 import { useSession } from "../../api/session";
 import { Button } from "../../components/ui/Button";
@@ -73,9 +74,9 @@ export function ObjectivePreview({ scope, input, available, checking, metered, d
     requestInterpretation({ ...input, clarification_answers: [...priorAnswers, ...submitted] });
   };
 
-  return <div className="grid gap-2">
-    {!preview && <Button type="button" className="w-fit" disabled={!canSend}
-      onClick={() => requestInterpretation(input)}>Interpret objective</Button>}
+  return <div className="research-preview grid min-w-0 gap-2">
+    {!preview && <Button type="button" variant={available ? "primary" : "default"} className="w-fit" disabled={!canSend}
+      onClick={() => requestInterpretation(input)}><Sparkles size={16} aria-hidden />Interpret objective</Button>}
     <p className="text-sm text-muted">{available
       ? metered ? "Luna is metered. You can approve one interpretation before sending the objective."
         : "Sends this draft, your answers, supplied references, and scoped attachment metadata to the no-cost planner. It does not send attachment contents or start research."

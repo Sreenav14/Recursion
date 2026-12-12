@@ -1,4 +1,4 @@
-import { type KeyboardEvent, type ReactNode, useId, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
 import type { LucideIcon } from "lucide-react";
 
 interface TabsProps<T extends string> {
@@ -13,6 +13,15 @@ interface TabsProps<T extends string> {
 
 export function Tabs<T extends string>({ tabs, active, onChange, children, label = "Sections", appearance, manualActivation = false }: TabsProps<T>) {
   const id = useId();
+  const panel = useRef<HTMLDivElement>(null);
+  const previous = useRef(active);
+  useEffect(() => {
+    // In-panel navigation can unmount the focused link. Leave tab keys and dialogs alone.
+    if (manualActivation && previous.current !== active && document.activeElement === document.body) {
+      panel.current?.focus({ preventScroll: true });
+    }
+    previous.current = active;
+  }, [active, manualActivation]);
   const [focused, setFocused] = useState<T>();
   const onKey = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     let next = index;
@@ -57,7 +66,7 @@ export function Tabs<T extends string>({ tabs, active, onChange, children, label
           </button>
         ))}
       </div>
-      <div role="tabpanel" id={`${id}-panel`} aria-labelledby={`${id}-tab-${active}`} tabIndex={0} className="min-w-0 pt-5">
+      <div ref={panel} role="tabpanel" id={`${id}-panel`} aria-labelledby={`${id}-tab-${active}`} tabIndex={0} className="min-w-0 pt-5">
         {children}
       </div>
     </div>

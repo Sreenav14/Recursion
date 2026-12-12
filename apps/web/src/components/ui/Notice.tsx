@@ -5,10 +5,10 @@ import { ApiError } from "../../lib/problem";
 type Tone = "info" | "warning" | "failure" | "positive";
 
 const STYLES: Record<Tone, { classes: string; Icon: typeof Info }> = {
-  info: { classes: "border-info/50 text-info", Icon: Info },
-  warning: { classes: "border-warning/50 text-warning", Icon: AlertTriangle },
-  failure: { classes: "border-failure/50 text-failure", Icon: XCircle },
-  positive: { classes: "border-positive/50 text-positive", Icon: CheckCircle2 },
+  info: { classes: "text-info", Icon: Info },
+  warning: { classes: "text-warning", Icon: AlertTriangle },
+  failure: { classes: "text-failure", Icon: XCircle },
+  positive: { classes: "text-positive", Icon: CheckCircle2 },
 };
 
 export function Notice({ tone, children }: { tone: Tone; children: ReactNode }) {
@@ -16,7 +16,7 @@ export function Notice({ tone, children }: { tone: Tone; children: ReactNode }) 
   return (
     <div
       role={tone === "failure" ? "alert" : "status"}
-      className={`flex items-start gap-2.5 rounded-md border bg-panel px-3.5 py-3 text-sm ${classes}`}
+      className={`flex items-start gap-2.5 rounded-xl border ui-notice px-3.5 py-3 text-sm ${classes}`}
     >
       <Icon size={16} className="mt-0.5 flex-none" aria-hidden />
       <div className="min-w-0 text-ink">{children}</div>

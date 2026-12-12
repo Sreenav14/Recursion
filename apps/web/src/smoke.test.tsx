@@ -1,9 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { type ReactNode, StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import { SessionProvider } from "./api/session";
+import { AppShell } from "./components/AppShell";
 import { Login } from "./screens/Login";
 import { Sample } from "./screens/Sample";
 
@@ -38,6 +39,31 @@ describe("smoke renders", () => {
     expect(screen.getByText("Budget commitment")).toBeTruthy();
     expect(screen.getByText(/cap \$5\.00/)).toBeTruthy();
     expect(screen.getByText(/\$1\.84/)).toBeTruthy();
+  });
+
+  it("keeps history and sign out accessible from home and settings inside the drawer", () => {
+    window.history.replaceState(null, "", "/");
+    const { container } = wrap(<AppShell><h1>Research home</h1></AppShell>);
+    const header = within(screen.getByRole("banner"));
+    const history = header.getByRole("link", { name: "Research history" });
+    expect(history).toBeVisible();
+    expect(history).toHaveAttribute("href", "/history");
+    expect(header.getByRole("button", { name: "Sign out" })).toBeEnabled();
+
+    // jsdom does not implement the native modal methods.
+    const dialog = container.querySelector<HTMLDialogElement>('dialog[aria-label="Navigation"]')!;
+    dialog.showModal = () => { dialog.open = true; };
+    dialog.close = () => { dialog.open = false; };
+    const trigger = header.getByRole("button", { name: "Open navigation" });
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    const drawer = within(screen.getByRole("dialog", { name: "Navigation" }));
+    expect(drawer.getByRole("link", { name: "Settings" })).toHaveAttribute("href", "/settings");
+    expect(drawer.getByRole("link", { name: "Research history" })).toHaveAttribute("href", "/history");
+    expect(drawer.getByRole("button", { name: "Sign out" })).toBeEnabled();
+    fireEvent.click(drawer.getByRole("button", { name: "Close dialog" }));
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(header.getByRole("button", { name: "Sign out" })).toBeVisible();
   });
 
   it("auto-authenticates in React StrictMode when dev local session is enabled", async () => {

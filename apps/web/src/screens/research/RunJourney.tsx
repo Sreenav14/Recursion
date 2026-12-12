@@ -172,14 +172,23 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
   if (rounds.length) metrics.push({ label: "Iterations with a verified score", value: verifiedRounds + " / " + rounds.length });
   if (run?.model_steps?.length) metrics.push({ label: "Recorded model operations", value: run.model_steps.length });
   const comparison = experimentRequested ? latestVerifiedComparison(run) : undefined;
-  const summary = !run && modelBlocked
+  const finishedReview = !experimentRequested && !current && !failure && !interrupted && study.state === "done";
+  const evidence = run?.investigation.evidence;
+  const liveReview = evidence?.review_kind === "live_objective_study";
+  const ideas = records(evidence?.hypotheses).length;
+  const summary = finishedReview
+    ? liveReview ? ideas ? "Your team proposed " + ideas + (ideas === 1 ? " idea" : " ideas") + ". No experiment was run."
+      : "Open the findings to see what the team established and what remains uncertain."
+      : "The review checked the project's existing records."
+    : !run && modelBlocked
     ? "The current model route cannot start under the spending policy. Preparing the evaluation does not run code."
     : !run ? "This is a saved plan, not an execution."
       : verifiedStop ? "The latest experiment has a verified score and a recorded decision to stop."
         : experimentRequested ? "Planning, running code, and independently scoring it are separate steps."
         : "Reviewing criteria is not the same as measuring an experiment.";
   const focusStage = !interrupted ? current ?? failure : undefined;
-  const next = state === "paused" ? "Resume from the run controls when you're ready."
+  const next = finishedReview ? (liveReview ? "Check which ideas have supporting evidence." : "Review the saved findings before planning more work.")
+    : state === "paused" ? "Resume from the run controls when you're ready."
     : state === "cancelled" ? "Review the saved stages. No further work is scheduled."
       : focusStage?.view ? (current ? "Follow the stage that's active now." : "Inspect the blocked stage before requesting another run.")
         : comparison ? "Review the measured result and its receipts before drawing conclusions."
@@ -187,16 +196,19 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
             : !run && prep.state === "waiting" ? "Review the plan and its setup requirements."
               : prep.state === "active" ? "Check the evaluation review for its decision."
                 : "Check the recorded stages before treating the work as complete.";
-  return <section aria-labelledby={titleId} className="studio-panel studio-content grid min-w-0 gap-4">
+  return <section aria-labelledby={titleId} className="run-journey studio-panel studio-content grid min-w-0 gap-4">
     <header className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,17rem)] sm:items-start">
       <div className="min-w-0">
         <p className="studio-kicker">Run at a glance</p>
         <h2 id={titleId} className="break-words text-xl font-semibold">{title}</h2>
         <p className="mt-1 max-w-prose text-sm text-muted">{summary}</p>
       </div>
-      <div className="min-w-0 border-l-2 border-line pl-3">
+      <div className="research-next-step min-w-0">
         <p className="studio-kicker">Next step</p>
         <p className="mt-1 text-sm text-ink">{next}</p>
+        {finishedReview && <Link className="mt-2 inline-flex items-center gap-2 text-sm font-semibold" to={researchRecordPath(path, "findings")}>
+          Open findings <ArrowRight size={15} aria-hidden />
+        </Link>}
         {focusStage?.view && <Link to={researchRecordPath(path, focusStage.view)}
           className="inline-flex min-h-11 items-center gap-1 text-sm font-medium underline underline-offset-2">
           {(current ? "Follow " : "Inspect ") + focusStage.label.toLowerCase()}<ArrowRight size={13} aria-hidden="true" />
@@ -214,8 +226,10 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
         <div><dt className="text-xs text-muted">Candidate</dt><dd className="text-lg font-semibold tabular-nums">{comparison.candidate}</dd></div>
       </dl>
     </div>}
-    <div className="min-w-0">
-      <h3 className="studio-kicker pb-2">Stage journal</h3>
+    <details className="study-disclosure" open={finishedReview ? undefined : true}>
+      <summary>Progress · {steps.filter(step => step.state === "done").length} of {steps.length} stages complete</summary>
+    <div className="stage-rail">
+      <h3 className="studio-kicker">Stage journal</h3>
       <ol aria-label="Research stages" className="min-w-0 divide-y divide-line border-y border-line">
         {steps.map((step, index) => {
           const stageState = interrupted && step.state === "active" ? (state === "paused" ? "paused" : "stopped") : step.state;
@@ -242,5 +256,6 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
       {metrics.map(metric => <div key={metric.label}><dt className="text-xs text-muted">{metric.label}</dt>
         <dd className="text-lg font-semibold tabular-nums">{metric.value}</dd></div>)}
     </dl>}
+    </details>
   </section>;
 }

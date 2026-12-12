@@ -1,5 +1,6 @@
 import { useState, type Dispatch, type SetStateAction } from "react";
-import { ArrowRight, Box, ChevronRight } from "lucide-react";
+import { ArrowRight, Box, ChevronRight, CircleAlert, FlaskConical, RefreshCw } from "lucide-react";
+import { Chip } from "../../components/ui/Status";
 import { Button, buttonClass } from "../../components/ui/Button";
 import { Dialog } from "../../components/ui/Dialog";
 import { Input } from "../../components/ui/Input";
@@ -66,7 +67,7 @@ function ApproachesTable({ rows, path, selected, toggle }: {
     <table className="studio-table">
       <thead><tr>
         {selected && <th scope="col">Compare</th>}
-        <th scope="col">Approach</th><th scope="col">Evaluation</th><th scope="col">Correct cases</th><th scope="col">Δ baseline</th>
+        <th scope="col">Approach</th><th scope="col">Evaluation</th><th scope="col">Correct cases</th><th scope="col">Change vs. baseline</th>
       </tr></thead>
       <tbody>{rows.map(item => <tr key={item.id}>
         {selected && <td><input type="checkbox" aria-label={`Compare ${item.title}`} checked={selected.includes(item.id)}
@@ -88,7 +89,8 @@ function SplitReceipts({ selection }: { selection?: Receipt }) {
     return <div key={split} className="studio-inset">
       <h3 className="font-semibold capitalize">{split} cohort</h3>
       <p>Baseline {fraction(result.baseline, result.size)} · Candidate {fraction(result.candidate, result.size)} · {signedPoints(result.difference)}</p>
-      {result.cohort && <p className="break-all text-xs text-muted">Cohort SHA-256 {result.cohort}</p>}
+      {result.cohort && <details className="mt-2 text-xs text-muted"><summary className="cursor-pointer">Cohort fingerprint</summary>
+        <p className="break-all">SHA-256 {result.cohort}</p></details>}
     </div>;
   })}</>;
 }
@@ -103,6 +105,7 @@ export function ExperimentLaboratory({ study, execution, path, recordId, selecte
   const [comparing, setComparing] = useState(false);
   const [page, setPage] = useState(0);
   const selection = record(study?.experiment_selection);
+  const measuredCount = all.filter(item => item.measurement || item.independentlyScored).length;
   const visible = all.filter(item => {
     const measured = Boolean(item.measurement) || item.independentlyScored;
     return item.title.toLowerCase().includes(query.trim().toLowerCase()) &&
@@ -125,26 +128,33 @@ export function ExperimentLaboratory({ study, execution, path, recordId, selecte
     selection?.candidate_sha256 === inspected?.experiment?.candidate_sha256 &&
     Boolean(inspected?.measurement?.cohort) && inspected?.measurement?.cohort === selection?.cohort_sha256;
   return <section className="grid gap-4">
-    <div><h2 className="studio-heading">Experiment laboratory</h2>
-      <p className="text-sm text-muted">Inspect proposed approaches and compare recorded development results.</p></div>
+    <header className="flex flex-wrap items-center gap-3">
+      <span className="icon-tile"><FlaskConical size={19} aria-hidden /></span>
+      <div className="min-w-0 flex-1 basis-60">
+        <h2 className="studio-heading">Experiment laboratory</h2>
+        {all.length > 0 && <p className="text-sm text-muted">{all.length === 1 ? "Open the approach to inspect the evidence." :
+          "Open an approach to see its evidence, or select two to four to compare."}</p>}
+      </div>
+      {all.length > 0 && <Chip tone={measuredCount ? "positive" : "neutral"}>{measuredCount} of {all.length} measured</Chip>}
+    </header>
     {investigationBlocked && <section className="studio-panel studio-content" aria-label="Execution status">
-      <h3 className="font-semibold">Experiment execution blocked</h3>
-      <p className="text-sm text-muted">The investigation can propose experiments, but this run did not complete a verified experiment.</p>
+      <h3 className="flex items-center gap-2 font-semibold"><CircleAlert className="text-warning" size={18} aria-hidden />Experiment execution blocked</h3>
+      {!executionGaps.length && <p className="text-sm text-muted">Open the sandbox records to check what prevented execution.</p>}
       {executionGaps.length > 0 && <ul className="list-disc space-y-1 pl-5 text-sm">
         {executionGaps.map((gap, index) => <li key={index}>{gap}</li>)}
       </ul>}
       <Link className="text-sm text-brand underline" to={researchRecordPath(path, "sandboxes")}>Inspect sandbox records</Link>
     </section>}
-    {all.length === 0 ? <section aria-label="Candidate approaches" className="border-t border-line py-4">
+    {all.length === 0 ? <section aria-label="Candidate approaches" className="surface-card p-5">
       <h3 className="font-semibold">No candidate approaches recorded</h3>
-      <p className="mt-1 text-sm text-muted">Candidate proposals and the comparisons they support will appear here once recorded.</p>
+      <p className="mt-1 text-sm text-muted">When researchers propose an approach, you’ll see its hypothesis and test here.</p>
     </section> : <div className="studio-panel">
       <div className="studio-toolbar">
         <Input aria-label="Find approaches" placeholder="Find approaches…" value={query} onChange={event => { setQuery(event.target.value); setPage(0); }} />
         <select aria-label="Evaluation filter" className="studio-select" value={filter} onChange={event => { setFilter(event.target.value); setPage(0); }}>
           <option value="all">All approaches</option><option value="measured">Measured</option><option value="unmeasured">Unmeasured</option>
         </select>
-        <Button disabled={candidates.length < 2} onClick={() => setComparing(true)}>Compare{candidates.length ? ` (${candidates.length})` : ""}</Button>
+        <Button variant={candidates.length >= 2 ? "primary" : "default"} disabled={candidates.length < 2} onClick={() => setComparing(true)}>Compare{candidates.length ? ` (${candidates.length})` : ""}</Button>
         {candidates.length > 0 && <Button variant="ghost" onClick={() => setSelected([])}>Clear selection</Button>}
       </div>
       <ApproachesTable rows={visible.slice(currentPage * pageSize, (currentPage + 1) * pageSize)} path={path} selected={selected} toggle={id => setSelected(items =>
@@ -173,8 +183,11 @@ export function ExperimentLaboratory({ study, execution, path, recordId, selecte
           <p>Baseline {fraction(inspected.measurement.baseline, inspected.measurement.size)} · Candidate {fraction(inspected.measurement.candidate, inspected.measurement.size)} · {signedPoints(inspected.measurement.difference)}</p>
           <p className="text-xs text-muted">{inspected.measurement.relative === undefined ? "Relative change is undefined for a zero baseline." :
             `Relative change ${number.format(inspected.measurement.relative)}%`}</p>
-          {inspected.measurement.cohort && <p className="break-all text-xs text-muted">Cohort SHA-256 {inspected.measurement.cohort}</p>}
-          {text(inspected.experiment?.candidate_sha256) && <p className="break-all text-xs text-muted">Candidate SHA-256 {text(inspected.experiment?.candidate_sha256)}</p>}
+          {(inspected.measurement.cohort || text(inspected.experiment?.candidate_sha256)) && <details className="mt-2 text-xs text-muted">
+            <summary className="cursor-pointer">Measurement fingerprints</summary>
+            {inspected.measurement.cohort && <p className="break-all">Cohort SHA-256 {inspected.measurement.cohort}</p>}
+            {text(inspected.experiment?.candidate_sha256) && <p className="break-all">Candidate SHA-256 {text(inspected.experiment?.candidate_sha256)}</p>}
+          </details>}
         </div> : <p>{inspected.independentlyScored ? "See the experiment iteration history for the independent score." : "No measurement was recorded for this approach."}</p>}
         {isFinalist && <SplitReceipts selection={selection} />}
         <div className="flex flex-wrap gap-3">
@@ -283,24 +296,25 @@ export function SandboxRecords({ campaignPath, attempts = [], refresh, refreshin
 }) {
   return <section aria-label="Sandbox execution" className="studio-panel studio-content grid min-w-0 gap-4">
     <header className="flex min-w-0 flex-wrap items-start justify-between gap-3">
-      <div className="min-w-0">
-        <p className="studio-kicker">Research notebook · Sandboxes</p>
-        <h2 className="studio-heading">Sandbox execution</h2>
-        <p className="max-w-prose text-sm text-muted">Inspect recorded fixture attempts, execution receipts, and reported guest usage.</p>
+      <div className="flex min-w-0 items-center gap-3">
+        <span className="icon-tile teal"><Box size={19} aria-hidden /></span>
+        <div>
+          <h2 className="studio-heading">Sandbox execution</h2>
+          {attempts.length > 0 && <p className="max-w-prose text-sm text-muted">Open a test run to inspect its verification, resource use and logs.</p>}
+        </div>
       </div>
-      {refresh && <Button onClick={refresh} disabled={refreshing}>{refreshing ? "Refreshing." : "Refresh records"}</Button>}
+      {refresh && <Button onClick={refresh} disabled={refreshing}><RefreshCw size={15} aria-hidden />{refreshing ? "Refreshing…" : "Refresh records"}</Button>}
     </header>
     <div className="grid min-w-0 gap-2">
-      <div className="flex items-center gap-2"><Box size={18} className="shrink-0" aria-hidden />
-        <h3 className="text-sm font-semibold">{attempts.length ? "Trusted fixture attempts" : "No fixture sandbox attempts"}</h3></div>
-      {attempts.length ? <dl aria-label="Fixture execution counts" className="grid grid-cols-2 gap-3 border-y border-line py-3 sm:grid-cols-4">
+      <h3 className="text-sm font-semibold">{attempts.length ? "Trusted fixture attempts" : "No fixture sandbox attempts"}</h3>
+      {attempts.length ? <dl aria-label="Fixture execution counts" className="grid grid-cols-2 gap-2 py-2 sm:grid-cols-4">
         {([
           ["Recorded attempts", attempts.length],
           ["Queued or active", attempts.filter(item => ["queued", "running", "reconciling"].includes(item.status)).length],
           ["Execution completed", attempts.filter(item => item.status === "succeeded").length],
           ["Independently verified", attempts.filter(item => item.status === "succeeded" && item.receipt && item.independently_verified === true).length],
-        ] as const).map(([label, value]) => <div key={label} className="min-w-0">
-          <dt className="text-xs text-muted">{label}</dt><dd className="text-lg font-semibold tabular-nums">{value}</dd>
+        ] as const).map(([label, value]) => <div key={label} className="min-w-0 rounded-xl bg-raised p-3">
+          <dt className="text-xs text-muted">{label}</dt><dd className="mt-1 text-xl font-semibold tabular-nums">{value}</dd>
         </div>)}
       </dl> : <p className="text-sm text-muted">No fixture attempts are attached to this plan. Generated-code evaluations appear in Experiments once recorded.</p>}
       {campaignPath && <Link className="w-fit text-sm text-brand underline" to={campaignPath}>Inspect retrieval campaign attempts</Link>}
@@ -317,9 +331,12 @@ export function SandboxRecords({ campaignPath, attempts = [], refresh, refreshin
         return <li key={attempt.id} className="min-w-0">
           <details className="min-w-0">
             <summary className="min-h-10 cursor-pointer break-words py-2 text-sm font-medium">
-              <span>{sandboxStatuses[attempt.status]}</span>
+              <Chip tone={attempt.status === "succeeded" ? "positive" : attempt.status === "failed" ? "failure" :
+                attempt.status === "cancelled" ? "neutral" : "brand"}>{sandboxStatuses[attempt.status]}</Chip>
               <span className="ml-2 text-xs text-muted">
-                {receipt ? "Receipt recorded" : "Receipt not recorded"}
+                {receipt && attempt.status === "succeeded" ? (attempt.independently_verified == null ? "Verification pending" :
+                  attempt.independently_verified ? "Verification passed" : "Verification failed") :
+                  receipt ? "Receipt recorded" : "Receipt not recorded"}
                 {Number.isFinite(updated.getTime()) && <> · Updated <time dateTime={attempt.updated_at}>{updated.toLocaleString()}</time></>}
               </span>
             </summary>
@@ -327,8 +344,9 @@ export function SandboxRecords({ campaignPath, attempts = [], refresh, refreshin
               <p className="break-all text-xs text-muted">Attempt <code>{attempt.id}</code></p>
               {attempt.error_code && <p>{sandboxErrors[attempt.error_code]}</p>}
               {receipt && <>
-                <p>{attempt.independently_verified == null ? "Independent fixture verification pending" :
-                  attempt.independently_verified ? "Independent fixture verification passed" : "Independent fixture verification failed"}</p>
+                <p>{attempt.status !== "succeeded" ? "Execution did not complete successfully." :
+                  attempt.independently_verified == null ? "Independent fixture verification pending" :
+                    attempt.independently_verified ? "Independent fixture verification passed" : "Independent fixture verification failed"}</p>
                 <dl aria-label="Recorded guest usage" className="grid min-w-0 grid-cols-2 gap-3 border-y border-line py-2 sm:grid-cols-4">
                   <div><dt className="text-xs text-muted">Exit code</dt><dd className="font-semibold tabular-nums">{receipt.exit_code}</dd></div>
                   {measurements.map(([label, value, divisor, unit]) => <div key={label}>

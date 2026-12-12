@@ -11,7 +11,8 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
-  Repeat2,
+  ChevronRight,
+  PanelsTopLeft,
   Search,
   Settings,
   Sun,
@@ -26,6 +27,7 @@ import type { ProjectScope, WorkspaceRole } from "../lib/types";
 import { useResearchHistory } from "../screens/research/ResearchHistory";
 import { WorkspaceResearchSearch } from "../screens/research/WorkspaceResearchSearch";
 import { Button, buttonClass } from "./ui/Button";
+import { BrandMark } from "./ui/BrandMark";
 import { Dialog } from "./ui/Dialog";
 
 type Theme = "dark" | "light";
@@ -33,9 +35,9 @@ type Theme = "dark" | "light";
 function useTheme(): [Theme, () => void] {
   const [theme, setTheme] = useState<Theme>(() =>
     typeof localStorage !== "undefined" &&
-    localStorage.getItem("recursion-theme") === "light"
-      ? "light"
-      : "dark",
+    localStorage.getItem("recursion-theme") === "dark"
+      ? "dark"
+      : "light",
   );
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -49,7 +51,7 @@ function ProjectCrumb({ workspaceId, projectId }: { workspaceId: string; project
   const projectData = useProject({ workspaceId, projectId });
   return (
     <>
-      <span aria-hidden>/</span>
+      <ChevronRight size={15} aria-hidden className="shrink-0" />
       <Link to={`/w/${encodeURIComponent(workspaceId)}/p/${encodeURIComponent(projectId)}`} className="truncate hover:text-ink">
         {projectData.data?.name ?? "Project"}
       </Link>
@@ -92,13 +94,13 @@ function ProjectNavigation({ scope, planId, pathname, role }: { scope: ProjectSc
   const newPlan = researchPath(scope);
   return <div className="grid min-w-0 gap-3 border-t border-line pt-3">
     <nav aria-label="Project notebook" className="grid min-w-0 gap-1">
-      <p className="studio-kicker px-2">Project notebook</p>
+      <p className="eyebrow mb-1 px-3">Project notebook</p>
       <Link to={projectHome} aria-current={pathname.replace(/\/$/, "") === projectHome ? "page" : undefined}
-        className="flex min-h-9 items-center gap-2 rounded-md px-2 text-sm text-muted hover:bg-hover aria-[current=page]:bg-select aria-[current=page]:text-ink">
+        className="rail-link text-[13px]">
         <FolderOpen size={15} className="shrink-0" aria-hidden /> Project overview
       </Link>
       {canDraft && <Link to={newPlan} aria-current={pathname.replace(/\/$/, "") === newPlan ? "page" : undefined}
-        className="flex min-h-9 items-center gap-2 rounded-md px-2 text-sm text-muted hover:bg-hover aria-[current=page]:bg-select aria-[current=page]:text-ink">
+        className="rail-link text-[13px]">
         <Plus size={15} className="shrink-0" aria-hidden /> Draft in this project
       </Link>}
     </nav>
@@ -112,11 +114,11 @@ function RecentResearch({ scope, planId }: { scope: ProjectScope; planId?: strin
   const recent = firstPage.filter(plan => plan.id !== planId && !plan.superseded_by_id);
   const plans = (current ? [current, ...recent] : recent).slice(0, 4);
   return plans.length ? <nav aria-label="Recent research" className="grid min-w-0 gap-1">
-    <p className="px-2 text-xs font-medium text-subtle">Recent research</p>
+    <p className="eyebrow mb-1 px-3">Recent research</p>
     {plans.map(plan => {
       const title = plan.objective;
       return <Link to={researchPath(scope, plan.id)} key={plan.id} title={title} aria-current={plan.id === planId ? "page" : undefined}
-        className="flex min-h-9 min-w-0 items-center gap-2 rounded-md px-2 text-sm text-muted hover:bg-hover aria-[current=page]:bg-select aria-[current=page]:text-ink">
+        className="rail-link text-[13px]">
         <FlaskConical size={14} className="shrink-0 text-brand" aria-hidden /><span className="truncate">{title}</span>
         {plan.revision > 1 && <span className="ml-auto shrink-0 text-xs text-subtle" aria-label={`Revision ${plan.revision}`}>r{plan.revision}</span>}</Link>;
     })}
@@ -124,7 +126,7 @@ function RecentResearch({ scope, planId }: { scope: ProjectScope; planId?: strin
 }
 
 /**
- * App shell: 220px rail, 56px header, mobile drawer below 700px
+ * App shell with a responsive rail and mobile drawer below 700px
  * (handoff §4). Navigation carries scope IDs in the URL; the fixture
  * identity of the prototype is replaced by the session response.
  */
@@ -132,6 +134,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const { signOut } = useSession();
   const me = useMe();
   const pathname = usePathname();
+  const landing = pathname === "/";
   const [drawerOpen, setDrawerOpen] = useState(false);
   const focusObjectiveAfterDrawer = useRef(false);
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("recursion-rail") === "collapsed");
@@ -165,6 +168,10 @@ export function AppShell({ children }: { children: ReactNode }) {
     { to: "/journal", label: "Journal", icon: NotebookPen },
     { to: "/inbox", label: "Inbox", icon: Inbox },
   ];
+  const section = destinations.find(item => item.to === pathname)?.label ??
+    (pathname === "/settings" ? "Settings" : "Recursion");
+  const accountName = me.data?.display_name || me.data?.id || "Signed in";
+  const initials = accountName.trim().split(/\s+/).slice(0, 2).map(word => word[0]).join("").toUpperCase();
   const railBody = (narrow: boolean) => {
     const nav = (
       <nav aria-label="Workspace" className="grid gap-1">
@@ -172,21 +179,20 @@ export function AppShell({ children }: { children: ReactNode }) {
           const inSection = pathname === to || (to === "/projects" && pathname.startsWith("/w/"));
           return <Link key={to} to={to} title={narrow ? label : undefined} aria-label={label}
             aria-current={inSection ? (pathname === to ? "page" : "location") : undefined}
-            className={`flex min-h-10 items-center gap-2.5 rounded-md px-2.5 text-sm font-medium ${inSection
-              ? "bg-select text-ink" : "text-muted hover:bg-hover hover:text-ink"}`}>
-            <Icon size={16} className="shrink-0" aria-hidden /> {!narrow && label}
+            className="rail-link">
+            <Icon size={18} aria-hidden /> {!narrow && label}
           </Link>;
         })}
       </nav>
     );
 
     return (
-      <div className={`flex h-full min-h-0 flex-col gap-5 overflow-y-auto ${narrow ? "p-2" : "p-3"}`}>
-        <div className="flex items-center gap-2.5 px-1">
-          <span className="grid size-8 shrink-0 place-items-center text-brand" aria-hidden><Repeat2 size={22} /></span>
-          {!narrow && <span className="text-xl font-semibold tracking-tight">Recursion</span>}
+      <div className={`flex h-full min-h-0 flex-col gap-5 overflow-y-auto ${narrow ? "rail-mini px-2 py-4" : "p-4"}`}>
+        <div className="flex min-h-9 items-center gap-2.5 px-1">
+          <BrandMark className="size-9 shrink-0" />
+          {!narrow && <span className="text-[21px] font-bold tracking-[-0.045em]">Recursion</span>}
         </div>
-        {pathname === "/" ? <Button variant="primary" aria-label="New research" title={narrow ? "New research" : undefined}
+        {pathname === "/" ? <Button variant="primary" className="rail-new" aria-label="New research" title={narrow ? "New research" : undefined}
           onClick={() => {
             if (drawerOpen) {
               focusObjectiveAfterDrawer.current = true;
@@ -195,44 +201,41 @@ export function AppShell({ children }: { children: ReactNode }) {
               document.getElementById("home-objective")?.focus();
             }
           }}><Plus size={16} aria-hidden />{!narrow && "New research"}</Button> :
-          <Link to="/" aria-label="New research" title={narrow ? "New research" : undefined} className={buttonClass("primary", narrow ? "px-1" : "justify-start")}><Plus size={16} aria-hidden />{!narrow && "New research"}</Link>}
+          <Link to="/" aria-label="New research" title={narrow ? "New research" : undefined} className={buttonClass("primary", "rail-new")}><Plus size={16} aria-hidden />{!narrow && "New research"}</Link>}
         <div className="grid gap-1">
-          {!narrow && <p className="px-2 text-xs font-medium text-subtle">Workspace</p>}
+          {!narrow && <p className="eyebrow mb-1 px-3">Workspace</p>}
           {nav}
         </div>
         {!narrow && project?.workspaceId && project.projectId && <ProjectNavigation
           scope={{ workspaceId: project.workspaceId, projectId: project.projectId }} planId={research} pathname={pathname} role={me.data?.workspace_roles?.[project.workspaceId]} />}
-        <div className="mt-auto grid gap-1 border-t border-line pt-3">
+        <div className="mt-auto grid min-w-0 gap-1">
+          <Link to="/sample" aria-label="Sample" title={narrow ? "Sample" : undefined} className="rail-link">
+            <PanelsTopLeft size={18} aria-hidden />{!narrow && "Sample"}
+          </Link>
           <Link to="/settings" aria-label="Settings" title={narrow ? "Settings" : undefined}
-            className={buttonClass("ghost", "justify-start px-2.5")}><Settings size={16} aria-hidden />{!narrow && "Settings"}</Link>
-          {!narrow && <>
-          <div className="flex flex-wrap gap-x-3 px-1 text-xs text-muted">
-            <Link className="hover:underline" to="/sample">Sample</Link>
+            aria-current={pathname === "/settings" ? "page" : undefined} className="rail-link">
+            <Settings size={18} aria-hidden />{!narrow && "Settings"}
+          </Link>
+          <div className="mt-2 border-t border-line pt-3">
+            {!narrow && <div className="rail-profile grid min-w-0 items-center gap-x-2.5 px-1">
+              <span aria-hidden className="icon-tile teal row-span-2 rounded-full text-sm font-semibold">{initials}</span>
+              <p className="truncate text-[13px] font-semibold" title={me.data?.id}>{accountName}</p>
+              <button type="button" onClick={signOut} className="justify-self-start text-xs text-muted hover:text-brand hover:underline">Sign out</button>
+            </div>}
+            {narrow && <button type="button" onClick={signOut} className="rail-link w-full" aria-label="Sign out" title="Sign out">
+              <LogOut size={18} aria-hidden />
+            </button>}
           </div>
-          <p className="truncate px-1 text-xs text-muted" title={me.data?.id}>
-            {me.data?.display_name ?? me.data?.id ?? "Signed in"}
-          </p>
-          </>}
-          <Button variant="ghost" onClick={signOut} className="justify-start px-2.5" aria-label="Sign out" title={narrow ? "Sign out" : undefined}>
-            <LogOut size={15} aria-hidden /> {!narrow && "Sign out"}
-          </Button>
-          <Button variant="ghost" className="hidden justify-start px-2.5 min-[700px]:inline-flex" aria-label={narrow ? "Expand sidebar" : "Collapse sidebar"}
-            title={narrow ? "Expand sidebar" : undefined} onClick={() => {
-              setCollapsed(!narrow);
-              localStorage.setItem("recursion-rail", narrow ? "expanded" : "collapsed");
-            }}>
-            {narrow ? <PanelLeftOpen size={16} aria-hidden /> : <><PanelLeftClose size={16} aria-hidden /> Collapse sidebar</>}
-          </Button>
         </div>
       </div>
     );
   };
 
   return (
-    <div style={collapsed ? { "--railw": "56px" } as CSSProperties : undefined}
-      className="grid h-dvh grid-cols-1 overflow-hidden bg-bg text-ink min-[700px]:grid-cols-[var(--railw)_minmax(0,1fr)]">
+    <div data-landing={landing || undefined} style={collapsed ? { "--railw": "64px" } as CSSProperties : undefined}
+      className={`grid h-dvh grid-cols-1 overflow-hidden bg-bg text-ink ${landing ? "" : "min-[700px]:grid-cols-[var(--railw)_minmax(0,1fr)]"}`}>
       <a href="#main-content" className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:bg-panel focus:p-3">Skip to content</a>
-      <aside className="hidden min-h-0 border-r border-line bg-rail min-[700px]:block">{railBody(collapsed)}</aside>
+      {!landing && <aside className="hidden min-h-0 border-r border-line bg-rail min-[700px]:block">{railBody(collapsed)}</aside>}
 
       <Dialog open={drawerOpen} title="Navigation" onClose={() => setDrawerOpen(false)}
         onAfterClose={() => {
@@ -247,30 +250,52 @@ export function AppShell({ children }: { children: ReactNode }) {
         onClose={() => setSearchOpen(false)} />
 
       <div className="flex min-h-0 min-w-0 flex-col">
-        <header className="flex h-14 flex-none items-center gap-3 border-b border-line bg-rail px-4 sm:px-7">
+        <header className="flex h-16 flex-none items-center gap-2 border-b border-line bg-rail px-3 sm:gap-3 sm:px-6">
           <Button
             variant="ghost"
             aria-label={drawerOpen ? "Close navigation" : "Open navigation"}
             aria-expanded={drawerOpen}
             aria-haspopup="dialog"
-            className="min-h-9 px-2 min-[700px]:hidden"
+            className={landing ? "min-h-9 px-2" : "min-h-9 px-2 min-[700px]:hidden"}
             onClick={() => setDrawerOpen((open) => !open)}
           >
             {drawerOpen ? <X size={18} /> : <Menu size={18} />}
           </Button>
-          <ScopeBreadcrumb />
-          <div className="ml-auto flex items-center gap-1">
+          {landing ? <>
+            <Link to="/" aria-label="Home" className="flex items-center gap-2 text-lg font-semibold"><BrandMark className="size-8" />Recursion</Link>
+            <nav className="hidden min-[980px]:flex gap-7 mx-auto" aria-label="Workspace">
+              {destinations.slice(1).map(item => <Link key={item.to} to={item.to} className="hover:underline">{item.label}</Link>)}
+            </nav>
+          </> : <>
+          <Button variant="ghost" className="hidden shrink-0 px-2 min-[700px]:inline-flex"
+            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+            title={collapsed ? "Expand sidebar" : "Collapse sidebar"} onClick={() => {
+              setCollapsed(!collapsed);
+              localStorage.setItem("recursion-rail", collapsed ? "expanded" : "collapsed");
+            }}>
+            {collapsed ? <PanelLeftOpen size={18} aria-hidden /> : <PanelLeftClose size={18} aria-hidden />}
+          </Button>
+          <span aria-hidden className="hidden h-5 w-px shrink-0 bg-line min-[700px]:block" />
+          {searchWorkspaceId ? <ScopeBreadcrumb /> : <span className="truncate font-semibold">{section}</span>}</>}
+          <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-3">
             <Button variant="ghost" aria-label="Search research plans" title="Search research plans (Ctrl or Cmd + Shift + K)"
               aria-keyshortcuts="Control+Shift+K Meta+Shift+K"
-              className="min-h-9 px-2" onClick={() => setSearchOpen(true)}><Search size={17} aria-hidden /></Button>
+              className="shell-search" onClick={() => setSearchOpen(true)}>
+              <Search size={16} aria-hidden />
+              <span className="hidden min-[900px]:inline">Search research</span>
+              <kbd aria-hidden className="ml-auto hidden rounded border border-line bg-panel px-1.5 font-sans text-[11px] text-subtle min-[1050px]:inline">Ctrl Shift K</kbd>
+            </Button>
             <Button
               variant="ghost"
               aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
               className="min-h-9 px-2"
+              title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
               onClick={toggleTheme}
             >
               {theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}
             </Button>
+            {landing && !drawerOpen && <button type="button" onClick={signOut}
+              className="hidden rounded-full border border-current/30 px-4 py-2 text-sm sm:block">Sign out</button>}
           </div>
         </header>
         <main id="main-content" tabIndex={-1} className="min-h-0 min-w-0 flex-1 overflow-y-auto">

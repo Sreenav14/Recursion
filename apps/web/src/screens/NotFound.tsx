@@ -1,10 +1,10 @@
-import { useEffect, useRef } from "react";
+import { useLayoutEffect, useRef } from "react";
 import { buttonClass } from "../components/ui/Button";
 import { Link } from "../lib/router";
 
 export function NotFound() {
   const heading = useRef<HTMLHeadingElement>(null);
-  useEffect(() => { heading.current?.focus(); }, []);
+  useLayoutEffect(() => { heading.current?.focus(); }, []);
   return (
     <div className="mx-auto grid max-w-prose gap-4">
       <p className="text-xs font-medium text-muted">Navigation</p>

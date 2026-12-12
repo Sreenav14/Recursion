@@ -1,3 +1,4 @@
+import { AgentBrief } from "./AgentBrief";
 import { useEffect, useRef, useState } from "react";
 import { ResourceNeeds } from "./ObjectivePreview";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -28,10 +29,10 @@ import { RepositoryAttachment, useRepositoryAttachment } from "./RepositoryAttac
 import { ExperimentLaboratory, FixtureOutcome, ResearchOutcome, SandboxRecords, researchRecordPath, studyApproaches } from "./ResearchExperimentStudio";
 
 const tabs = [
-  { id: "activity", label: "Overview", icon: House }, { id: "experiments", label: "Experiments", icon: FlaskConical },
-  { id: "sandboxes", label: "Sandboxes", icon: Box }, { id: "resources", label: "Evidence", icon: Library },
-  { id: "agents", label: "Agents", icon: Network }, { id: "findings", label: "Findings", icon: LineChart },
-  { id: "code", label: "Outputs", icon: FileText },
+  { id: "activity", label: "Overview", icon: House }, { id: "agents", label: "Agents", icon: Network },
+  { id: "resources", label: "Evidence", icon: Library },
+  { id: "experiments", label: "Experiments", icon: FlaskConical }, { id: "sandboxes", label: "Sandboxes", icon: Box },
+  { id: "findings", label: "Findings", icon: LineChart }, { id: "code", label: "Outputs", icon: FileText },
 ] as const;
 type View = typeof tabs[number]["id"];
 const active = ["queued", "running", "reconciling"];
@@ -789,7 +790,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
     <ResearchRunHeader scope={scope} compact={Boolean(currentRun)}
       label={objectiveReview ? outcome : `${run.data ? "Research run" : "Plan review"} · ${domainLabel}`}
       title={text(modelPlan?.title) ?? plan.title} objective={plan.objective}
-      summary={text(modelPlan?.interpretation)} hypothesis={currentRun ? undefined : plan.hypothesis} headingRef={heading}
+      summary={currentRun ? undefined : text(modelPlan?.interpretation)} hypothesis={currentRun ? undefined : plan.hypothesis} headingRef={heading}
       actions={<>
         {currentRun && canRevise && !limits.length && <Button onClick={() => beginGuidance()}>{objectiveReview ? "Guide next run" : "Revise objective"}</Button>}
         {canDraftGuidance && <Button onClick={() => beginGuidance()}>Draft next-run guidance</Button>}
@@ -813,8 +814,10 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
         <p role="status">{(execution.reason_code === "object_evaluation_review_required" || execution.reason_code?.startsWith("object_review_")) ? "Independent approval required"
           : awaitingAdmission ? "Awaiting automatic admission" : experimentExecutionLabel(execution)}</p>
         {execution.reason && <p className="break-words">{execution.reason}</p>}
+        {(executionSha || execution.comparison_id) && <details><summary>Run identifiers</summary>
         {executionSha && <p className="break-all text-muted">Pinned workspace SHA-256: <code>{executionSha}</code></p>}
         {execution.comparison_id && <p className="break-all text-muted">Comparison: <code>{execution.comparison_id}</code></p>}
+        </details>}
         {mayStartExecution && <div>
           <p className="mb-2 text-muted">Start experimentation with the approved plan and pinned workspace. Existing investigation and report stay unchanged.</p>
           <Button variant="primary" disabled={startExecution.isPending || run.isError}
@@ -832,7 +835,9 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
         {startExecution.error && <ProblemNotice error={startExecution.error} />}
       </section>}
       {downloadObjective.error && <ProblemNotice error={downloadObjective.error} />}
-      {plan.objective_understanding && <section aria-label="Saved objective interpretation" className="grid gap-2 text-sm">
+      {plan.objective_understanding && <details className="study-disclosure" key={currentRun ? "run" : "plan"} open={!currentRun || undefined}>
+        <summary>Objective and success criteria</summary>
+        <section aria-label="Saved objective interpretation" className="grid gap-2 text-sm">
         <h2 className="font-semibold">Saved objective interpretation</h2>
         <p>{plan.objective_understanding.interpretation.intent}</p>
         <p>{plan.objective_understanding.interpretation.problem}</p>
@@ -857,11 +862,8 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           {plan.objective_understanding.clarification_answers.map(({ question, answer }) =>
             <p key={question}><strong>{question}</strong> {answer}</p>)}
         </details>
-      </section>}
+      </section></details>}
       {!currentRun && plan.methodology_rationale && <p className="text-sm text-muted">{plan.methodology_rationale}</p>}
-      {view === "activity" && objectiveReview && run.data !== undefined && !plan.superseded_by_id &&
-        <RunJourney run={run.data} review={pythonReview.data} setupDetail={setupDetail} path={planPath} modelBlocked={pythonEvaluation && !automaticConsentAvailable && automaticPythonModelAvailable === false}
-          experimentRequested={needsExperimentConsent || pythonEvaluation || Boolean(execution || run.data?.experiment_history || plan.restricted_contract)} />}
       {!currentRun && objectiveReview && <details>
         <summary className="cursor-pointer font-medium">Research plan</summary>
         {planContents}
@@ -887,7 +889,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
         <Link className="text-brand underline" to={researchPath(scope, plan.prior_evidence.plan_id)}>Prior evidence · {plan.prior_evidence.objective}</Link>
         <p className="break-all text-muted">Pinned receipt SHA-256 · <code>{plan.prior_evidence.receipt_sha256}</code></p>
       </div>}
-      {plan.work_limits && (!currentRun || view === "activity") && <p className="text-sm text-muted">
+      {plan.work_limits && (!currentRun || (view === "activity" && hasActiveLane)) && <p className="text-sm text-muted">
         Up to {plan.work_limits.max_stages} {plan.domain === "rag_retrieval" ? "development rounds" : "work stages"} in {plan.work_limits.max_elapsed_seconds / 60} minutes.
         {currentRun?.work_deadline && <> Deadline <time dateTime={currentRun.work_deadline}>{new Date(currentRun.work_deadline).toLocaleString()}</time>.</>}
       </p>}
@@ -1138,12 +1140,21 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
     </ResearchRunHeader>
     <Tabs tabs={currentTabs} active={view} label="Research workspace" appearance="studio" manualActivation
       onChange={next => navigate(researchRecordPath(planPath, next))}>
+      {view === "activity" && objectiveReview && run.data !== undefined && !plan.superseded_by_id &&
+        <RunJourney run={run.data} review={pythonReview.data} setupDetail={setupDetail} path={planPath} modelBlocked={pythonEvaluation && !automaticConsentAvailable && automaticPythonModelAvailable === false}
+          experimentRequested={needsExperimentConsent || pythonEvaluation || Boolean(execution || run.data?.experiment_history || plan.restricted_contract)} />}
       {view === "activity" && (run.data ? <div className="grid gap-4">
-        {objectiveReview && <ResearchOutcome study={study} path={planPath} state={outcome} nextAction={nextAction}
+        {objectiveReview && <AgentBrief study={study} run={run.data} path={planPath} />}
+        {objectiveReview && <details className="study-disclosure surface-card p-4" open={awaitingAdmission || independentlyMeasured || undefined}>
+          <summary>Outcome and measurement details</summary>
+          <ResearchOutcome study={study} path={planPath} state={outcome} nextAction={nextAction}
           independentMeasurement={independentlyMeasured} awaitingAdmission={awaitingAdmission}
-          researchOnly={plan.domain === "exploratory_research" && !plan.generate_workspace && !plan.decision_benchmark} />}
+          researchOnly={plan.domain === "exploratory_research" && !plan.generate_workspace && !plan.decision_benchmark} /></details>}
         {!objectiveReview && <FixtureOutcome confirmation={confirmation} metric={evidence?.metric} path={planPath} />}
-        {objectiveReview && <ObjectiveOverview run={run.data} study={study} />}
+        {objectiveReview && <details className="study-disclosure surface-card p-4" open={run.data.investigation.status === "failed" || (independentlyMeasured && texts(study?.resource_gaps).length > 0) || undefined}>
+          <summary>Research activity and source checks</summary>
+          <ObjectiveOverview run={run.data} study={study} />
+        </details>}
         {saving && <section className="grid gap-2 text-sm" aria-live="polite">
           <strong>Project knowledge</strong>
           {library.isError ? "Could not check registration." : library.data?.status === "ready"
@@ -1166,10 +1177,10 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
             </dl>
           </> : <p className="text-sm text-muted">No eligible evaluation proposal is recorded yet. This is not an executed experiment.</p>}
         </section>}
-        {objectiveReview && <section className={panel}>
-          <h2 className="font-semibold">Evaluation criteria review</h2>
+        {objectiveReview && <details className="study-disclosure surface-card p-4" open={run.data.investigation.status === "failed" || undefined}>
+          <summary>Evaluation criteria review</summary>
           <p className="text-sm text-muted">{run.data.experiment.status === "succeeded" ? "Criteria reviewed. This stage does not execute or independently score candidates." : "This stage checks whether the proposal defines an evaluation."}</p>
-        </section>}
+        </details>}
         {!objectiveReview && <div className="grid gap-4 md:grid-cols-2">
           <TimelineLane title={staticReview ? "Scope investigation" : "Investigation"} lane={run.data.investigation} />
           <TimelineLane title={objectiveReview ? "Evaluation criteria review" : staticReview ? "Dependency review" : run.data.confirmation_required ? "Development experiments" : "Experiment and evaluation"}
@@ -1185,11 +1196,14 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           <h2 className="font-semibold">Follow-up decisions</h2>
           <ol className="grid gap-2 py-2 text-sm">{records(study?.iteration_history).map((item, index) => <li key={index}>
             <p className="font-medium">{text(item.role)}</p><p>{text(item.reason)}</p>
-            <p className="break-all text-muted">Prior evidence SHA-256 · {text(item.prior_audit_sha256)}</p>
+            <details><summary>Evidence fingerprint</summary><code className="break-all">{text(item.prior_audit_sha256)}</code></details>
           </li>)}</ol>
         </section>}
         <details className={panel}>
           <summary className="cursor-pointer font-medium">Advanced diagnostics</summary>
+          {plan.work_limits && currentRun && !hasActiveLane && <p className="text-sm text-muted">
+            Run limits · {plan.work_limits.max_stages} stages in {plan.work_limits.max_elapsed_seconds / 60} minutes.
+          </p>}
           <p className="text-sm text-muted">{complete} of {expected} background stages completed.</p>
           {objectiveReview && <div className="my-3 grid gap-3 md:grid-cols-2">
             <TimelineLane title="Investigation" lane={run.data.investigation} />
@@ -1385,11 +1399,11 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           <p className="text-sm text-muted">{objectiveSources(study).length} source receipts · {records(study.citation_audit).flatMap(item => records(item.claims)).filter(claim => claim.quote_matched === true).length} quotations matched source text.</p>
           <Link className="text-sm text-brand underline" to={`${researchPath(scope, plan.id)}?view=resources`}>Inspect sources and citations</Link>
           <h3 className="studio-kicker border-t border-line pt-3">Unverified hypotheses and proposed experiments</h3>
-          {records(study.hypotheses).map((item, index) => <div key={index} className="border-t border-line pt-2 text-sm">
-            <p className="font-medium">{text(item.title)}</p><p>{text(item.hypothesis)}</p><p>Proposed test · {text(item.proposed_test)}</p>
+          {records(study.hypotheses).map((item, index) => <details key={index} className="study-disclosure rounded-xl bg-bg p-4 text-sm" open={index === 0 || undefined}>
+            <summary>{text(item.title)}</summary><p>{text(item.hypothesis)}</p><p>Proposed test · {text(item.proposed_test)}</p>
             <p className="text-muted">Priority {index + 1} · {count(item.matching_quotes) === undefined ? "Quotation count not recorded" : count(item.matching_quotes) + " matched quotations"} · {item.measurable ? "Candidate specified" : "Candidate needed"}</p>
             {texts(item.variant_titles).length > 0 && <p className="text-muted">Related proposals · {texts(item.variant_titles).join(", ")}</p>}
-          </div>)}
+          </details>)}
           {!records(study.hypotheses).length &&
           records(study.specialists).flatMap(specialist => records(specialist.approaches).map((approach, index) =>
             <details key={`${text(specialist.id)}-${index}`} className="border-t border-line pt-2">

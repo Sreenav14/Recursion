@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { Bot, FileCode2, Library, Workflow } from "lucide-react";
+import { Bot, ExternalLink, FileCode2, Library, Workflow } from "lucide-react";
 import { Input } from "../../components/ui/Input";
 import { Button } from "../../components/ui/Button";
 import { Link, navigate } from "../../lib/router";
@@ -233,42 +233,66 @@ export function ObjectiveAgents({ study, run, recordId, path }: {
     else setSelected(id);
   };
   const matching = people.filter(item => `${text(item.role) ?? ""} ${text(item.question) ?? ""}`.toLowerCase().includes(query.trim().toLowerCase()));
-  return <section className={`${panel} grid gap-3`}>
-    <div><h2 className="font-semibold">Agent workspace</h2><p className="text-sm text-muted">Select a specialist to inspect its assignment and outputs.</p></div>
+  const evidence = records(person?.evidence);
+  const proposals = records(person?.approaches);
+  const workspaces = records(study?.experimental_workspaces).filter(item => item.specialist_id === person?.id);
+  return <section className="surface-card grid gap-4 p-4 sm:p-5">
+    <header className="flex items-center gap-3">
+      <span className="icon-tile"><Bot size={19} aria-hidden /></span>
+      <h2 className="studio-heading">Agent workspace</h2>
+      <span className="ml-auto text-sm text-muted">{people.length} {people.length === 1 ? "specialist" : "specialists"}</span>
+    </header>
     {person ? <div className="grid min-w-0 gap-4 md:grid-cols-[minmax(12rem,1fr)_minmax(0,2fr)]">
-      <div className="grid content-start gap-1" aria-label="Research specialists">
+      <div className="grid min-w-0 content-start gap-2" aria-label="Research specialists">
         {(study?.proposal || run?.model_steps?.some(item => item.id === "plan")) && <p className="mb-2 flex items-center gap-2 text-sm text-muted"><Workflow size={16} aria-hidden /> Objective coordinator</p>}
         <Input aria-label="Find specialists" placeholder="Find specialists…" value={query} onChange={event => setQuery(event.target.value)} />
         {matching.length === 0 && <p className="text-sm text-muted">No specialists match.</p>}
         <RecordPage items={matching} label="Specialist" key={query}>{page => page.map(item => <button type="button" key={text(item.id)} aria-pressed={item.id === person.id}
-          onClick={() => select(item.id)} className={`flex min-w-0 items-start gap-2 rounded-md border border-line px-3 py-2 text-left text-sm aria-pressed:border-brand aria-pressed:bg-bg ${item.parent_id ? "ml-4 border-l-2" : ""}`}>
+          onClick={() => select(item.id)} className={`flex min-w-0 items-start gap-2 rounded-lg border border-transparent px-3 py-2 text-left text-sm hover:bg-hover aria-pressed:bg-select aria-pressed:text-brand ${item.parent_id ? "ml-4 border-l-2" : ""}`}>
           <Bot size={16} className="mt-0.5 shrink-0" aria-hidden />
           <span className="min-w-0 break-words"><strong>{text(item.role)}</strong><br />
             <span className="text-muted">{item.parent_id ? `Follow-up ${String(item.iteration ?? "")}` : `Specialist · ${text(item.id)?.slice(0, 8)}`}</span></span>
         </button>)}</RecordPage>
       </div>
-      <div className="grid min-w-0 content-start gap-3 border-t border-line pt-3 md:border-l md:border-t-0 md:pl-4 md:pt-0">
-        <div><h3 className="font-semibold">{text(person.role)}</h3><p className="text-sm text-muted">{agentState[text(person.status) ?? ""] ?? "Investigation recorded"} · {text(person.profile)}</p></div>
-        <p className="text-sm">{text(person.question)}</p>
-        {parent && <p className="text-sm">Follows <button type="button" className="text-brand underline" onClick={() => select(parent.id)}>{text(parent.role)} · {text(parent.id)?.slice(0, 8)}</button></p>}
-        {text(person.creation_reason) && <p className="text-sm text-muted">{text(person.creation_reason)}</p>}
-        <div><h4 className="text-sm font-semibold">Evidence used</h4>{records(person.evidence).length === 0 && <p className="text-sm text-muted">No evidence receipt for this assignment yet.</p>}
-          {records(person.evidence).map(source => <p key={text(source.id)} className="text-sm">
-            {path && text(source.id) ? <Link className="text-brand underline" to={`${path}?view=resources&record=${encodeURIComponent(String(source.id))}`}>{text(source.name)}</Link> : text(source.name)}
-            {source.url ? " · Public reference" : " · Project knowledge"}</p>)}</div>
-        <div><h4 className="text-sm font-semibold">Outputs</h4>{records(person.approaches).map((item, index) => <p key={index} className="text-sm">
-          {path ? <Link className="text-brand underline" to={`${path}?view=experiments&record=${encodeURIComponent(`${person.id}:${index + 1}`)}`}>{text(item.title)}</Link> : text(item.title)}
-          {" · proposed approach"}</p>)}
-          {records(study?.experimental_workspaces).filter(item => item.specialist_id === person.id).map(item => <p key={text(item.version_sha256)} className="text-sm">
-            {path && text(item.version_sha256) ? <Link className="text-brand underline"
-              to={`${path}?view=code&record=${encodeURIComponent(String(item.version_sha256))}`}>{text(item.title)}</Link> : text(item.title)}
-            {" · generated workspace"}</p>)}
-          {(["rejected", "skipped"].includes(text(person.status) ?? "") || text(person.error)) && <p className="text-sm text-muted">
-            {modelLimitMessages[text(person.failure_reason) ?? ""] ?? "This assignment did not publish an accepted result."}</p>}</div>
+      <div key={text(person.id)} className="grid min-w-0 content-start gap-4 border-t border-line pt-4 md:border-l md:border-t-0 md:pl-5 md:pt-0">
+        <div className="grid gap-1">
+          <h3 className="text-lg font-semibold tracking-tight">{text(person.role)}</h3>
+          <p className="text-xs text-muted">{agentState[text(person.status) ?? ""] ?? "Investigation recorded"}</p>
+          <p className="mt-1 max-w-prose text-sm leading-relaxed">{text(person.question)}</p>
+          {parent && <p className="text-sm">Follows <button type="button" className="text-brand underline" onClick={() => select(parent.id)}>{text(parent.role)}</button></p>}
+        </div>
+        {(["failed", "rejected", "skipped"].includes(text(person.status) ?? "") || text(person.error)) &&
+          <p className="rounded-lg bg-raised p-3 text-sm text-warning">
+            {modelLimitMessages[text(person.failure_reason) ?? ""] ?? "This assignment did not publish an accepted result."}</p>}
+        {proposals.length + workspaces.length > 0 && <div className="grid gap-2">
+          <h4 className="eyebrow">Outputs</h4>
+          {proposals.map((item, index) => <div key={index} className="grid gap-1 text-sm">
+            {path ? <Link className="w-fit font-medium text-brand hover:underline" to={`${path}?view=experiments&record=${encodeURIComponent(`${person.id}:${index + 1}`)}`}>{text(item.title)}</Link> : text(item.title)}
+            {text(item.hypothesis) && <p className="max-w-prose text-muted">{text(item.hypothesis)}</p>}
+          </div>)}
+          {workspaces.map(item => <p key={text(item.version_sha256)} className="flex items-center gap-2 text-sm">
+            <FileCode2 size={16} className="shrink-0 text-muted" aria-hidden />
+            {path && text(item.version_sha256) ? <Link className="font-medium text-brand hover:underline"
+              to={`${path}?view=code&record=${encodeURIComponent(String(item.version_sha256))}`}>{text(item.title) || "Generated workspace"}</Link> : text(item.title)}
+          </p>)}
+        </div>}
+        {evidence.length > 0 && <div className="grid gap-1">
+          <h4 className="eyebrow">Evidence used</h4>
+          {evidence.map(source => <p key={text(source.id)} className="text-sm">
+            {path && text(source.id) ? <Link className="text-brand underline underline-offset-2" to={`${path}?view=resources&record=${encodeURIComponent(String(source.id))}`}>{text(source.name) || "Inspect source"}</Link> : text(source.name)}
+          </p>)}
+        </div>}
         {Array.isArray(person.open_questions) && person.open_questions.some(item => typeof item === "string") &&
           <div><h4 className="text-sm font-semibold">Open questions</h4><ul className="list-disc pl-5 text-sm">
             {person.open_questions.filter((item): item is string => typeof item === "string").map((item, index) => <li key={index}>{item}</li>)}
           </ul></div>}
+        <details className="border-t border-line pt-3 text-xs text-muted">
+          <summary className="cursor-pointer py-1 font-medium">Assignment details</summary>
+          {text(person.creation_reason) && <p className="my-2 text-sm">{text(person.creation_reason)}</p>}
+          {text(person.profile) && <p>Profile � {text(person.profile)}</p>}
+          <p>Specialist ID � <code className="break-all">{text(person.id)}</code></p>
+          {!evidence.length && <p>No evidence receipt for this assignment yet.</p>}
+        </details>
       </div>
     </div> : <p className="text-sm text-muted">{recordId ? "This specialist is unavailable in the current research context." :
       "Specialists appear here as their assignments are admitted."}</p>}
@@ -365,14 +389,14 @@ export function ObjectiveEvidence({ study, recordId, path }: {
       {recordId && path && <Link className="inline-flex min-h-9 w-fit items-center text-sm text-brand underline"
         to={path + "?view=resources"}>All evidence</Link>}
     </header>
-    {!recordId && study && <dl aria-label="Evidence coverage" className="grid grid-cols-2 gap-x-3 gap-y-2 border-y border-line py-3 sm:grid-cols-4">
+    {!recordId && study && <dl aria-label="Evidence coverage" className="grid grid-cols-2 gap-3 rounded-xl bg-bg p-4 sm:grid-cols-4">
       {([
         ["Project sources", all.filter(source => !source.url).length],
         ["Public references", all.filter(source => Boolean(source.url)).length],
         ["Quotes matched", matched],
         ["Quotes not verified", claims.length - matched],
       ] as const).map(([label, value]) => <div key={label} className="min-w-0">
-        <dt className="text-xs text-muted">{label}</dt><dd className="text-lg font-semibold tabular-nums">{value}</dd>
+        <dt className="text-xs text-muted">{label}</dt><dd className="text-xl font-semibold tabular-nums">{value}</dd>
       </div>)}
     </dl>}
     <section aria-label="Recorded sources" className="grid min-w-0 gap-2">
@@ -380,7 +404,7 @@ export function ObjectiveEvidence({ study, recordId, path }: {
         <h3 className="text-sm font-semibold">Recorded sources</h3>
         {!recordId && all.length > 0 && <p className="text-xs text-muted">{sources.length} of {all.length} sources match</p>}
       </div>
-      {!recordId && all.length > 0 && <Input aria-label="Find sources" placeholder="Find sources." value={query} onChange={event => setQuery(event.target.value)} />}
+      {!recordId && all.length > 0 && <Input aria-label="Find sources" placeholder="Search sources" value={query} onChange={event => setQuery(event.target.value)} />}
       {!sources.length && <p className="text-sm text-muted">{all.length ? "No source receipt matches." : "No source receipt has been recorded for this run."}</p>}
       <RecordPage items={sources} label="Source" key={"sources:" + (recordId ?? "") + ":" + query}>{page => page.map(source =>
         <article key={text(source.id)} className="grid min-w-0 gap-1 border-t border-line py-3">
@@ -388,15 +412,18 @@ export function ObjectiveEvidence({ study, recordId, path }: {
             <h4 className="min-w-0 break-words text-sm font-medium">{text(source.name) || "Unnamed source"}</h4>
             <p className="text-xs text-muted">{source.url ? "Public reference" : "Project knowledge"}</p>
           </div>
-          {text(source.excerpt) && <p className="max-w-prose break-words text-sm">{text(source.excerpt)}</p>}
-          {text(source.url)?.startsWith("https://") && <a className="w-fit max-w-full break-all text-xs text-brand underline"
-            href={text(source.url)} target="_blank" rel="noreferrer">{text(source.url)}</a>}
+          {text(source.url)?.startsWith("https://") && <a className="inline-flex w-fit items-center gap-1 py-1 text-xs text-brand hover:underline"
+            href={text(source.url)} target="_blank" rel="noreferrer">Open source <ExternalLink size={13} aria-hidden /></a>}
+          {text(source.excerpt) && <details open={Boolean(recordId)} className="text-sm text-muted">
+            <summary className="cursor-pointer py-1 text-xs font-medium">Recorded excerpt</summary>
+            <p className="mt-1 max-w-prose break-words border-l-2 border-line pl-3 leading-relaxed">{text(source.excerpt)}</p>
+          </details>}
         </article>,
       )}</RecordPage>
     </section>
     <section aria-label="Citation checks" className="grid min-w-0 gap-2 border-t border-line pt-3">
       <h3 className="text-sm font-semibold">Citation checks</h3>
-      <p className="max-w-prose text-xs text-muted">A matched quotation shows that the text was found in a source. It does not prove the claim or score an experiment.</p>
+      <p className="max-w-prose text-xs text-muted">A quote match verifies wording only. Claims and experiment results need separate checks.</p>
       {!claims.length && <p className="text-sm text-muted">No citation checks were recorded{recordId ? " for this source" : ""}.</p>}
       <RecordPage items={claims} label="Citation" key={"claims:" + (recordId ?? "")}>{page => page.map((claim, index) =>
         <article key={index} className="grid min-w-0 gap-1 border-t border-line py-3">
@@ -404,7 +431,10 @@ export function ObjectiveEvidence({ study, recordId, path }: {
             {claim.quote_matched === true ? "Quote matched" : "Quote unverified"}
           </p>
           {text(claim.claim) && <p className="max-w-prose break-words text-sm">{text(claim.claim)}</p>}
-          {text(claim.quote) && <blockquote className="max-w-prose break-words border-l-2 border-line pl-3 text-xs text-muted">{text(claim.quote)}</blockquote>}
+          {text(claim.quote) && <details open={Boolean(recordId)} className="text-xs text-muted">
+            <summary className="cursor-pointer py-1 font-medium">Check quotation</summary>
+            <blockquote className="my-1 max-w-prose break-words border-l-2 border-line pl-3 text-sm">{text(claim.quote)}</blockquote>
+          </details>}
           {!recordId && path && sourceTitle.has(claim.evidence_id) && <Link className="w-fit max-w-full break-words text-xs text-brand underline"
             to={path + "?view=resources&record=" + encodeURIComponent(String(claim.evidence_id))}>
             {"Inspect source: " + sourceTitle.get(claim.evidence_id)}

@@ -1,4 +1,7 @@
 import { useRef, useState } from "react";
+import { ArrowRight, FlaskConical, KeyRound } from "lucide-react";
+import { DiscoveryArt } from "./DiscoveryArt";
+import "./dashboard.css";
 import { useHealth } from "../api/queries";
 import { useSession } from "../api/session";
 import { Button } from "../components/ui/Button";
@@ -59,15 +62,21 @@ export function Login() {
   };
 
   return (
-    <main className="mx-auto grid min-h-dvh w-full max-w-xl content-center gap-6 px-4 py-10">
-      <header className="border-b border-line pb-5">
-        <p className="text-xs font-medium text-muted">Local workspace</p>
-        <h1 className="workspace-title">Recursion</h1>
-        <p className="mt-1 text-muted">
+    <main className="mx-auto grid min-h-dvh w-full max-w-5xl grid-cols-1 content-center px-4 py-10">
+      <div className="sign-in-panel surface-card">
+      <header className="sign-in-art">
+        <p className="eyebrow">Local workspace</p>
+        <h1 className="text-4xl font-bold tracking-tight">Recursion</h1>
+        <p className="max-w-sm text-muted">
           Plan research, review evidence, and compare experiments in your workspace.
         </p>
+        <DiscoveryArt />
       </header>
-
+      <section className="grid min-w-0 content-center gap-5 p-5 sm:p-10">
+      <div className="flex items-center gap-3">
+        <span className="icon-tile"><KeyRound size={19} aria-hidden /></span>
+        <h2 className="text-xl font-semibold tracking-tight">Access your workspace</h2>
+      </div>
       {health.data === false || health.isError ? (
         <Notice tone="warning">
           <p className="font-medium">The local API is not ready</p>
@@ -95,7 +104,7 @@ export function Login() {
         <Field
           label="Development bearer token"
           htmlFor="token"
-          hint="Held in memory only — never stored in the browser. A reload signs you out."
+          hint="Held in memory only. Reloading this page signs you out."
         >
           <Input
             id="token"
@@ -108,21 +117,22 @@ export function Login() {
             readOnly={busy}
             autoComplete="off"
             spellCheck={false}
-            className="font-mono text-xs"
+            placeholder="Paste your token"
+            className="min-h-11"
           />
         </Field>
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-          <Button type="submit" variant="primary" disabled={busy || token.trim() === ""}>
-            Sign in
+        <div className="grid gap-4">
+          <Button type="submit" variant="primary" className="min-h-11" disabled={busy || token.trim() === ""}>
+            Sign in <ArrowRight aria-hidden size={16} />
           </Button>
-          <Link to="/sample" className="text-sm font-medium text-muted underline underline-offset-4">
-            View sample workspace
+          <Link to="/sample" className="flex items-center justify-center gap-2 text-sm font-medium text-brand hover:underline">
+            <FlaskConical size={16} aria-hidden /> View sample workspace
           </Link>
         </div>
       </form>
       {busy ? <p className="text-sm text-muted" role="status">Verifying your token</p> : null}
 
-      <details className="border-t border-line pt-4">
+      <details className="min-w-0 break-words border-t border-line pt-4">
         <summary className="cursor-pointer text-sm font-medium">
           Mint a local development token
         </summary>
@@ -140,6 +150,8 @@ export function Login() {
           {MINT_SNIPPET}
         </pre>
       </details>
+      </section>
+      </div>
     </main>
   );
 }

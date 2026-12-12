@@ -1,5 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { ArrowRight } from "lucide-react";
+import { ArrowLeft, ArrowRight, Folder, FolderPlus, Layers3, Trash2 } from "lucide-react";
+import "./dashboard.css";
 import { useState } from "react";
 import { refreshAfterMutation, useMe, useProjects, useWorkspace } from "../api/queries";
 import { useSession } from "../api/session";
@@ -67,16 +68,21 @@ export function WorkspaceScreen({ workspaceId }: { workspaceId: string }) {
   const fieldErrors = createError instanceof ApiError ? createError.fieldErrors() : {};
 
   return (
-    <div className="grid gap-8">
-      <header className="border-b border-line pb-5">
-        <Link to="/projects" className="text-xs font-medium text-brand underline-offset-4 hover:underline">All workspaces</Link>
-        <p className="mt-3 text-xs font-medium text-muted">Workspace</p>
+    <div className="mx-auto grid w-full max-w-5xl grid-cols-1 gap-5">
+      <Link to="/projects" className="flex w-fit items-center gap-2 text-sm font-medium text-brand underline-offset-4 hover:underline">
+        <ArrowLeft size={15} aria-hidden />All workspaces
+      </Link>
+      <header className="directory-banner surface-card">
+        <span className="icon-tile teal"><Layers3 size={23} aria-hidden /></span>
+        <div className="min-w-0">
+        <p className="eyebrow mb-1">Workspace</p>
         <h1 className="workspace-title">{workspace.data.name}</h1>
-        <p className="mt-1 text-sm text-muted">Projects and research records in this workspace.</p>
+        <p className="mt-1 text-sm text-muted">Choose a project to see its research, sources and reports.</p>
+        </div>
       </header>
 
       <section aria-label="Projects" className="grid gap-3">
-        <h2 className="text-[15px] font-semibold">Projects</h2>
+        <h2 className="studio-heading">Projects {projects.data && <span className="directory-count">{projects.data.items.length}</span>}</h2>
         {projects.isPending ? (
           <SkeletonRows rows={2} />
         ) : projects.isError ? (
@@ -90,31 +96,33 @@ export function WorkspaceScreen({ workspaceId }: { workspaceId: string }) {
             description="A project keeps objectives, sources, experiments and evidence together. Create a project to begin."
           />
         ) : (
-          <ul className="divide-y divide-line border-y border-line">
+          <ul className="surface-card px-4 sm:px-5">
             {projects.data.items.map((project) => (
-              <li key={project.id} className="grid gap-1 py-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
-                <div className="min-w-0">
+              <li key={project.id} className="directory-project flex flex-wrap items-center gap-3 py-4">
+                <span className={project.status === "active" ? "icon-tile" : "icon-tile coral"}><Folder size={19} aria-hidden /></span>
+                <div className="min-w-0 flex-1 basis-48">
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                     <Link to={`/w/${encodeURIComponent(workspaceId)}/p/${encodeURIComponent(project.id)}`}
-                      className="break-words text-sm font-medium text-brand underline-offset-4 hover:underline">{project.name}</Link>
+                      className="min-w-0 break-words text-base font-semibold text-ink underline-offset-4 hover:text-brand hover:underline">{project.name}</Link>
                     <Chip tone={project.status === "active" ? "positive" : "neutral"}>
                       {project.status === "active" ? "Active" : project.status === "archived" ? "Archived" : project.status}
                     </Chip>
                   </div>
-                  <p className="text-xs text-muted">{project.durable ? "Research, sources and reports" : "Project resources"}</p>
+                  <p className="mt-1 text-xs text-muted">{project.durable ? "Research, sources and reports" : "Project resources"}</p>
                 </div>
-                {project.durable && <Link to={researchPath({ workspaceId, projectId: project.id })} className={buttonClass("ghost", "min-h-11 justify-self-start")}
+                {project.durable ? <Link to={researchPath({ workspaceId, projectId: project.id })} className={buttonClass("default", "min-h-10")}
                   aria-label={`Open research for ${project.name}`}>
                   Open research <ArrowRight size={15} aria-hidden />
-                </Link>}
+                </Link> : <Link to={`/w/${encodeURIComponent(workspaceId)}/p/${encodeURIComponent(project.id)}`}
+                  className={buttonClass()} aria-label={`Open project ${project.name}`}>Open project <ArrowRight size={15} aria-hidden /></Link>}
               </li>
             ))}
           </ul>
         )}
       </section>
 
-      {(role === "owner" || role === "developer") && <section aria-label="Create project" className="border-t border-line pt-4">
-        <h2 className="text-[15px] font-semibold">Create a project</h2>
+      {(role === "owner" || role === "developer") && <section aria-label="Create project" className="surface-card p-5">
+        <h2 className="studio-heading flex items-center gap-2"><FolderPlus className="text-brand" size={19} aria-hidden />Create a project</h2>
         <form
           className="mt-3 grid gap-3 sm:grid-cols-[1fr_auto] sm:items-end"
           onSubmit={(event) => {
@@ -143,10 +151,10 @@ export function WorkspaceScreen({ workspaceId }: { workspaceId: string }) {
         ) : null}
       </section>}
       {role === "owner" && <WorkspaceMembers workspace={workspaceId} />}
-      {role === "owner" && workspace.data.durable && <section aria-label="Workspace management" className="grid justify-items-start gap-2 border-t border-line pt-4">
-        <h2 className="text-[15px] font-semibold">Workspace management</h2>
+      {role === "owner" && workspace.data.durable && <section aria-label="Workspace management" className="surface-card grid justify-items-start gap-2 p-5">
+        <h2 className="studio-heading">Workspace management</h2>
         <p className="text-sm text-muted">Deleting from the workspace list hides it from members. It does not erase its projects or files.</p>
-        <Button onClick={() => { removeWorkspace.reset(); setConfirmDelete(true); }}>Delete workspace</Button>
+        <Button variant="danger" onClick={() => { removeWorkspace.reset(); setConfirmDelete(true); }}><Trash2 size={15} aria-hidden />Delete workspace</Button>
         <Dialog open={confirmDelete} title="Delete workspace?" onClose={() => setConfirmDelete(false)} footer={
           <Button disabled={removeWorkspace.isPending} onClick={() => removeWorkspace.mutate()}>
             {removeWorkspace.isPending ? "Removing…" : "Remove workspace"}

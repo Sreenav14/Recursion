@@ -1,3 +1,4 @@
+import { AgentBrief } from "./AgentBrief";
 import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 import type { ResearchLane, ResearchRun } from "../../lib/research";
@@ -14,6 +15,41 @@ const run: ResearchRun = {
 const path = "/w/w/p/p/research/plan";
 
 afterEach(cleanup);
+
+it("attributes unresolved shared findings without treating handoffs as confirmation", () => {
+  const entries = [
+    { id: "a", specialist_id: "s1", title: "First test", hypothesis: "Caching reduces latency." },
+    { id: "b", specialist_id: "s2", title: "Second test", hypothesis: "Caching increases latency." },
+  ];
+  const { rerender } = render(<ResearchOutputs study={{
+    specialists: [{ id: "s1", role: "Performance" }],
+    shared_memory: {
+      entries,
+      handoffs: [{ specialist_id: "s2", entry_ids: ["a"] }, { specialist_id: "s2", entry_ids: ["a"] },
+        { specialist_id: "s3", entry_ids: ["unknown"] }],
+      conflicts: [
+        { kind: "opposing_statements", status: "unresolved", entry_ids: ["a", "b", "b", "missing"] },
+        { kind: "source_changed", status: "resolved", entry_ids: ["a"] },
+      ],
+    },
+  }} />);
+  const shared = within(screen.getByRole("region", { name: "Shared findings" }));
+  expect(shared.getByText("2 hypotheses recorded · Shared with 1 specialist")).toBeVisible();
+  expect(shared.getByText("Unresolved disagreement")).toBeVisible();
+  expect(shared.getByText("Performance (s1) · First test")).toBeVisible();
+  expect(shared.getByText("s2 · Second test")).toBeVisible();
+  for (const entry of entries) expect(shared.getByText(entry.hypothesis)).toBeVisible();
+  expect(shared.getByText(/Verify the source evidence/)).toBeVisible();
+  expect(shared.queryByText(/Source change|confirmed|missing/)).toBeNull();
+  rerender(<ResearchOutputs study={{ shared_memory: { entries, conflicts: [
+    { kind: "source_changed", status: "unresolved", entry_ids: ["a"] },
+  ] } }} />);
+  expect(shared.getByText("Source change to verify")).toBeVisible();
+  expect(shared.queryByText("Unresolved disagreement")).toBeNull();
+  expect(shared.queryByText("Caching increases latency.")).toBeNull();
+  rerender(<ResearchOutputs study={null} />);
+  expect(screen.queryByRole("region", { name: "Shared findings" })).toBeNull();
+});
 
 it("identifies only required evidence gaps and links back to this plan's sources", () => {
   const { rerender } = render(<ResearchOutputs path={path} study={{
@@ -151,4 +187,16 @@ it("links retained source by exact digest and marks only its matching verified v
   expect(within(unmeasured).getByText("No verified score for this version")).toBeVisible();
   expect(retained.queryByText("Unknown source")).not.toBeInTheDocument();
   expect(retained.queryByRole("link", { name: "Candidate · version " + gamma.slice(0, 12) })).not.toBeInTheDocument();
+});
+
+it("links to actual team members and distinguishes offline history", () => {
+  const { rerender } = render(<AgentBrief run={run} study={null} path={path} />);
+  expect(screen.getByText(/No specialists ran/)).toBeVisible();
+  expect(screen.queryByText("View assignments →")).toBeNull();
+  rerender(<AgentBrief run={run} path={path} study={{
+    specialists: [{ id: "reviewer", role: "Coverage reviewer", status: "investigated" }],
+    shared_memory: { conflicts: [{ status: "unresolved" }] },
+  }} />);
+  expect(screen.getByRole("link", { name: /Coverage reviewer/ })).toHaveAttribute("href", path + "?view=agents&record=reviewer");
+  expect(screen.getByRole("link", { name: /Review disagreements/ })).toHaveAttribute("href", path + "?view=code");
 });

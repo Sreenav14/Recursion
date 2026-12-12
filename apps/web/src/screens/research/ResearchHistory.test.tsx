@@ -47,6 +47,25 @@ it("waits for explicit project scope, uses server order, and identifies plans wi
   expect(mocks.listResearchPlans).toHaveBeenLastCalledWith({ workspaceId: "w", projectId: "p" }, "next", expect.anything());
 });
 
+it("keeps long repeated objectives on separate scoped links across revision pages", async () => {
+  const objective = "Evaluate how the ordering changes under a fixed resource budget. ".repeat(6).trim();
+  window.history.replaceState(null, "", "/history?workspace=w&project=p");
+  mocks.listResearchPlans.mockImplementation(async (_scope, cursor) => cursor === "older"
+    ? { items: [{ id: "previous", objective, revision: 1, state: "plan_ready", superseded_by_id: "current" }] }
+    : { items: [{ id: "current", objective, revision: 2, state: "needs_input" }], next_cursor: "older" });
+  mount();
+  const list = within(await screen.findByRole("list", { name: "Saved research plans" }));
+  expect(list.getByText("Open study")).toBeVisible();
+  expect(list.getByText("Needs input")).toBeVisible();
+  expect(mocks.listResearchPlans).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole("button", { name: "Load more plans" }));
+  expect(await list.findByText("View revision")).toBeVisible();
+  expect(list.getByText("Same objective as revision 2")).toBeVisible();
+  expect(list.getAllByRole("link", { name: objective }).map(link => link.getAttribute("href")))
+    .toEqual(["/w/w/p/p/research/current", "/w/w/p/p/research/previous"]);
+  expect(mocks.listResearchPlans).toHaveBeenCalledTimes(2);
+});
+
 it("validates a direct saved scope and revalidates browser history changes without widening", async () => {
   window.history.replaceState(null, "", "/history?workspace=w&project=p");
   mount();
