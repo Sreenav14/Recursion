@@ -892,9 +892,9 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
             result = interpret_objective(objective_model_runtime, route, body, scope=scope,
                                          operation_key=operation_key, admit_operation=admit, project_context=context)
             return ObjectivePreviewReceipt(**result.model_dump(), receipt=preview_receipt(scope, who, body, result))
-        except GatewayError:
-            raise Problem(503, "OBJECTIVE_PREVIEW_UNAVAILABLE", "Preview unavailable",
-                          "The planner could not complete the preview within its current route limits.") from None
+        except GatewayError as error:
+            from .preview_errors import preview_problem
+            raise preview_problem(error, request.state.request_id) from None
         except ValueError:
             raise Problem(502, "OBJECTIVE_PREVIEW_INVALID", "Invalid planner result",
                           "The planner response did not keep constraints and clarification information separate.") from None
