@@ -13,7 +13,7 @@ from psycopg.conninfo import make_conninfo
 from .pilot_replay_store import OwnerPilotReplayStore, _dpapi
 from .primary_profile import (
     BASELINE_REVISION, CONTAINER, DATABASE, FEATURE_REVISION, LOCAL_RUNTIME_REVISION,
-    NUMERIC_REVISION, REGULAR_NEW_PROJECTS_SINCE, REGULAR_WORKSPACE, REVISION,
+    NUMERIC_REVISION, REGULAR_NEW_PROJECTS_SINCE, REGULAR_WORKSPACE, REVISION, SJ_KNOWLEDGE_WORKSPACE,
     _docker, private_directory,
 )
 
@@ -470,6 +470,13 @@ def build_primary_runtime(root, *, port, revision, old):
         ) != {'workspace_id': REGULAR_WORKSPACE, 'namespace': 'project-knowledge-v1'}:
             raise RuntimeError('Invalid regular-workspace knowledge commissioning marker')
         regular_knowledge = {'RECURSION_ENABLE_PROMOTED_REGULAR_KNOWLEDGE':'1'}
+    sj_marker = home / 'sj-knowledge-ready.json'
+    if sj_marker.exists():
+        if OwnerPilotReplayStore._file(sj_marker).st_size > 512 or json.loads(
+            sj_marker.read_text(encoding='utf-8')
+        ) != {'workspace_id': SJ_KNOWLEDGE_WORKSPACE, 'namespace': 'project-knowledge-v1'}:
+            raise RuntimeError('Invalid SJ_Test document commissioning marker')
+        regular_knowledge = {'RECURSION_ENABLE_SJ_KNOWLEDGE':'1'}
     env.update(model | search_env('search_api') | {'KAFKA_ENABLED':'0'} | python_env | regular_knowledge)
     worker_base={k:v for k,v in env.items() if k.upper() in allow or k in {'PYTHONPATH','PYTHONDONTWRITEBYTECODE'}}
     # Reuse the existing Postgres saver but this role and schema exist only on the clone.

@@ -1,7 +1,7 @@
 """PostgreSQL source and corpus metadata over exact MinIO objects."""
 
 import json
-from uuid import uuid4
+from uuid import uuid4, uuid5
 
 from ..experiments.candidate import OPENSEARCH_BM25_PROTOCOL
 from ..experiments.local_word_vectors import SEMANTIC_PROTOCOL_PREFIX
@@ -25,6 +25,11 @@ _SOURCE_VERSIONS = """
     WHERE (s.workspace_id, s.project_id) = (%s, %s)
         AND s.status IN ('active', 'archived') AND v.status = 'ready' AND a.status = 'ready'
 """
+
+
+def reference_ids(scope, url, digest):
+    source = uuid5(scope.project_id, "public-reference:" + url)
+    return source, uuid5(source, digest)
 
 
 class PostgresContentCatalog:
@@ -421,11 +426,23 @@ class PostgresContentCatalog:
             raise ObjectStorageError("The stored object does not have a ready artifact reference.")
         return row[0]
 
-    def upload(self, scope, who, storage, content, key, *, name=None, kind=None, source_id=None):
+    def upload(self, scope, who, storage, content, key, *, name=None, kind=None, source_id=None,
+               reference_url=None):
         digest = sha256_hex(content)
+        reference, reference_version = reference_ids(scope, reference_url, digest) if reference_url else (None, None)
         identity = fingerprint([name, kind, str(source_id), digest])
 
         def check_source(cursor):
+            if reference:
+                cursor.execute("SELECT status FROM ar.sources WHERE (workspace_id, project_id, id) = (%s,%s,%s)",
+                               (*self._scope(scope), reference))
+                if (state := cursor.fetchone()) is None:
+                    return "new"
+                if state != ("active",):
+                    raise Problem(409, "SOURCE_UNAVAILABLE", "Conflict", "This reference has been retired.")
+                cursor.execute(_SOURCE_VERSIONS + " AND s.id = %s AND v.id = %s AND v.content_sha256 = %s",
+                               (*self._scope(scope), reference, reference_version, digest))
+                return "reuse" if cursor.fetchone() else "revision"
             if source_id is not None:
                 cursor.execute("""
                     SELECT 1 FROM ar.sources WHERE (workspace_id, project_id, id) = (%s, %s, %s)
@@ -435,10 +452,16 @@ class PostgresContentCatalog:
                     raise Problem(404, "RESOURCE_NOT_FOUND", "Not Found", "Active source not found.")
 
         def save(cursor, ref):
-            source = source_id or uuid4()
+            source = reference or source_id or uuid4()
             source_kind = kind
             revision = 1
-            if source_id is None:
+            # Recheck under the project lock, including writes from other actors.
+            action = check_source(cursor) if reference else None
+            if action == "reuse":
+                return reference_version
+            if ref is None:
+                raise Problem(409, "SOURCE_UNAVAILABLE", "Conflict", "The saved reference changed.")
+            if source_id is None and action != "revision":
                 cursor.execute("""
                     INSERT INTO ar.sources (workspace_id, project_id, id, name, kind, status)
                     VALUES (%s, %s, %s, %s, %s, 'active')
@@ -456,7 +479,7 @@ class PostgresContentCatalog:
                 source_kind = "markdown" if row[0] == "technical_note" else "text"
                 revision = row[1]
             artifact = self._artifact(cursor, scope, ref, "source_text", "text/plain")
-            version = uuid4()
+            version = reference_version or uuid4()
             cursor.execute("""
                 INSERT INTO ar.source_versions (workspace_id, project_id, id, source_id, revision, raw_artifact_id,
                                                 parsed_artifact_id, content_sha256, parser_version, status, ready_at)
@@ -467,7 +490,8 @@ class PostgresContentCatalog:
 
         version = self._write(scope, who, "revision" if source_id else "upload", key, identity, save,
                               preflight=check_source,
-                              prepare=lambda _: storage("ar-sources", *self._scope(scope), content))
+                             prepare=lambda action: None if action == "reuse" else storage(
+                                 "ar-sources", *self._scope(scope), content))
         if version is None:
             return None
         with self._authorize(scope.workspace_id, who) as authorized:

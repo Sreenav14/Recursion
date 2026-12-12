@@ -136,3 +136,30 @@ Passed 1,221 backend tests, 213 web tests and the production web build. No jobs 
 - planning.md
 - progress.md
 - research.md
+
+### December 11 — Permanent reference registration
+
+Enabled the owner-approved SJ_Test document namespace. Verified MinIO versioned writes and reads, OpenSearch ingest and query, refusal of cross-role writes and historical namespace access. A separate rollback-only Testing_1 probe used an approved live PostgreSQL documentation excerpt, a controlled receipt, in-memory objects, the actual PostgreSQL catalog, knowledge job and a temporary OpenSearch generation. Duplicate replay required no second object write. The job reached ready and scoped search returned its exact version. Removed the test generation and rolled back the database changes. After restart the API reported storage enabled and the knowledge worker had a current ready heartbeat.
+
+Final regression passed 1,225 backend tests, 213 web tests and the web production build. Regenerated the OpenAPI snapshot. A keyboard shortcut test failed on the first run and passed in both subsequent full web runs. No Luna calls or permission changes for datasets, models or sandbox. M1 and M2 live gates remain open alongside M3. A permanently saved live study and later reuse by Luna remain untested.
+
+- apps/web/src/api/client.ts
+- apps/web/src/lib/research.ts
+- apps/web/src/screens/research/ResearchScreen.tsx
+- apps/web/src/screens/research/ResearchWorkspace.test.tsx
+- apps/web/src/screens/research/ResearchWorkspace.tsx
+- docs/api/openapi.json
+- src/research/api/app.py
+- src/research/api/durable_content.py
+- src/research/api/primary_app.py
+- src/research/api/reference_library.py
+- src/research/development/primary_profile.py
+- src/research/development/primary_runtime.py
+- src/research/kernel/research_contracts.py
+- src/research/persistence/research_runs.py
+- tests/unit/test_regular_workflow_routes.py
+- tests/unit/test_reference_library.py
+- workers/api/main.py
+- planning.md
+- research.md
+- progress.md

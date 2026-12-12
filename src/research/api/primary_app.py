@@ -40,7 +40,7 @@ def support_path(verb,suffix):
         (verb=='PUT' and re.fullmatch(r'/knowledge/index/[0-9a-f-]{36}',suffix)) or
         (verb=='POST' and re.fullmatch(r'/sources/[0-9a-f-]{36}/versions',suffix)) or
         (verb=='PATCH' and re.fullmatch(r'/research/intakes/[0-9a-f-]{36}',suffix)) or
-        (verb=='POST' and re.fullmatch(r'/research/intakes/[0-9a-f-]{36}/run/(execution|commands)',suffix)) or
+        (verb=='POST' and re.fullmatch(r'/research/intakes/[0-9a-f-]{36}/run/(execution|commands|references)',suffix)) or
         (verb=='POST' and re.fullmatch(r'/research/intakes/[0-9a-f-]{36}/python-review(?:/revoke)?',suffix)) or
         (verb=='POST' and APPROVE.fullmatch(suffix)))
 
@@ -75,7 +75,7 @@ def create():
             if model.name=='GetBucketVersioning' and params.get('Bucket') in API_BUCKETS: return
             key=str(params.get('Key',''))
             regular_source = (fresh_knowledge is not None and params.get('Bucket') == 'ar-sources'
-                              and re.fullmatch(r'project-knowledge-v1/'+REGULAR_WORKSPACE+
+                              and re.fullmatch(r'project-knowledge-v1/'+str(fresh_knowledge)+
                                                r'/[0-9a-f-]{36}/[0-9a-f]{64}', key))
             if (model.name not in {'HeadObject','GetObject','PutObject'} or params.get('Bucket') not in API_BUCKETS
                 or not (regular_source or key.startswith(WORKSPACE+'/'))
@@ -102,6 +102,11 @@ def create():
                 (workspace_id,project_id,knowledge_write,REGULAR_NEW_PROJECTS_SINCE),
             ).fetchone() == (True,)
 
+    application.state.reference_storage_allowed = lambda scope: (
+        str(scope.workspace_id) == WORKSPACE or
+        (scope.workspace_id == fresh_knowledge and active_project(str(scope.workspace_id), str(scope.project_id), knowledge_write=True))
+    )
+
     def offline_plan(workspace_id, project_id, plan_id):
         with connector(env['RECURSION_API_REPORT_CATALOG_DSN'])() as conn, conn.transaction():
             conn.execute('SET LOCAL ROLE ar_control')
@@ -126,7 +131,7 @@ def create():
             regular=None
         if regular and verb in {'POST','PATCH','PUT'}:
             sub=regular['suffix'] or ''
-            knowledge_write = (regular['workspace'] == REGULAR_WORKSPACE and fresh_knowledge is not None and regular_feature_for_write(verb, sub) == 'knowledge')
+            knowledge_write = (regular['workspace'] == str(fresh_knowledge) and fresh_knowledge is not None and regular_feature_for_write(verb, sub) == 'knowledge')
             if regular_feature_for_write(verb, sub) == 'numeric_import':
                 # The queue transaction verifies write membership and live importer readiness for this project.
                 commit=True
@@ -152,6 +157,11 @@ def create():
             except ValueError:
                 body=None  # The approval route handles malformed bodies.
             # The UI relies on ResearchApproval's offline default.
+            if regular and isinstance(body, dict) and body.get('save_public_references') is True:
+                if (regular['workspace'] != str(fresh_knowledge) or fresh_knowledge is None or not
+                        await run_in_threadpool(active_project,regular['workspace'],regular['project'],knowledge_write=True)):
+                    return JSONResponse({'title':'Document storage unavailable','detail':'This project cannot save public references.',
+                                         'code':'WORKSPACE_KNOWLEDGE_UNAVAILABLE','status':403},403)
             if isinstance(body, dict) and body.get('model_execution', 'offline') == 'offline':
                 scope = PROJECT_PATH.fullmatch(path)
                 plan = await run_in_threadpool(offline_plan, scope['workspace'], scope['project'], suffix.split('/')[-2])

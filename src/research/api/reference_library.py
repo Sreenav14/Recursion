@@ -1,0 +1,109 @@
+"""Promote only server-collected excerpts approved for project reuse."""
+
+import asyncio
+from hashlib import sha256
+import logging
+from urllib.parse import urlsplit
+
+from starlette.concurrency import run_in_threadpool
+
+from ..kernel import Problem, fingerprint
+from .contracts import CorpusCreate
+from .durable_content import reference_ids
+
+
+def check_index(index):
+    if index.settings.get("embedding_model") is not None and not index.local_embedding:
+        raise Problem(409, "LOCAL_INDEX_REQUIRED", "Conflict", "Saving references requires local indexing.")
+
+
+def documents(run):
+    lane = run.investigation
+    receipt = lane.evidence or {}
+    if (run.control_state == "cancelled" or lane.status != "succeeded"
+            or receipt.get("review_kind") != "live_objective_study"
+            or receipt.get("save_public_references") is not True):
+        raise Problem(409, "REFERENCE_SAVE_UNAVAILABLE", "Conflict", "No approved reference receipt is available.")
+    rows = receipt.get("collected_public_sources") or []
+    result = {}
+    for item in rows:
+        url = item["url"]
+        parts = urlsplit(url)
+        excerpt = item["excerpt"]
+        digest = sha256(excerpt.encode()).hexdigest()
+        if (len(rows) > 3 or parts.scheme != "https" or not parts.hostname or parts.hostname != item["name"]
+                or parts.username is not None or parts.password is not None or parts.port not in (None, 443)
+                or parts.query or parts.fragment or len(url) > 1000 or not item.get("retrieved_at")
+                or not excerpt.strip() or len(excerpt) > 2200 or item["excerpt_sha256"] != digest
+                or item["id"] != f"public:{digest}" or (url in result and result[url] != excerpt)):
+            raise Problem(409, "INVALID_REFERENCE", "Conflict", "The saved passage or its provenance is inconsistent.")
+        result[url] = excerpt
+    return result
+
+
+def content_bytes(url, excerpt):
+    # Retrieval times stay in run receipts so equal content hashes identically across runs.
+    return f"Public excerpt from {url}\n\n{excerpt}".encode()
+
+
+def registration_status(run, catalog, scope, who, index):
+    versions = sorted(reference_ids(scope, url, sha256(content_bytes(url, excerpt)).hexdigest())[1]
+                      for url, excerpt in documents(run).items())
+    if not versions:
+        return {"status": "empty"}
+    with catalog._authorized(scope.workspace_id, who) as authorized:
+        if authorized is None:
+            raise Problem(403, "REFERENCE_READ_DENIED", "Forbidden", "Project access is required.")
+        cursor, _ = authorized
+        cursor.execute("""
+            SELECT c.id FROM ar.corpus_versions c JOIN ar.corpus_documents d
+              ON (d.workspace_id,d.project_id,d.corpus_version_id) = (c.workspace_id,c.project_id,c.id)
+            WHERE (c.workspace_id,c.project_id) = (%s,%s) AND c.status = 'frozen' AND c.name = %s
+            GROUP BY c.id HAVING array_agg(d.source_version_id ORDER BY d.source_version_id) = %s::uuid[]
+        """, (scope.workspace_id, scope.project_id, corpus_name(versions), versions))
+        row = cursor.fetchone()
+    if not row:
+        return {"status": "pending"}
+    status = catalog.knowledge_status(scope, who, row[0], index)
+    return {"status": status["status"] if status else "unavailable", "corpus_id": row[0]}
+
+
+def corpus_name(versions):
+    return "Research references " + fingerprint(sorted(map(str, versions)))[-12:]
+
+
+def register(run, catalog, scope, who, storage, index):
+    check_index(index)
+    passages = documents(run)
+    if not passages:
+        return {"status": "empty"}
+    versions = []
+    for url, excerpt in sorted(passages.items()):
+        content = content_bytes(url, excerpt)
+        version = catalog.content.upload(scope, who, storage, content, None, name=url[:120],
+                                         kind="text", reference_url=url)
+        if version is None:
+            raise Problem(403, "REFERENCE_WRITE_DENIED", "Forbidden", "Project write access is required.")
+        versions.append(version.id)
+    key = "references-" + fingerprint(sorted(map(str, versions)))
+    body = CorpusCreate(name=corpus_name(versions), source_version_ids=versions)
+    corpus = catalog.content.freeze(scope, who, storage, body, key, 100 * 1024 * 1024)
+    status = catalog.queue_knowledge_build(scope, who, corpus.id, index) if corpus else None
+    if not status:
+        raise Problem(409, "REFERENCE_INDEX_UNAVAILABLE", "Conflict", "Cannot index these project references.")
+    return {"status": status["status"], "corpus_id": corpus.id, "versions": versions}
+
+
+async def after_investigation(catalog, scope, who, plan_id, storage, index):
+    """Bound the API wait. The signed-in workspace can replay the same promotion after a restart."""
+    try:
+        for delay in [3, 5, 10] + [15] * 40:
+            await asyncio.sleep(delay)
+            run = await run_in_threadpool(catalog.research_runs.read, scope, who, plan_id)
+            if not run or run.control_state == "cancelled" or run.investigation.status in ("failed", "cancelled"):
+                return
+            if run.investigation.status == "succeeded":
+                await run_in_threadpool(register, run, catalog, scope, who, storage, index)
+                return
+    except Exception as error:
+        logging.warning("Project reference registration needs retry for %s (%s)", plan_id, type(error).__name__)

@@ -59,3 +59,11 @@ Use the existing research job, scoped project index and bounded reference reader
 A lexical match with an intact excerpt digest is a lead. It cannot establish a license, complete dataset, runnable repository or verified result. The investigation checkpoint and receipt retain source identifiers and provenance. Recheck project versions on interrupted study replay. A missing required match leaves a gap even when specialists return work. A completed receipt stays immutable. Durable project-wide registration and automatic resumption when new materials arrive remain separate work.
 
 The first link-free probe missed PostgreSQL after an unrelated host and Redis consumed all reads. Named-host priority yielded two PostgreSQL passages on retry. Explicit references yielded passages from arXiv and PostgreSQL. Redis returned no readable passage within the bounded HTML prefix in both modes. Keep the existing response cap and report the gap.
+
+### Project reference registration, December 11
+
+Save only server-retrieved public excerpts from successful investigations with separate read and project-sharing consent. Keep retrieval time and excerpt digest in the receipt. Include the URL in the immutable stored text. Namespace the source by project and URL, and its version by content digest. Reuse the existing frozen corpus and knowledge job. Only local indexing is eligible. No additional worker, paid embedding, migration or new service is required.
+
+The API waits up to about ten minutes after approval, checking the authenticated run. If that wait ends before promotion, the workspace offers an idempotent retry. After enqueue, the existing worker owns durable recovery. A newly fetched changed passage creates another version. There is no periodic refresh. Research search still considers the four most recent ready corpus builds.
+
+Both former document workspaces were deleted. The owner authorized SJ_Test document storage and search. The private sj-knowledge-ready.json marker selects the approved workspace in the primary runtime, independently of numeric import and execution. MinIO permissions cover the workspace-specific project-knowledge-v1 prefix in ar-sources. OpenSearch permissions cover the matching knowledge index family only. Keep finding delivery outside this document-only grant.

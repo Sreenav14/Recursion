@@ -145,6 +145,7 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
       modelReadiness={capabilities.data?.model_readiness?.summary} objectiveWorkerReady={capabilities.data?.objective_worker_ready}
       objectiveModelReady={capabilities.data?.objective_model_worker_ready}
       publicReferencesEnabled={capabilities.data?.objective_public_references_enabled}
+      referenceStorageEnabled={capabilities.data?.reference_storage_enabled}
       localObjectiveModels={capabilities.data?.local_objective_models} pythonExperimentAvailable={pythonAvailable}
       automaticPythonModelAvailable={capabilities.data?.automatic_python_model_available}
       automaticPythonMeteredModelAvailable={capabilities.data?.automatic_python_metered_model_available}

@@ -440,6 +440,7 @@ class ResearchCapabilities(Contract):
     metered_objective_enabled: bool = False
     local_objective_models: bool = False
     objective_public_references_enabled: bool = False
+    reference_storage_enabled: bool = False
     model_readiness: ModelReadinessView | None = None
     registered_restricted_contracts: list[RegisteredRestrictedContract] = Field(default_factory=list)
     python_experiment_available: bool = False
@@ -507,6 +508,7 @@ class ResearchApproval(Contract):
     model_execution: Literal["offline", "verified_free", "approved_budget", "local_development"] = "offline"
     model_budget: ObjectiveModelBudget | None = None
     fetch_public_references: bool = False
+    save_public_references: bool = False
     automatic_restricted_execution: bool = False
 
 

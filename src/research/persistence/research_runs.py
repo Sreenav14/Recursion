@@ -244,6 +244,8 @@ class PostgresResearchRuns:
                 _automatic_context=None, _automatic_authorization_sha256=None):
         identity = (*_scope_ids(scope), plan_id)
         live = approval.model_execution != "offline"
+        if approval.save_public_references and not approval.fetch_public_references:
+            raise Problem(422, "PUBLIC_READ_REQUIRED", "Validation Failed", "Saving requires authorized public reads.")
         if (approval.model_execution == "local_development") and not (local_development and model_runtime_sha256):
             raise Problem(403, "OBJECTIVE_LOCAL_MODE_DISABLED", "Forbidden", "Local development model execution is disabled.")
         limits_policy = approval.model_budget or ObjectiveModelBudget()
@@ -328,6 +330,7 @@ class PostgresResearchRuns:
                     if pinned.get("model_execution", "offline") != approval.model_execution or (live and (
                         (approval.model_budget is not None and ObjectiveModelBudget.from_job(pinned) != limits_policy)
                         or pinned.get("fetch_public_references", False) != approval.fetch_public_references
+                        or pinned.get("save_public_references", False) != approval.save_public_references
                         or pinned.get("automatic_restricted_execution", False) != approval.automatic_restricted_execution
                         or (pinned.get("model_runtime_sha256") is not None
                             and pinned.get("model_runtime_sha256") != model_runtime_sha256)
@@ -388,6 +391,8 @@ class PostgresResearchRuns:
             if objective_review and live:
                 payload = {"model_execution": approval.model_execution, "model_budget": limits_policy.model_dump(),
                            "model_runtime_sha256": model_runtime_sha256, "fetch_public_references": approval.fetch_public_references}
+                if approval.save_public_references:
+                    payload["save_public_references"] = True
                 if approval.automatic_restricted_execution:
                     payload["automatic_restricted_execution"] = True
                 if python_intent:
@@ -825,6 +830,8 @@ def run_fixture_job(connect, scope, owner, lane, *, objective_runtime=None, know
                                     queue, scope, [source["version_id"] for source in excerpts]))
                     else:
                         receipt = conduct_objective_study(**study)
+                    if job.payload.get("fetch_public_references") and job.payload.get("save_public_references"):
+                        receipt = {**receipt, "save_public_references": True}
             elif lane == "investigation":
                 terms = set(plan["objective"].lower().split())
                 related = [item.model_dump(mode="json") for item in prior

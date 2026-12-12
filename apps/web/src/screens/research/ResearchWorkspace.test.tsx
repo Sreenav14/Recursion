@@ -254,7 +254,7 @@ it("uses general research limits and optional public references for local model 
   client.approveResearchPlan.mockResolvedValue(null);
   window.history.replaceState(null, "", "/w/w/p/p/research/local-model-objective");
   render(<QueryClientProvider client={new QueryClient()}>
-    <ResearchWorkspace scope={scope} plan={plan} canApprove objectiveModelReady localObjectiveModels publicReferencesEnabled />
+    <ResearchWorkspace scope={scope} plan={plan} canApprove objectiveModelReady localObjectiveModels publicReferencesEnabled referenceStorageEnabled />
   </QueryClientProvider>);
   fireEvent.click(await screen.findByRole("checkbox", { name: /matched project excerpts/ }));
   expect(screen.queryByRole("textbox", { name: "Authorized spend (USD)" })).toBeNull();
@@ -262,6 +262,13 @@ it("uses general research limits and optional public references for local model 
   fireEvent.change(screen.getByRole("spinbutton", { name: "Token limit" }), { target: { value: "30000" } });
   fireEvent.change(screen.getByRole("spinbutton", { name: "Follow-up iterations" }), { target: { value: "2" } });
   fireEvent.click(screen.getByRole("checkbox", { name: /Read up to three public HTTPS pages/ }));
+  const save = screen.getByRole("checkbox", { name: /Save these excerpts/ });
+  expect(save).not.toBeChecked();
+  fireEvent.click(save);
+  fireEvent.click(screen.getByRole("checkbox", { name: /Read up to three public HTTPS pages/ }));
+  expect(screen.queryByRole("checkbox", { name: /Save these excerpts/ })).toBeNull();
+  fireEvent.click(screen.getByRole("checkbox", { name: /Read up to three public HTTPS pages/ }));
+  expect(screen.getByRole("checkbox", { name: /Save these excerpts/ })).not.toBeChecked();
   fireEvent.click(screen.getByRole("button", { name: "Approve and start model research" }));
   await waitFor(() => expect(client.approveResearchPlan).toHaveBeenCalledWith(scope, plan, "local_development", {
     max_spend_micros: 0, max_tokens: 30_000, max_calls: null, max_iterations: 2,

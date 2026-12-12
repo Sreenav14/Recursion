@@ -54,6 +54,7 @@ export interface ResearchCapabilities {
   metered_objective_enabled?: boolean;
   local_objective_models?: boolean;
   objective_public_references_enabled?: boolean;
+  reference_storage_enabled?: boolean;
   python_experiment_available?: boolean;
   automatic_python_model_available?: boolean;
   automatic_python_metered_model_available?: boolean;

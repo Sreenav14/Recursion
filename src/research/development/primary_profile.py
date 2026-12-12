@@ -157,6 +157,7 @@ MARKER = ".local/recursion-primary.json"
 PRIVATE_DIRECTORY = ".local/dev-rehearsal-071-087"
 SELECTION = {"container": CONTAINER, "database": DATABASE}
 REGULAR_WORKSPACE = "3908aa48-e7f0-5693-99fe-49fc8f9ebcd5"
+SJ_KNOWLEDGE_WORKSPACE = "d85d5a5d-b59c-56aa-8a4d-a3b9f4ba71ee"
 REGULAR_NEW_PROJECTS_SINCE = "2026-12-06T19:33:00Z"
 REGULAR_KNOWLEDGE_ROUTES = {
     ("POST", "/sources"),
@@ -166,6 +167,8 @@ REGULAR_KNOWLEDGE_ROUTES = {
 
 def regular_knowledge_workspace(env):
     """Stay disabled unless the promoted local deployment explicitly commissions storage and search."""
+    if env.get("RECURSION_ENABLE_SJ_KNOWLEDGE") == "1":
+        return UUID(SJ_KNOWLEDGE_WORKSPACE)
     if env.get("RECURSION_ENABLE_PROMOTED_REGULAR_KNOWLEDGE") != "1":
         return None
     return UUID(REGULAR_WORKSPACE)
@@ -202,7 +205,7 @@ def valid_local_experiment_approval(body):
 def regular_feature_for_write(method, path):
     """Identify established routes; never infer admission from a path prefix."""
     if (method, path) in REGULAR_KNOWLEDGE_ROUTES or (
-        method == "POST" and re.fullmatch(r"/sources/[0-9a-f-]{36}/versions", path)
+        method == "POST" and re.fullmatch(r"/sources/[0-9a-f-]{36}/versions|/research/intakes/[0-9a-f-]{36}/run/references", path)
     ) or (method == "PUT" and re.fullmatch(r"/knowledge/index/[0-9a-f-]{36}", path)):
         return "knowledge"
     if (method, path) == ("POST", "/datasets/development-inputs"):

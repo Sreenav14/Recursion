@@ -13,6 +13,7 @@ class RegularWorkflowRoutes(TestCase):
         for method, route in (
             ("POST", "/sources"), ("POST", "/corpora"),
             ("POST", f"/sources/{item}/versions"),
+            ("POST", f"/research/intakes/{item}/run/references"),
             ("PUT", f"/knowledge/index/{item}"),
         ):
             assert regular_feature_for_write(method, route) == "knowledge"

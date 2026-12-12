@@ -615,7 +615,8 @@ def main() -> None:
                 degraded = True
                 logging.warning("Knowledge job needs recovery (%s).", type(error).__name__)
             try:
-                delivered = deliver_finding(connect_control, scope, knowledge_index)
+                if os.environ.get("RECURSION_ENABLE_SJ_KNOWLEDGE") != "1" or scope.workspace_id != fresh_knowledge_workspace:
+                    delivered = deliver_finding(connect_control, scope, knowledge_index)
             except Exception as error:
                 degraded = True
                 logging.warning("Finding delivery needs recovery (%s).", type(error).__name__)

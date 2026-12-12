@@ -452,7 +452,7 @@
       },
       "CampaignCreate": {
         "additionalProperties": false,
-        "description": "A real campaign (C-3): objective, hypothesis, candidate limit,\nbudget and the predeclared minimum gain. No protocol_id \u2014 freezing\na protocol is a separate command with its own payload.",
+        "description": "A real campaign (C-3): objective, hypothesis, candidate limit,\nbudget and the predeclared minimum gain. No protocol_id — freezing\na protocol is a separate command with its own payload.",
         "properties": {
           "budget_limit_micros": {
             "minimum": 0.0,
@@ -4994,6 +4994,11 @@
             "minimum": 1.0,
             "title": "Revision",
             "type": "integer"
+          },
+          "save_public_references": {
+            "default": false,
+            "title": "Save Public References",
+            "type": "boolean"
           }
         },
         "required": [
@@ -5119,6 +5124,11 @@
           "queued_repository_intake": {
             "default": false,
             "title": "Queued Repository Intake",
+            "type": "boolean"
+          },
+          "reference_storage_enabled": {
+            "default": false,
+            "title": "Reference Storage Enabled",
             "type": "boolean"
           },
           "registered_restricted_contracts": {
@@ -13982,6 +13992,120 @@
           }
         },
         "summary": "Start Restricted Execution"
+      }
+    },
+    "/api/v1/workspaces/{workspace_id}/projects/{project_id}/research/intakes/{plan_id}/run/references": {
+      "get": {
+        "operationId": "register_references_api_v1_workspaces__workspace_id__projects__project_id__research_intakes__plan_id__run_references_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "plan_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Plan Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Workspace Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Register References"
+      },
+      "post": {
+        "operationId": "register_references_api_v1_workspaces__workspace_id__projects__project_id__research_intakes__plan_id__run_references_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "plan_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Plan Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Workspace Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Register References"
       }
     },
     "/api/v1/workspaces/{workspace_id}/projects/{project_id}/research/intakes/{plan_id}/sandbox-attempts/{attempt_id}/artifact": {

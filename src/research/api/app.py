@@ -1153,6 +1153,10 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                                     metered_objective_enabled=supported_metered,
                                     local_objective_models=local_models,
                                     objective_public_references_enabled=objective_public_references_enabled,
+                                    reference_storage_enabled=bool(objective_public_references_enabled and
+                                        knowledge_index is not None and (knowledge_index.local_embedding or
+                                        knowledge_index.settings.get("embedding_model") is None) and
+                                        getattr(app.state, "reference_storage_allowed", lambda _: True)(content_scope(proj))),
                                     objective_worker_ready=bool(repository_fixture_enabled and
                                         report_catalog.research_runs.objective_worker_ready(content_scope(proj), who) is True),
                                     model_readiness=ModelReadinessView(
@@ -1171,9 +1175,14 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                                     ))
 
     @app.post(P + "/research/intakes/{plan_id}/approve", response_model=ResearchRun, status_code=202)
-    def approve_research_intake(plan_id: UUID, body: ResearchApproval, proj=Depends(content_project),
+    def approve_research_intake(plan_id: UUID, body: ResearchApproval, tasks: BackgroundTasks, proj=Depends(content_project),
                                 who: Principal = Depends(principal)):
         research_catalog(proj)
+        if body.save_public_references:
+            from .reference_library import after_investigation, check_index
+            check_index(durable_knowledge())
+            tasks.add_task(after_investigation, report_catalog, content_scope(proj), who, plan_id,
+                           store.write_blob, knowledge_index)
         from ..evaluation.registered_decision_contract import LAB_WORKSPACE_ID
         scoped_plan = research_catalog(proj).read(content_scope(proj), who, plan_id)
         if scoped_plan is not None and scoped_plan.objective_review_pending is True:
@@ -1231,6 +1240,19 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
     def get_research_run(plan_id: UUID, proj=Depends(content_project), who: Principal = Depends(principal)):
         research_catalog(proj)
         return report_catalog.research_runs.read(content_scope(proj), who, plan_id)
+
+    @app.get(P + "/research/intakes/{plan_id}/run/references")
+    @app.post(P + "/research/intakes/{plan_id}/run/references")
+    def register_references(request: Request, plan_id: UUID, proj=Depends(content_project), who: Principal = Depends(principal)):
+        from .reference_library import register, registration_status
+        research_catalog(proj)
+        scope = content_scope(proj)
+        run = report_catalog.research_runs.read(scope, who, plan_id)
+        if run is None:
+            raise _not_found("Research run")
+        if request.method == "GET":
+            return registration_status(run, report_catalog, scope, who, durable_knowledge())
+        return register(run, report_catalog, scope, who, store.write_blob, durable_knowledge())
 
     @app.post(P + "/research/intakes/{plan_id}/run/execution", response_model=ResearchRun, status_code=202)
     def start_restricted_execution(plan_id: UUID, body: RestrictedExecutionStart,

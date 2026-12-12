@@ -253,14 +253,19 @@ export class ApiClient {
     )).body;
   }
 
+  async researchReferences(scope: ProjectScope, planId: string, retry = false) {
+    const path = `${projectBase(scope)}/research/intakes/${encodeURIComponent(planId)}/run/references`;
+    return (await this.request<{ status: string }>(path, { method: retry ? "POST" : "GET" })).body;
+  }
+
   async approveResearchPlan(scope: ProjectScope, plan: ResearchPlan,
     modelExecution?: "verified_free" | "approved_budget" | "local_development", modelBudget?: ObjectiveModelBudget,
-    fetchPublicReferences?: boolean, automaticRestrictedExecution?: boolean): Promise<ResearchRun> {
+    fetchPublicReferences?: boolean, automaticRestrictedExecution?: boolean, saveReferences?: boolean): Promise<ResearchRun> {
     return (await this.request<ResearchRun>(`${projectBase(scope)}/research/intakes/${encodeURIComponent(plan.id)}/approve`, {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ plan_sha256: plan.plan_sha256, revision: plan.revision,
         model_execution: modelExecution, model_budget: modelBudget, fetch_public_references: fetchPublicReferences,
-        automatic_restricted_execution: automaticRestrictedExecution }),
+        automatic_restricted_execution: automaticRestrictedExecution, save_public_references: saveReferences }),
     })).body;
   }
 

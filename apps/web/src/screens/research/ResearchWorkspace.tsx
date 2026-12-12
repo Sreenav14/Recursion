@@ -375,7 +375,7 @@ function usd(micros: number) {
   return `$${(micros / 1_000_000).toFixed(6).replace(/0{1,4}$/, "")}`;
 }
 
-export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canControl, archived = false, backgroundIntake = false, modelReadiness, objectiveWorkerReady, objectiveModelReady, modelRequiresBudget, canAuthorizeBudget, publicReferencesEnabled, localObjectiveModels, pythonExperimentAvailable, restrictedExperimentAvailable, automaticPythonModelAvailable, automaticPythonMeteredModelAvailable }: {
+export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canControl, archived = false, backgroundIntake = false, modelReadiness, objectiveWorkerReady, objectiveModelReady, modelRequiresBudget, canAuthorizeBudget, publicReferencesEnabled, referenceStorageEnabled, localObjectiveModels, pythonExperimentAvailable, restrictedExperimentAvailable, automaticPythonModelAvailable, automaticPythonMeteredModelAvailable }: {
   scope: ProjectScope; plan: ResearchPlan; fixtureTitle?: string; canApprove: boolean; canControl?: boolean; archived?: boolean; backgroundIntake?: boolean;
   modelReadiness?: string;
   objectiveWorkerReady?: boolean;
@@ -383,6 +383,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
   modelRequiresBudget?: boolean;
   canAuthorizeBudget?: boolean;
   publicReferencesEnabled?: boolean;
+  referenceStorageEnabled?: boolean;
   localObjectiveModels?: boolean;
   restrictedExperimentAvailable?: boolean;
   pythonExperimentAvailable?: boolean;
@@ -424,6 +425,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
     ? { ...defaultModelBudget, max_calls: 6 } : defaultModelBudget);
   const [spend, setSpend] = useState("");
   const [allowPublic, setAllowPublic] = useState(false);
+  const [saveForPlan, setSaveForPlan] = useState<string | null>(null);
   const spendParts = /^(\d{1,2})(?:\.(\d{1,2}))?$/.exec(spend.trim());
   const spendMicros = spendParts ? Number(spendParts[1]) * 1_000_000 + Number((spendParts[2] ?? "").padEnd(2, "0")) * 10_000 : 0;
   const meteredConsent = automaticPythonModelAvailable !== true && automaticPythonMeteredModelAvailable === true;
@@ -528,6 +530,12 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
       }
       if (!allowModel) return client.approveResearchPlan(scope, plan);
       const readPublic = publicReferencesEnabled === true && allowPublic && !boundedLocalBudget;
+      if (readPublic && referenceStorageEnabled && saveForPlan === plan.id) {
+        const mode = localObjectiveModels ? "local_development" : modelRequiresBudget ? "approved_budget" : "verified_free";
+        const budget = modelRequiresBudget && !localObjectiveModels
+          ? { ...modelBudget, max_spend_micros: spendMicros } : modelBudget;
+        return client.approveResearchPlan(scope, plan, mode, budget, true, canOptIntoExecution && automaticExecution, true);
+      }
       if (canOptIntoExecution && automaticExecution && run.data === null) {
         const mode = localObjectiveModels ? "local_development" : modelRequiresBudget ? "approved_budget" : "verified_free";
         const budget = modelRequiresBudget && !localObjectiveModels
@@ -614,6 +622,21 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
   const study = currentRun?.investigation.evidence?.review_kind === "live_objective_study"
     ? currentRun.investigation.evidence : null;
   const selection = record(study?.experiment_selection);
+  const saving = study?.save_public_references === true && records(study.collected_public_sources).length > 0;
+  const library = useQuery({
+    queryKey: ["research-references", scope.workspaceId, scope.projectId, plan.id],
+    enabled: saving,
+    queryFn: () => client.researchReferences(scope, plan.id),
+    refetchInterval: query => {
+      const status = query.state.data?.status;
+      if (status === "pending" && query.state.dataUpdateCount < 10) return 3000;
+      return status && ["running", "queued", "reconciling"].includes(status) ? 5000 : false;
+    },
+  });
+  const retryReferences = useMutation({
+    mutationFn: () => client.researchReferences(scope, plan.id, true),
+    onSuccess: () => { void library.refetch(); },
+  });
   const modelPlan = record(study?.proposal);
   const adapted = currentRun?.adaptive_followup?.evidence;
   const confirmed = currentRun?.confirmation?.evidence;
@@ -1050,9 +1073,18 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           </p>}
           {publicReferencesEnabled && !boundedLocalBudget &&
             <label className="flex items-start gap-2 text-sm sm:col-span-2">
-              <input type="checkbox" checked={allowPublic} onChange={event => setAllowPublic(event.target.checked)} />
+              <input type="checkbox" checked={allowPublic} onChange={event => {
+                setAllowPublic(event.target.checked);
+                if (!event.target.checked) setSaveForPlan(null);
+              }} />
               Read up to three public HTTPS pages from approved hosts and follow relevant links on those hosts.
               Send their excerpts to the approved model provider.
+            </label>}
+          {referenceStorageEnabled && publicReferencesEnabled && allowPublic && !boundedLocalBudget &&
+            <label className="flex items-start gap-2 text-sm sm:col-span-2">
+              <input type="checkbox" checked={saveForPlan === plan.id}
+                onChange={event => setSaveForPlan(event.target.checked ? plan.id : null)} />
+              Save these excerpts in project knowledge for future research. I have permission to share them with project members.
             </label>}
         </div>}
         {objectiveReview && !pythonEvaluation && plan.generate_workspace && allowModel && !executionConfigured &&
@@ -1106,6 +1138,14 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           researchOnly={plan.domain === "exploratory_research" && !plan.generate_workspace && !plan.decision_benchmark} />}
         {!objectiveReview && <FixtureOutcome confirmation={confirmation} metric={evidence?.metric} path={planPath} />}
         {objectiveReview && <ObjectiveOverview run={run.data} study={study} />}
+        {saving && <section className="grid gap-2 text-sm" aria-live="polite">
+          <strong>Project knowledge</strong>
+          {library.isError ? "Could not check registration." : library.data?.status === "ready"
+            ? "Excerpts saved and searchable." : `Reference registration · ${library.data?.status ?? "checking"}`}
+          {canApprove && !archived && (library.isError || ["pending", "unbuilt", "failed"].includes(library.data?.status ?? "")) &&
+            <Button disabled={retryReferences.isPending} onClick={() => retryReferences.mutate()}>Retry registration</Button>}
+          {retryReferences.isError && <p>Registration failed. Check project storage and indexing access.</p>}
+        </section>}
         {pythonEvaluation && <section className={panel}>
           <h2 className="font-semibold">Proposed Python evaluation</h2>
           {proposedPythonEvaluation ? <>
