@@ -75,3 +75,15 @@ Keep the independent evaluation gate. Only a current, unattached Python evaluati
 The [NOAA surface-flask documentation](https://gml.noaa.gov/aftp/data/trace_gases/co/flask/surface/README_co_surface-flask_ccgg.html) specifies the units for the carbon monoxide series. Require the station, gas, surface sampling program, flask strategy and field declaration when the file has no inline units. The February and March 2024 observations were absent. For this adapter only, use a measured observation 24 months earlier when the 12-month lag is missing and encode the lag length. Require all twelve measured development targets and valid prior observations. Do not fill gaps with estimates. The carbon dioxide series retains its existing lag convention.
 
 The authorized workspace was added only to the import-only list in local configuration. No changes to access for numeric execution, providers, labels or sandbox environments. Waiting for a new independent review after dataset attachment remains mandatory. No additional services or technologies.
+
+### Movie recommendation acquisition gap
+
+An approved planner call identified the correct benchmark category. At preview time the public dataset selector supported two NOAA series. A reproducible recommendation comparison needs authorized interaction data, ranking metrics, a leakage-safe split and a measurable baseline. Synthetic tests cannot establish performance against Netflix.
+
+### Project-driven acquisition and verification
+
+The current plan supplies the objective, constraints, user answers and required resource names. Reuse requires an exact, unique ready import and frozen numeric version in the same authorized project. Ambiguous explicit names stop automatic selection. Adapter rules still use language patterns and cannot resolve arbitrary requests. Neither planner text nor a URL in an objective authorizes a download.
+
+MovieLens uses the official 100K ratings file only. RECURSION_MOVIELENS_RESEARCH_WORKSPACE selects the approved workspace. Verify the release digest before preparation. The adapter uses a chronological 80 percent split, keeps ties together, limits training and candidate inputs to evaluator capacity and hides future grades from candidate features. Results concern a popularity-filtered subset with future positives. This cannot establish production performance. Synthetic fixtures have a deterministic seed and require an explicit request. Keep GroupLens attribution and private noncommercial use restrictions with the dataset.
+
+For new studies, the worker shares the approved token budget across planned calls while preserving provider and cost admission. Earlier job payloads keep their original allowance. Evidence retrieval narrows approved host selection to unresolved needs. Render and export supported scores separately from proposed hypotheses. A quotation match requires a retained source. Runtime enrollment, comparison baselines, holdout permissions and model spending remain independent of dataset authority.

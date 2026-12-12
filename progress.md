@@ -183,3 +183,25 @@ Passed 1,230 backend tests and 214 web tests. An intermittent global shortcut fa
 - planning.md
 - research.md
 - progress.md
+
+### December 11 — Movie recommendation preview and dataset check
+
+One newly approved metered Luna preview returned HTTP 200 and a signed interpretation using 1,104 prompt and 1,137 completion tokens. It requested one clarification and identified comparable movie recommendation data and baseline results as required. Before the adapter change, the selector returned no source for the draft. A scoped read found zero frozen dataset versions in Testing_1. No plan, import or experiment was submitted. This verifies interpretation only. The earlier root validation error was not specific enough to prove which cross-field rule failed.
+
+### December 11 — Parallel project and recovery checks
+
+The signed-in local API returned true for numeric import availability and false for automatic acquisition on the unrelated current Testing_1 plan. The selected primary reports schema 0108. The API, web app, four workers, object storage and search were healthy after the restart. The supervisor had lost live process records. Status now only reads them, and a startup port conflict preserves them.
+
+A real authorized MovieLens download yielded 4,429 training ratings and 20 development cases within the evaluator budget. Explicit simulation yielded 4,000 and 55. Scoped PostgreSQL queue reuse, registration, freeze and replay passed with rollback-only transactions and separate temporary in-memory feature and case stores. Zero project test imports remained. No permanent MovieLens publication, MinIO worker handoff, model call or sandbox run occurred during this pass.
+
+Full offline suites passed with 1,257 backend and 217 web tests. Production web build passed. The subsequent supervisor change passed 20 focused checks. Broker failure and lost acknowledgment tests used mocks. M1 and M2 live acceptance remain open. Further M3 work includes live worker publication, approved ranking baselines and runtime enrollment, general debugging, semantic disagreements and evidence-led revisions.
+
+Changed files by local commit
+
+- 8425fba `src/research/knowledge/requirement_evidence.py` `src/research/orchestration/objective_research.py` `src/research/persistence/research_runs.py` `tests/unit/test_analysis_output_budget.py` `tests/unit/test_requirement_evidence.py`
+- bfefac5 `src/research/api/app.py` `src/research/api/objective_report.py` `tests/unit/test_objective_report.py`
+- e400929 `apps/web/src/screens/research/PublicDatasetSetup.tsx` `apps/web/src/screens/research/ResearchWorkspace.tsx` `src/research/api/app.py` `src/research/api/durable_content.py` `src/research/development/primary_runtime.py` `src/research/evaluation/dataset_discovery.py` `src/research/evaluation/movie_ranking.py` `src/research/evaluation/noaa_monthly_co.py` `src/research/evaluation/noaa_monthly_co2.py` `src/research/knowledge/public_references.py` `tests/unit/test_movie_ranking.py` `tests/unit/test_python_evaluation_api_gate.py`
+- 0c7628a `tests/unit/test_research_notification_recovery.py`
+- 5a9d371 `apps/web/src/screens/research/ResearchWorkPanels.test.tsx` `apps/web/src/screens/research/ResearchWorkPanels.tsx` `src/research/api/objective_report.py` `tests/unit/test_objective_report.py`
+- f47739a `src/research/development/python_baseline_setup.py` `src/research/persistence/python_evaluation_packages.py` `src/research/persistence/research_intake.py` `tests/unit/test_clarified_metric.py`
+- 90f6403 `src/research/development/commands.py` `tests/unit/test_supervisor_state_guard.py`
