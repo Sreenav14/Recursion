@@ -731,15 +731,15 @@ def cmd_up(args) -> int:
                 file=sys.stderr,
             )
             return 1
-    if existing:
-        save_supervisor_state(sup_dir, compose_project=settings.compose_project, records={})
-
     # In particular, never start or reconcile a second Docker stack just to
     # discover that the running app already owns the usual local ports.
     for port_label, port in (("API", settings.api_port), ("Vite", settings.web_port)):
         if is_port_listening("127.0.0.1", port) or not can_bind_loopback(port):
             print(f"Port conflict: 127.0.0.1:{port} ({port_label}) is already in use.", file=sys.stderr)
             return 1
+
+    if existing:
+        save_supervisor_state(sup_dir, compose_project=settings.compose_project, records={})
 
     from . import primary_profile
 
@@ -1037,14 +1037,11 @@ def cmd_status(_args) -> int:
     if not records:
         print("  (none recorded)")
     else:
-        cleaned: dict[str, ManagedProcessRecord] = {}
+        # A restricted status reader may be unable to inspect healthy processes.
+        # Only the owner lifecycle commands should change the supervisor file.
         for name, record in records.items():
-            alive, reason = is_owned_process_alive(record)
+            _, reason = is_owned_process_alive(record)
             print(f"  - {name}: pid={record.pid} status={reason}")
-            if alive:
-                cleaned[name] = record
-        if len(cleaned) != len(records):
-            save_supervisor_state(sup_dir, compose_project=settings.compose_project, records=cleaned)
     return 0
 
 
