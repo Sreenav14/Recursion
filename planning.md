@@ -50,3 +50,7 @@ Update to rows 1–7 and 11–13 above. Startup now checks the scoped login and 
 ### December 12 — Specialist handoffs and workspace navigation
 
 M1 and M2 live acceptance remain open. M3 now includes scoped study memory and an agent overview. Next, verify a fresh authorized multi-specialist run through checkpoint recovery, contradictory claims and report export. Verify a separate approved dataset worker publication and independent experiment before treating the full pipeline as autonomous.
+
+### December 12 - Adaptive routing and bundled experiment approvals
+
+M3 now routes reviewed needs within admitted assignments and separates missing from undelivered evidence. Still open are M1 and M2 live gates, metered multi-agent verification, live dataset registration, and general conflict adjudication.

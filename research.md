@@ -93,3 +93,7 @@ For new studies, the worker shares the approved token budget across planned call
 New live jobs opt into version 1 of the memory projection. Legacy jobs retain their prompt and replay behavior. Unsupported versions are rejected. Rounds publish in assignment order. Follow-ups receive bounded hypotheses, tests, open questions and matched source identifiers. Revalidate project source versions at dispatch, retry and terminal replay. Handoffs describe requested context and do not certify provider receipt. Explicit reversals and source changes remain unresolved until checked. This does not cover semantic contradiction detection or general cross-study recall.
 
 Home uses full-width navigation and a warm dotted illustration, with the objective form and workspace controls aligned. Study pages retain project navigation, prioritize blocked assignments and expose detailed receipts on demand. No change to technologies, provider permissions or execution authority.
+
+### December 12 - Adaptive routing and bundled experiment approvals
+
+Version 2 preserves v1 replay and selects evidence within existing origin and context limits. Only matching, independently recomputable development accuracy comparisons can settle a narrow disagreement. Other claims remain open. The local approval guard recognizes saved registered bundled fixtures with the exact fingerprint, no blocked scope, and no custom workspace, paid calls, external retrieval or automatic restricted execution. The normal API retains membership, revision and digest checks.
