@@ -15,6 +15,35 @@ const path = "/w/w/p/p/research/plan";
 
 afterEach(cleanup);
 
+it("identifies only required evidence gaps and links back to this plan's sources", () => {
+  const { rerender } = render(<ResearchOutputs path={path} study={{
+    collected_project_sources: [{ id: "local" }],
+    specialists: [{ evidence: [{ id: "specialist" }] }],
+    resource_matches: [
+      { required: true, resource: "Missing sample", source_ids: ["unknown"] },
+      { required: true, resource: "Missing sample", source_ids: [] },
+      { required: true, resource: "Covered sample", source_ids: ["specialist"] },
+      { required: false, resource: "Optional control", source_ids: [] },
+    ],
+    citation_audit: [{ claims: [
+      { evidence_id: "local", quote_matched: true },
+      { evidence_id: "local", quote_matched: false },
+      { evidence_id: "unknown", quote_matched: true },
+    ] }],
+  }} />);
+  const review = within(screen.getByRole("region", { name: "Evidence to review" }));
+  expect(review.getByText("Missing sample")).toBeVisible();
+  expect(review.queryByText(/Covered sample|Optional control/)).toBeNull();
+  expect(review.getByText(/Review 2 of 3 quotations/)).toBeVisible();
+  expect(review.getByRole("link")).toHaveAttribute("href", path + "?view=resources");
+  rerender(<ResearchOutputs path={path} study={{
+    collected_public_sources: [{ id: "published" }],
+    resource_matches: [{ required: true, resource: "New sample", source_ids: ["published"] }],
+    citation_audit: [{ claims: [{ evidence_id: "published", quote_matched: true }] }],
+  }} />);
+  expect(screen.queryByRole("region", { name: "Evidence to review" })).toBeNull();
+});
+
 it("counts recorded specialists once and distinguishes investigation from measurements", () => {
   const assignment = (id: string, status: string) => ({
     id, role: id, status, question: "A bounded question", profile: "research", iteration: 0, creation_reason: "Assigned",

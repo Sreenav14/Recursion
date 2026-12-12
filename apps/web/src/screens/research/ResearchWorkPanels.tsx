@@ -3,7 +3,7 @@ import { Bot, ClipboardCheck, Code2, FileText, FlaskConical, Workflow } from "lu
 import type { ResearchExperimentIteration, ResearchRun } from "../../lib/research";
 import { Link } from "../../lib/router";
 import {
-  ExperimentalCode, hasIndependentExperimentResult, ObjectiveAgents, objectiveAgents, records, text,
+  ExperimentalCode, hasIndependentExperimentResult, ObjectiveAgents, objectiveAgents, objectiveSources, records, text,
 } from "./ObjectiveRunViews";
 
 type Study = Record<string, unknown> | null;
@@ -117,6 +117,34 @@ function independentlyMeasured(iteration: ResearchExperimentIteration) {
   });
 }
 
+function EvidenceReview({ study, path }: Pick<WorkPanelProps, "study" | "path">) {
+  const sourceIds = new Set(objectiveSources(study).map(source => text(source.id)).filter(Boolean));
+  const missing = new Set<string>();
+  for (const match of records(study?.resource_matches)) {
+    const resource = text(match.resource)?.trim();
+    if (!resource || match.required !== true) continue;
+    if (!Array.isArray(match.source_ids) || !match.source_ids.some(id => sourceIds.has(id))) missing.add(resource);
+  }
+  const claims = records(study?.citation_audit).flatMap(audit => records(audit.claims));
+  const unchecked = claims.filter(claim =>
+    claim.quote_matched !== true || !sourceIds.has(text(claim.evidence_id))).length;
+  if (!missing.size && !unchecked) return null;
+  return <section aria-label="Evidence to review" className="grid min-w-0 gap-2 text-sm">
+    <h3 className="studio-kicker">Evidence to review</h3>
+    {missing.size > 0 && <>
+      <p>Supply a matching passage for each required resource or revise the scope.</p>
+      <ul className="list-disc break-words pl-5">
+        {[...missing].map(resource => <li key={resource}>{resource}</li>)}
+      </ul>
+    </>}
+    {unchecked > 0 && <p>Review {unchecked} of {claims.length} {claims.length === 1 ? "quotation" : "quotations"}.
+      {" "}Check the original passages before relying on these claims.</p>}
+    {path && <Link className="w-fit font-semibold underline underline-offset-2" to={path + "?view=resources"}>
+      Review resources and citations
+    </Link>}
+  </section>;
+}
+
 export function ResearchOutputs({ study, run, recordId, path, children, reportAvailable = false }: WorkPanelProps & {
   reportAvailable?: boolean;
   children?: ReactNode;
@@ -168,6 +196,7 @@ export function ResearchOutputs({ study, run, recordId, path, children, reportAv
       <h2 className="studio-heading">Outputs and verification</h2>
       <p className="text-sm text-muted">Retained source, independent measurements, and the investigation report are separate records.</p>
       <WorkLedger stages={outputStages} label="Output verification stages" />
+      <EvidenceReview study={study} path={path} />
       {retained.size > 0 && <section aria-label="Retained workspace versions" className="grid min-w-0 gap-2">
         <h3 className="studio-kicker">Retained workspace versions</h3>
         <ol className="min-w-0 divide-y divide-line border-y border-line">

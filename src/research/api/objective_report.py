@@ -74,14 +74,18 @@ def _decision(study, history, missing):
 
 def objective_summary(study, history):
     """Treat quotation matches as traceability checks, never as proof of a claim."""
+    sources = [*study.get("collected_project_sources", []), *study.get("collected_public_sources", [])]
+    for specialist in study.get("specialists", []):
+        sources.extend(specialist.get("evidence", []))
+    retained = {source["id"] for source in sources if source.get("id")}
     missing = [row["resource"] for row in study.get("resource_matches", [])
-               if row.get("required") and not row.get("source_ids") and row.get("resource")]
+               if row.get("required") and retained.isdisjoint(row.get("source_ids") or []) and row.get("resource")]
     claims = [claim for audit in study.get("citation_audit", []) for claim in audit.get("claims", [])]
-    matched = sum(claim.get("quote_matched") is True for claim in claims)
+    unchecked = [claim for claim in claims if claim.get("quote_matched") is not True
+                 or claim.get("evidence_id") not in retained]
     return {
         **_decision(study, history, missing),
         "missing_required_sources": missing,
-        "quotation_checks": {"matched": matched, "unverified": len(claims) - matched},
-        "unverified_source_ids": sorted({claim["evidence_id"] for claim in claims
-                                         if claim.get("quote_matched") is not True and claim.get("evidence_id")}),
+        "quotation_checks": {"matched": len(claims) - len(unchecked), "unverified": len(unchecked)},
+        "unverified_source_ids": sorted({claim["evidence_id"] for claim in unchecked if claim.get("evidence_id")}),
     }

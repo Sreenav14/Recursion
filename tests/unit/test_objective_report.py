@@ -5,7 +5,7 @@ from research.api.objective_report import objective_summary
 
 class ObjectiveReportTests(unittest.TestCase):
     def test_quotes_and_proposed_results_cannot_prove_improvement(self):
-        study = {"citation_audit": [{"claims": [
+        study = {"specialists": [{"evidence": [{"id": "verified"}]}], "citation_audit": [{"claims": [
             {"quote_matched": True, "evidence_id": "verified"},
             {"quote_matched": False, "evidence_id": "missing"},
         ]}], "resource_matches": [{"resource": "Coastal data", "required": True, "source_ids": []},
@@ -17,6 +17,14 @@ class ObjectiveReportTests(unittest.TestCase):
         self.assertEqual(summary["unverified_source_ids"], ["missing"])
         self.assertEqual(summary["missing_required_sources"], ["Coastal data"])
         self.assertIn("Supply", summary["next_step"])
+
+    def test_missing_source_receipt_invalidates_previous_match(self):
+        study = {"citation_audit": [{"claims": [{"quote_matched": True, "evidence_id": "removed"}]}],
+                 "resource_matches": [{"resource": "Inventory", "required": True, "source_ids": ["removed"]}]}
+        summary = objective_summary(study, None)
+        self.assertEqual(summary["missing_required_sources"], ["Inventory"])
+        self.assertEqual(summary["unverified_source_ids"], ["removed"])
+        self.assertEqual(summary["quotation_checks"]["matched"], 0)
 
     def test_development_metric_direction_ties_and_private_fields(self):
         for metric, direction, value, status in [
