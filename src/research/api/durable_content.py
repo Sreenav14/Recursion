@@ -210,8 +210,35 @@ class PostgresContentCatalog:
 
         return self._queue_prepared_inputs(scope, who, key, name, digest, lambda _: (content, spec))
 
+    def named_development_import(self, scope, who, name):
+        """Only resolve an unambiguous, already frozen numeric import in this project."""
+        with self._authorize(scope.workspace_id, who, write=True) as authorized:
+            if not authorized:
+                return None
+            cursor, _ = authorized
+            cursor.execute("""
+                SELECT b.id, b.dataset_id, b.name FROM ar.benchmark_imports b
+                JOIN ar.dataset_versions v ON (v.workspace_id,v.project_id,v.dataset_id) =
+                    (b.workspace_id,b.project_id,b.dataset_id)
+                JOIN ar.projects p ON (p.workspace_id,p.id) = (b.workspace_id,b.project_id)
+                WHERE (b.workspace_id,b.project_id) = (%s,%s) AND p.status='active'
+                    AND b.status='ready' AND lower(b.name)=ANY(%s)
+                    AND v.status='frozen' AND v.corpus_version_id IS NULL
+                LIMIT 2
+            """, (*self._scope(scope), [n.lower() for n in ((name,) if isinstance(name, str) else name)]))
+            rows = cursor.fetchall()
+            if len(rows) > 1:
+                raise Problem(409, "DATASET_NAME_AMBIGUOUS", "Dataset unavailable",
+                              "Select a specific prepared dataset version in this project.")
+            if len(rows) == 1:
+                ident, dataset, title = rows[0]
+                return DatasetImportView(id=ident, dataset_id=dataset, name=title, status="ready")
+        return None
+
     def discover_development_inputs(self, scope, who, key, name, source, fetch):
-        digest = fingerprint(["discover-v1", source])
+        from ..evaluation.dataset_discovery import registered_source
+        adapter = registered_source(source)
+        digest = fingerprint(["discover-v1", source] if not adapter.REVISION else [adapter.REVISION, source])
 
         def reusable(cursor):
             # Only the server discovery path emits this request hash. A name or
@@ -223,12 +250,12 @@ class PostgresContentCatalog:
                     WHERE (r.workspace_id,r.project_id,r.result_id) = (b.workspace_id,b.project_id,b.id)
                       AND r.operation='dataset_import' AND r.request_sha256=%s)
                   AND (b.status='queued' OR (b.status='ready'
-                    AND b.created_at >= now() - interval '24 hours'
+                    AND (%s OR b.created_at >= now() - interval '24 hours')
                     AND EXISTS (SELECT FROM ar.dataset_versions v
                       WHERE (v.workspace_id,v.project_id,v.dataset_id)=(b.workspace_id,b.project_id,b.dataset_id)
                         AND v.status='frozen' AND v.corpus_version_id IS NULL)))
                 ORDER BY (b.status='ready') DESC, b.created_at DESC, b.id LIMIT 1
-            """, (*self._scope(scope), digest))
+            """, (*self._scope(scope), digest, adapter.REVISION is not None))
             return row[0] if (row := cursor.fetchone()) else None
 
         def prepare(existing):
@@ -242,7 +269,8 @@ class PostgresContentCatalog:
                 spec = {"source_sha256": sha256(content).hexdigest()}
                 validated = prepare_development_inputs(content, **spec)
                 declaration = json.loads(validated.source_declaration)
-                if declaration["origin"] != "public_web" or declaration["reference"] != source:
+                expected = adapter.ORIGIN
+                if declaration["origin"] != expected or declaration["reference"] != source:
                     raise ValueError("Unexpected dataset provenance.")
             except (HTTPException, OSError, ValueError) as error:
                 raise Problem(503, "DATASET_SOURCE_UNAVAILABLE", "Dataset unavailable",

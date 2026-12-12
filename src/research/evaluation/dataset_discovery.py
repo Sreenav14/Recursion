@@ -3,38 +3,105 @@
 import re
 from unicodedata import normalize
 
-from . import noaa_monthly_co, noaa_monthly_co2
+from ..knowledge.requirement_evidence import public_lookup_restricted
+from . import movie_ranking, noaa_monthly_co, noaa_monthly_co2
+from .movie_ranking import SyntheticMovies as SyntheticMovies
+
+# Only installed adapters can supply a destination, authorization rule and parser.
+SOURCES = (noaa_monthly_co, noaa_monthly_co2, movie_ranking, SyntheticMovies)
+
+
+def registered_source(reference):
+    return next(source for source in SOURCES if source.SOURCE == reference)
+
+
+def source_allowed(source, scope):
+    import os
+    from urllib.parse import urlsplit
+
+    if source not in SOURCES:
+        return False
+    if source.ORIGIN == "synthetic":
+        return True
+    if source.WORKSPACE_SETTING:
+        return os.environ.get(source.WORKSPACE_SETTING) == str(scope.workspace_id)
+    return urlsplit(source.SOURCE).hostname in os.environ.get("RECURSION_DATASET_PUBLIC_HOSTS", "").split(",")
+
+
+def eligible(plan):
+    if (plan is None or not plan.python_evaluation_draft or plan.development_dataset
+            or plan.superseded_by_id or getattr(plan, "objective_review_pending", False)):
+        return False
+    review = getattr(plan, "objective_understanding", None)
+    return not review or review.interpretation.needs != []
+
+
+def requested_project_names(plan):
+    """A user-supplied reference, never a planner-selected cross-project ID."""
+    if not eligible(plan):
+        return None
+    names = [ref.partition(":")[2].strip() for ref in getattr(plan, "external_references", [])
+             if ref.casefold().startswith("dataset:")]
+    names.extend(re.findall(r'\buse project dataset "([^"\n]{1,120})"', plan.objective, re.I))
+    return names
+
+
+def project_dataset_name(plan):
+    names = requested_project_names(plan) or []
+    return names[0] if len(names) == 1 and names[0] else None
+
+
+def required_resources(plan):
+    if not eligible(plan):
+        return ()
+    review = getattr(plan, "objective_understanding", None)
+    return tuple(n for n in (review.interpretation.needs or []) if n.required) if review else ()
+
+
+def _text(*parts):
+    return normalize("NFKC", " ".join(parts)).casefold()
 
 
 def public_development_source(plan):
-    if (plan is None or not plan.python_evaluation_draft or plan.development_dataset
-            or plan.superseded_by_id or getattr(plan, "objective_review_pending", False)):
-        return None
-    objective = normalize("NFKC", plan.objective).casefold()
-    constraints = " ".join([objective, *getattr(plan, "constraints", [])]).casefold()
-    if re.search(r"\b(?:offline|local.only|no (?:external|network|downloads?|public)|"
-                 r"(?:do not|don't|never) (?:use|fetch|download|retrieve|access) (?:external|public|noaa|data)|"
-                 r"(?:synthetic|uploaded|project) (?:data|datasets?) only)\b", constraints):
+    """Require a unique compatible adapter. Reviewed details cannot replace the user's target."""
+    if not eligible(plan) or requested_project_names(plan):
         return None
     review = getattr(plan, "objective_understanding", None)
-    needs = review.interpretation.needs if review else None
-    if needs == []:
+    answers = [a.answer for a in getattr(review, "clarification_answers", ())]
+    objective = _text(plan.objective, *answers)
+    constraints = list(getattr(plan, "constraints", ()))
+    if review:
+        constraints.extend(getattr(review.interpretation, "declared_constraints", ()))
+        constraints.extend(getattr(review.interpretation, "explicit_constraint_quotes", ()))
+    limits = _text(objective, *constraints)
+    if re.search(r"\b(?:project dataset|no datasets?|only use|use only|private data|proprietary)\b", limits):
         return None
-    # A forecast and its target must come from the objective. Reviewed needs
-    # can supply the station, cadence or provider, never change the target.
-    gases = [bool(re.search(pattern, objective)) for pattern in
-             (r"\b(?:co2|carbon dioxide)\b", r"\b(?:co|carbon monoxide)\b")]
-    if sum(gases) != 1 or not re.search(r"\bforecast(?:s|ing)?\b", objective):
+    generated = bool(re.search(r"\bsynthetic\b", limits))
+    if generated:
+        if (not re.search(r"\b(?:use|generate|create|with|using|on)\s+(?:a\s+)?synthetic\b", limits)
+                or re.search(r"\b(?:no|not|without|never|avoid|don't|real|measured)\s+(?:use\s+)?synthetic\b", limits)):
+            return None
+    elif public_lookup_restricted({"objective": objective, "constraints": constraints}) or re.search(
+                   r"\b(?:offline|local.only|no (?:external|network|downloads?|public|internet)|without (?:network|internet)|"
+                   r"(?:do not|don't|never|without|avoid) (?:use|fetch|download|retrieve|access)\w*|"
+                   r"uploaded (?:data|datasets?)|(?:local|project) (?:data|datasets?) only)\b", limits):
         return None
-    adapter = noaa_monthly_co2 if gases[0] else noaa_monthly_co
-    if adapter.supports_objective(objective):
-        return adapter
-    for need in needs or []:
-        if not need.required:
+
+    needs = required_resources(plan)
+    if review and review.interpretation.needs is not None and not needs:
+        return None
+    descriptions = [_text(n.resource, n.purpose) for n in needs]
+    context = _text(limits, *descriptions)
+    matches = []
+    for source in SOURCES:
+        if (source.ORIGIN == "synthetic") != generated or not source.matches_target(objective):
             continue
-        description = normalize("NFKC", f"{need.resource} {need.purpose}").casefold()
-        if re.search(r"\b(?:co|carbon monoxide)\b" if gases[0] else r"\b(?:co2|carbon dioxide)\b", description):
+        if descriptions and not any(source.matches_resource(d) for d in descriptions):
             continue
-        if adapter.supports_objective(f"{objective} {description}"):
-            return adapter
-    return None
+        if source.conflicts(context):
+            continue
+        if source.supports_objective(objective) or any(
+            source.supports_objective(_text(objective, description)) for description in descriptions
+        ):
+            matches.append(source)
+    return matches[0] if len(matches) == 1 else None

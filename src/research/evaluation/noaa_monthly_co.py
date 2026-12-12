@@ -14,11 +14,27 @@ SOURCE = "https://gml.noaa.gov/aftp/data/trace_gases/co/flask/surface/txt/co_mlo
 NAME = "NOAA Mauna Loa monthly carbon monoxide"
 
 
+ORIGIN = "public_web"
+WORKSPACE_SETTING = None
+REVISION = None
+
+
+def matches_target(text):
+    return bool(re.search(r"\b(?:co|carbon monoxide)\b", text) and re.search(r"\bforecast(?:s|ing)?\b", text))
+
+
+def matches_resource(text):
+    return bool(re.search(r"\b(?:observations?|measurements?|concentrations?|series|datasets?|data|noaa)\b", text))
+
+
+def conflicts(text):
+    return bool(re.search(r"\b(?:co2|carbon dioxide|no noaa|avoid noaa|without noaa)\b", text))
+
+
 def supports_objective(objective):
-    text = normalize("NFKC", objective).lower()
-    return ("noaa" in text and "mauna loa" in text and "forecast" in text
-            and "month" in text and re.search(r"\b(co|carbon monoxide)\b", text)
-            and not re.search(r"\b(co2|carbon dioxide)\b|co₂", text))
+    text = normalize("NFKC", objective).casefold()
+    return (matches_target(text) and not conflicts(text) and "noaa" in text
+            and "mauna loa" in text and "month" in text)
 
 
 def fetch_bundle():

@@ -71,6 +71,47 @@ class PythonEvaluationEntryPointTest(TestCase):
         self.assertIsNone(status.json()["automatic_start"])
         self.catalog.research_runs.approve.assert_not_called()
 
+    def test_required_project_resource_is_reused_before_network_for_arbitrary_domain(self):
+        endpoint = self.path.replace("/python-review", "/public-development-source")
+        self.catalog.content = Mock()
+        data = dict(id=uuid4(), dataset_id=uuid4(), name="Workshop readings", status="ready")
+        self.catalog.content.named_development_import.return_value = data
+        review = SimpleNamespace(interpretation=SimpleNamespace(needs=[
+            SimpleNamespace(resource=data["name"], required=True),
+            SimpleNamespace(resource="Optional reference", required=False),
+        ]))
+        plan = SimpleNamespace(id=self.plan, objective="Estimate machine wear", python_evaluation_draft=True,
+                               development_dataset=None, superseded_by_id=None, objective_understanding=review)
+        self.catalog.research.read.return_value = plan
+        with patch.dict("os.environ", {"RECURSION_ENABLE_NUMERIC_IMPORT": "1"}):
+            self.assertIs(self.client.get(endpoint, headers=_headers()).json(), True)
+            result = self.client.post(endpoint.split("/research/")[0] + "/datasets/development-inputs",
+                                      data={"plan_id": str(self.plan), "name": "Ignored"},
+                                      headers={**_headers(), "Idempotency-Key": str(uuid4())})
+            self.assertEqual(result.json(), {k: str(v) for k, v in data.items()})
+            args = self.catalog.content.named_development_import.call_args.args
+            self.assertEqual((args[0], args[2]), (self.scope, (data["name"],)))
+            plan.objective = 'Use project dataset "First" and use project dataset "Second"'
+            self.assertIs(self.client.get(endpoint, headers=_headers()).json(), False)
+        self.catalog.content.discover_development_inputs.assert_not_called()
+
+    def test_movies_require_explicit_workspace_commissioning_and_synthetic_is_separate(self):
+        endpoint = self.path.replace("/python-review", "/public-development-source")
+        self.catalog.content = Mock()
+        self.catalog.content.numeric_import_ready.return_value = True
+        plan = SimpleNamespace(objective="Create a movie recommendation algorithm", python_evaluation_draft=True,
+                               development_dataset=None, superseded_by_id=None)
+        self.catalog.research.read.return_value = plan
+        with patch.dict("os.environ", {"RECURSION_ENABLE_NUMERIC_IMPORT": "1",
+                                       "RECURSION_DATASET_PUBLIC_HOSTS": "files.grouplens.org",
+                                       "RECURSION_MOVIELENS_RESEARCH_WORKSPACE": str(uuid4())}):
+            self.assertIs(self.client.get(endpoint, headers=_headers()).json(), False)
+            with patch.dict("os.environ", {"RECURSION_MOVIELENS_RESEARCH_WORKSPACE": str(self.scope.workspace_id)}):
+                self.assertIs(self.client.get(endpoint, headers=_headers()).json(), True)
+            plan.objective += " using synthetic data"
+            self.assertIs(self.client.get(endpoint, headers=_headers()).json(), True)
+        self.catalog.content.discover_development_inputs.assert_not_called()
+
     def test_source_availability_checks_exact_plan_without_fetching_or_queueing(self):
         endpoint = self.path.replace("/python-review", "/public-development-source")
         self.catalog.content = Mock()

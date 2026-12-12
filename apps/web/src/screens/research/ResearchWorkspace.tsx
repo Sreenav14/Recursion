@@ -465,7 +465,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
     importer.data === true && !importer.isError, plan.id);
   const setupExplanation = setupBlocker && Object.hasOwn(setupBlockerCopy, setupBlocker)
     ? setupBlockerCopy[setupBlocker] : undefined;
-  const acquiringDataset = canApprove && setupBlocker === "select_development_dataset" && importer.data === true &&
+  const acquiringDataset = canApprove && !archived && !plan.superseded_by_id && setupBlocker === "select_development_dataset" && importer.data === true &&
     publicSource.data === true && !publicSource.isError && !importer.isError;
   const datasetGuidance = setupBlocker === "select_development_dataset" && importer.data !== undefined
     ? importer.data ? "Upload a development bundle under Project resources → Benchmarks."
@@ -800,6 +800,12 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
       </>}>
       {plan.development_dataset && <p className="text-sm text-muted">
         Development dataset: {plan.development_dataset.name} (version {plan.development_dataset.version_id.slice(0, 8)})
+      </p>}
+      {plan.development_dataset?.name.startsWith("MovieLens 100K ·") && <p className="text-sm text-muted">
+        This ranking subset uses historical ratings from GroupLens at the University of Minnesota.
+        Acknowledge GroupLens in publications. Commercial use and redistribution require separate permission.
+        {" "}<a className="underline" href="https://files.grouplens.org/datasets/movielens/ml-100k/README"
+          target="_blank" rel="noreferrer">Dataset terms</a>. Scores apply only to this subset.
       </p>}
       {pythonEvaluation && !currentRun && <PlannedPythonSetup plan={plan} />}
       {execution && <section aria-label="Experiment execution" className="grid gap-2 rounded-md border border-line p-3 text-sm">

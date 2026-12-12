@@ -439,6 +439,7 @@ def build_primary_runtime(root, *, port, revision, old):
     env={k:v for k,v in os.environ.items() if k.upper() in allow}
     env['RECURSION_ENABLE_NUMERIC_IMPORT'] = '1' if numeric_import_enabled else '0'
     env['RECURSION_DATASET_PUBLIC_HOSTS']=old.get('RECURSION_DATASET_PUBLIC_HOSTS','')
+    env['RECURSION_MOVIELENS_RESEARCH_WORKSPACE']=old.get('RECURSION_MOVIELENS_RESEARCH_WORKSPACE','')
     env.update(RECURSION_API_REPORT_CATALOG_DSN=worker_dsn('api'),
         RECURSION_API_S3_ENDPOINT='http://127.0.0.1:19000',RECURSION_API_S3_ACCESS_KEY=keys['storage_api']['user'],
         RECURSION_API_S3_SECRET_KEY=keys['storage_api']['password'],RECURSION_API_JWT_SECRET=jwt_secret,

@@ -1519,13 +1519,21 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         return await run_in_threadpool(idempotent, request, who, f"import_dataset:{scope}", payload, produce,
                                        required=True)
 
-    from ..evaluation.dataset_discovery import public_development_source
+    from ..evaluation.dataset_discovery import (
+        public_development_source, requested_project_names, required_resources, source_allowed,
+    )
 
-    def public_development_source_allowed(source):
-        import os
-        from urllib.parse import urlsplit
-
-        return urlsplit(source.SOURCE).hostname in os.environ.get("RECURSION_DATASET_PUBLIC_HOSTS", "").split(",")
+    def project_input(plan, scope, who):
+        requested = requested_project_names(plan)
+        if requested and (len(requested) != 1 or not requested[0]):
+            raise Problem(409, "DATASET_NAME_AMBIGUOUS", "Dataset unavailable",
+                          "Choose a single named dataset.")
+        names = tuple(requested or (n.resource for n in required_resources(plan)))
+        existing = report_catalog.content.named_development_import(scope, who, names) if names else None
+        if requested and existing is None:
+            raise Problem(409, "DATASET_NAME_UNRESOLVED", "Dataset unavailable",
+                          "Choose one unambiguous prepared dataset in this project.")
+        return existing
 
     @app.get(P + "/datasets/development-inputs", response_model=bool)
     def development_inputs_available(proj=Depends(content_project), who: Principal = Depends(principal)):
@@ -1539,8 +1547,17 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                                             who: Principal = Depends(principal)):
         if not development_inputs_available(proj, who):
             return False
-        source = public_development_source(research_catalog(proj).read(content_scope(proj), who, plan_id))
-        return source is not None and public_development_source_allowed(source)
+        scope = content_scope(proj)
+        plan = research_catalog(proj).read(scope, who, plan_id)
+        try:
+            if project_input(plan, scope, who) is not None:
+                return True
+        except Problem as error:
+            if error.code in ("DATASET_NAME_UNRESOLVED", "DATASET_NAME_AMBIGUOUS"):
+                return False
+            raise
+        source = public_development_source(plan)
+        return source is not None and source_allowed(source, scope)
 
     @app.post(P + "/datasets/development-inputs", response_model=DatasetImportView, status_code=202)
     async def import_development_inputs(
@@ -1561,10 +1578,13 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
             plan = await run_in_threadpool(research_catalog(proj).read, scope, who, plan_id)
             if file is not None or plan is None or not plan.python_evaluation_draft or plan.development_dataset or plan.superseded_by_id:
                 raise Problem(409, "DATASET_PLAN_CHANGED", "Conflict", "Select a current plan that needs a dataset.")
+            existing = await run_in_threadpool(project_input, plan, scope, who)
+            if existing is not None:
+                return existing
             source = public_development_source(plan)
             if source is None:
                 raise Problem(422, "DATASET_SOURCE_UNSUPPORTED", "Dataset unavailable", "No matching public source adapter is registered.")
-            if not public_development_source_allowed(source):
+            if not source_allowed(source, scope):
                 raise Problem(403, "DATASET_SOURCE_DISABLED", "Forbidden", "The public dataset source is disabled on this deployment.")
             result = await run_in_threadpool(report_catalog.content.discover_development_inputs,
                 scope, who, f"discover:{plan.id}", source.NAME, source.SOURCE, source.fetch_bundle)

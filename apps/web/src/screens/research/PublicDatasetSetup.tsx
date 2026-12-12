@@ -14,7 +14,7 @@ export function PublicDatasetSetup({ scope, plan }: { scope: ProjectScope; plan:
   const submit = useMutation({
     mutationFn: () => {
       const form = new FormData();
-      form.set("name", "Public dataset discovery");
+      form.set("name", "Development dataset discovery");
       form.set("plan_id", plan.id);
       return client.importDevelopmentInputs(scope, form, "discover-" + plan.id);
     },
@@ -77,7 +77,7 @@ export function PublicDatasetSetup({ scope, plan }: { scope: ProjectScope; plan:
     {requestReview.isPending ? "Requesting independent review for the revised plan." :
     ready && submit.data?.status === "ready" ? "Reusing the prepared project dataset…" :
     ready ? "Attaching the verified dataset to a plan revision…" :
-    id ? "Waiting for the dataset importer…" : "Checking project datasets before downloading public observations…"}
+    id ? "Waiting for the dataset importer…" : "Checking project datasets and available sources…"}
     <p className="text-muted">Training observations and development targets are kept separate. The revised plan requires a new review.</p>
   </div>;
 }

@@ -67,7 +67,7 @@ class _VisibleText(HTMLParser):
                 self.anchor[1].append(data)
 
 
-def _approved_connection(url, allowed_hosts):
+def _approved_connection(url, allowed_hosts, *, context=None):
     parsed = urlsplit(url)
     if (len(url) > 1000 or parsed.scheme != "https" or parsed.hostname not in allowed_hosts or parsed.username is not None
             or parsed.password is not None or parsed.port not in (None, 443) or parsed.query or parsed.fragment
@@ -78,7 +78,7 @@ def _approved_connection(url, allowed_hosts):
         raise ValueError("The approved host did not resolve exclusively to public addresses.")
     # TLS still verifies the requested hostname. The socket uses the already
     # validated address so a second lookup cannot change the destination.
-    return parsed, _PinnedConnection(parsed.hostname, addresses[0])
+    return parsed, _PinnedConnection(parsed.hostname, addresses[0], context=context)
 
 
 def _passage(text, objective):
@@ -125,8 +125,8 @@ def _fetch(url, allowed_hosts, *, objective=""):
 
 
 class _PinnedConnection(HTTPSConnection):
-    def __init__(self, host, address):
-        super().__init__(host, timeout=4)
+    def __init__(self, host, address, *, context=None):
+        super().__init__(host, timeout=4, context=context)
         self._create_connection = lambda _, timeout, source_address: socket.create_connection(
             (address, 443), timeout, source_address)
 
