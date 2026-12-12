@@ -190,6 +190,25 @@ def valid_local_offline_investigation(body, plan):
                     ("fixture", "fixture_sha256", "snapshot_id", "restricted_contract")))
 
 
+def valid_local_fixture_approval(body, plan):
+    """Only a saved, version-pinned built-in experiment may use this offline path."""
+    from ..evaluation.repository_fixtures import FIXTURES
+
+    if not isinstance(body, dict) or not isinstance(plan, dict):
+        return False
+    if (body.get("model_execution", "offline") != "offline" or body.get("model_budget") is not None
+            or any(body.get(key, False) is not False for key in (
+                "fetch_public_references", "save_public_references", "automatic_restricted_execution"))):
+        return False
+    scope = plan.get("experimental_execution_scope")
+    name = plan.get("fixture")
+    fixture = FIXTURES.get(name) if isinstance(name, str) else None
+    return bool(fixture and isinstance(scope, dict) and scope.get("mode") == "bundled_fixture"
+                and not scope.get("blockers") and plan.get("fixture_sha256") == fixture.fingerprint()
+                and plan.get("snapshot_id") is None and plan.get("restricted_contract") is None
+                and not plan.get("generate_workspace") and not plan.get("python_evaluation_draft"))
+
+
 def valid_local_experiment_approval(body):
     """Enforce the promoted profile's limits for automatic restricted execution."""
     if body.get("model_execution") != "local_development":

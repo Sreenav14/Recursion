@@ -97,6 +97,8 @@ it.each([
   [403, "LAB_ACTION_DISABLED", "Action not available in this lab"],
   [403, "WORKSPACE_KNOWLEDGE_UNAVAILABLE", "Document ingestion is not enabled"],
   [403, "WORKSPACE_EXECUTION_UNAVAILABLE", "Sandbox execution is not enabled"],
+  [422, "OFFLINE_INVESTIGATION_REQUIRED", "This plan cannot run offline"],
+  [422, "BUNDLED_FIXTURE_APPROVAL_REQUIRED", "Bundled experiment unavailable"],
   [422, "LAB_BUDGET_REQUIRED", "Check the research budget"],
 ])("reports a lab rejection (%s, %s) without calling it a network error", async (status, code, title) => {
   vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ code }), { status })));

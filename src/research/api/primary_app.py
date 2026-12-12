@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from research.development.primary_profile import (
     REGULAR_NEW_PROJECTS_SINCE, REGULAR_WORKSPACE, private_directory, regular_feature_for_write, regular_knowledge_workspace,
-    valid_local_experiment_approval, valid_local_offline_investigation,
+    valid_local_experiment_approval, valid_local_fixture_approval, valid_local_offline_investigation,
 )
 from research.development.python_commissioning import commissioned_python_scopes
 from research.development.python_storage_live import public_hot_python_projects
@@ -165,7 +165,12 @@ def create():
             if isinstance(body, dict) and body.get('model_execution', 'offline') == 'offline':
                 scope = PROJECT_PATH.fullmatch(path)
                 plan = await run_in_threadpool(offline_plan, scope['workspace'], scope['project'], suffix.split('/')[-2])
-                if not valid_local_offline_investigation(body, plan):
+                if isinstance(plan, dict) and plan.get("fixture") is not None:
+                    if not await run_in_threadpool(valid_local_fixture_approval, body, plan):
+                        return JSONResponse({"title": "Bundled experiment unavailable",
+                                             "detail": "Review a current bundled experiment without model or external access.",
+                                             "status": 422, "code": "BUNDLED_FIXTURE_APPROVAL_REQUIRED"}, 422)
+                elif not valid_local_offline_investigation(body, plan):
                     return JSONResponse({'title':'Offline investigation required','detail':'Offline approval requires a saved investigation-only plan without model use or external reference reads.','status':422,'code':'OFFLINE_INVESTIGATION_REQUIRED'},422)
             elif isinstance(body, dict) and body.get('automatic_restricted_execution') is True:
                 if regular:

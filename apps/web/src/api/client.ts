@@ -125,6 +125,12 @@ export class ApiClient {
         } else if (response.status === 403 && parsed.code === "WORKSPACE_EXECUTION_UNAVAILABLE") {
           labProblem = { title: "Sandbox execution is not enabled",
             detail: "This workspace still needs an authorized sandbox and independent evaluator." };
+        } else if (response.status === 422 && parsed.code === "OFFLINE_INVESTIGATION_REQUIRED") {
+          labProblem = { title: "This plan cannot run offline",
+            detail: "Review the plan’s execution requirements. Offline investigation requires a saved research-only plan without model or external access." };
+        } else if (response.status === 422 && parsed.code === "BUNDLED_FIXTURE_APPROVAL_REQUIRED") {
+          labProblem = { title: "Bundled experiment unavailable",
+            detail: "Open New objective and review the current bundled experiment. Use its original workload without model or external access." };
         } else if (response.status === 422 && parsed.code === "LAB_BUDGET_REQUIRED") {
           labProblem = { title: "Check the research budget",
             detail: "Use local Luna, up to 24,000 tokens, and at most one follow-up. Turn off external references. A call cap is optional for investigation." };

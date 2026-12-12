@@ -99,6 +99,25 @@ class RegularWorkflowRoutes(TestCase):
             assert any("w.status='active'" in call.args[0] and call.args[1][2] is False for call in eligibility)
             assert connection.__enter__.return_value.execute.call_args.args[1] == (REGULAR_WORKSPACE, str(project), str(plan))
 
+            from research.evaluation.repository_fixtures import DEFAULT_FIXTURE, FIXTURES
+            bundled = {"fixture": DEFAULT_FIXTURE, "fixture_sha256": FIXTURES[DEFAULT_FIXTURE].fingerprint(),
+                       "experimental_execution_scope": {"mode": "bundled_fixture", "blockers": []}}
+            result.fetchone.side_effect = [(True,), (bundled,)]
+            accepted = client.post(path, json=ui_body)
+            assert accepted.status_code == 200
+            assert accepted.json()["model_execution"] == "offline"
+            for patch_plan, patch_request in [
+                ({"fixture_sha256": "bad"}, {}), ({"fixture": "unregistered"}, {}),
+                ({"generate_workspace": True}, {}), ({"snapshot_id": str(uuid4())}, {}),
+                ({"experimental_execution_scope": {"mode": "bundled_fixture", "blockers": ["blocked"]}}, {}),
+                ({}, {"fetch_public_references": True}), ({}, {"automatic_restricted_execution": True}),
+                ({}, {"model_budget": {}}),
+            ]:
+                result.fetchone.side_effect = [(True,), (bundled | patch_plan,)]
+                rejected = client.post(path, json=ui_body | patch_request)
+                assert rejected.status_code == 422
+                assert rejected.json()["code"] == "BUNDLED_FIXTURE_APPROVAL_REQUIRED"
+
             result.fetchone.side_effect = [(True,), ({"generate_workspace": True},)]
             assert client.post(path, json=ui_body).json()["code"] == "OFFLINE_INVESTIGATION_REQUIRED"
 
