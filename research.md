@@ -155,3 +155,6 @@ A fresh Compose database exposed a missing runtime approver role in the administ
 ## 2026-12-13 · Service contract signal
 
 HTTP readiness and database revision alone cannot detect an older API process. Compare the live OpenAPI document with the existing verified snapshot and display mismatch or unavailability in the status command. The comparison diagnoses the API contract only.
+
+## 2026-12-13 · Missing consumer
+The promoted evaluator ran primary_service, while only score_private polled repository confirmations. Investigation and adaptive work succeeded while confirmation stayed queued at attempt zero. After integrating the existing evaluator, the original job 6f87c6b0-228d-4a57-972c-a5c0ea5b2db5 succeeded once. The next confirmation d4b13662-c4bb-49a2-b709-cbccc9e259be completed in 4.3 seconds without restart. These measure fixture operations only.

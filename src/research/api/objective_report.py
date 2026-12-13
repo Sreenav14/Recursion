@@ -109,8 +109,8 @@ def _decision(study, history):
             and _digest(selection.get("cohort_sha256"))):
         return {"status": "development_gain", "conclusion": "A development gain lacks complete confirmation.",
                 "next_step": "Complete validation and holdout checks on the same rule before adoption."}
-    synthesis = study.get("synthesis")
-    if isinstance(synthesis, dict) and synthesis.get("assessment") == "model_self_check":
+    synthesis = _conceptual_synthesis(study.get("synthesis"))
+    if synthesis is not None:
         verdicts = synthesis["criterion_verdicts"]
         review_needed = (study.get("research_status") == "partial"
                          or any(row["verdict"] != "met" for row in verdicts))
@@ -129,6 +129,34 @@ def _decision(study, history):
         "conclusion": "The available evidence does not establish a measured improvement.",
         "next_step": "Review the proposed tests against the success criteria and collect independent evidence.",
     }
+
+
+def _conceptual_synthesis(value):
+    if not isinstance(value, dict) or value.get("assessment") != "model_self_check":
+        return None
+    verdicts = value.get("criterion_verdicts")
+    if not isinstance(verdicts, list) or not 1 <= len(verdicts) <= 6 or any(
+        not isinstance(row, dict) or not isinstance(row.get("criterion"), str) or not row["criterion"].strip()
+        or len(row["criterion"]) > 1200 for row in verdicts
+    ):
+        return None
+    from pydantic import ValidationError
+
+    from ..orchestration.objective_research import ObjectiveSynthesis
+
+    try:
+        parsed = ObjectiveSynthesis.model_validate({
+            "answer": value.get("answer"), "reasoning": value.get("reasoning"), "limitations": value.get("limitations"),
+            "criterion_verdicts": [{k: v for k, v in row.items() if k != "criterion"} for row in verdicts],
+        })
+    except ValidationError:
+        return None
+    if [row.criterion_index for row in parsed.criterion_verdicts] != list(range(len(verdicts))):
+        return None
+    return parsed.model_dump(exclude={"criterion_verdicts"}) | {"criterion_verdicts": [
+        row.model_dump() | {"criterion": stored["criterion"]}
+        for row, stored in zip(parsed.criterion_verdicts, verdicts, strict=True)
+    ]}
 
 
 def objective_summary(study, history):

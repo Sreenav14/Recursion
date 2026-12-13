@@ -2,14 +2,17 @@
 
 import json
 from contextlib import contextmanager
+from typing import NamedTuple
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from ..api.object_storage import ObjectRef, ObjectStorageError, baseline_source_metadata_eligible, sha256_hex
 from ..experiments.research_environment import ExecutionBudget, ResearchResourceBudget
 from ..evaluation.repository_fixtures import DEFAULT_FIXTURE, FIXTURES
 from ..kernel import Problem, fingerprint
-from ..kernel.research_contracts import (ExperimentalExecutionScope, PlannedPythonReferenceBaseline, PlannedScalarReference, RepositorySnapshot,
-                                         RepositoryUpload, ResearchIntake, ResearchPlan, ResearchSource, SourcePath)
+from ..kernel.research_contracts import (
+    ExperimentalExecutionScope, PlannedGeneratedReference, PlannedPythonReferenceBaseline, PlannedScalarReference,
+    RepositorySnapshot, RepositoryUpload, ResearchIntake, ResearchPlan, ResearchSource, SourcePath,
+)
 from ..knowledge.repository_analysis import propose_scope
 from ..knowledge.repository_snapshot import InvalidRepository, inspect_zip, read_source_entry
 from ..orchestration.repository_review import adopt_test_scope
@@ -59,7 +62,63 @@ def _trusted_scalar_reference(cursor, scope, selected, metric):
         return None
 
 
-def _suggest_reference_setup_resources(cursor, scope, selected):
+class GeneratedReferenceSelection(NamedTuple):
+    reference: PlannedGeneratedReference
+    dataset_bytes: int
+    max_candidates: int
+
+
+def _trusted_generated_reference(cursor, scope, selected, metric, *, method, period, source_store):
+    """Propose a comparator using only an exact, scoped importer's public feature object."""
+    if source_store is None:
+        return None
+    from ..evaluation.reference_manifests import propose_development_reference
+    from ..evaluation.research_metrics import MAX_PUBLIC_INPUT_BYTES, _strict_json
+    from ..evaluation.scalar_reference_proposal import scalar_reference_feature_schema
+    from .python_evaluation_packages import NumericDevelopmentFeatureReceipt
+
+    cursor.execute("SELECT to_regprocedure('ar.plan_development_feature_receipt(uuid,uuid,uuid,uuid,text)') IS NOT NULL")
+    if cursor.fetchone() != (True,):
+        return None
+    dataset_id, version_id = UUID(selected["dataset_id"]), UUID(selected["version_id"])
+    cursor.execute("SELECT ar.plan_development_feature_receipt(%s,%s,%s,%s,%s)",
+                   (scope.workspace_id, scope.project_id, dataset_id, version_id, selected["manifest_sha256"]))
+    row = cursor.fetchone()
+    if not row or row[0] is None:
+        return None
+    try:
+        receipt = NumericDevelopmentFeatureReceipt.model_validate(row[0])
+        key = f"research-features/{scope.workspace_id}/{scope.project_id}/{dataset_id}/{version_id}/{receipt.sha256}"
+        if (receipt.key != key or receipt.media_type != "application/json" or not receipt.version_id.isprintable()
+                or receipt.version_id.strip() != receipt.version_id or receipt.version_id.casefold() == "null"
+                or receipt.size_bytes > MAX_PUBLIC_INPUT_BYTES):
+            return None
+        feature = source_store.read(ObjectRef(receipt.bucket, key, receipt.version_id, receipt.sha256, receipt.size_bytes))
+        if type(feature) is not bytes or len(feature) != receipt.size_bytes or sha256_hex(feature) != receipt.sha256:
+            return None
+        document = _strict_json(feature.decode("ascii"))
+        if type(document) is not dict:
+            return None
+        schema = (document.get("schema") if metric.k is not None
+                  else scalar_reference_feature_schema(fingerprint(document["training"])))
+        if type(schema) is not dict or fingerprint(schema) != receipt.schema_sha256:
+            return None
+        manifest = propose_development_reference(feature_bytes=feature, feature_schema=schema,
+                                                 feature_sha256=receipt.sha256, metric=metric,
+                                                 method=method, period=period)
+        reference = PlannedGeneratedReference(
+            method=manifest.method, metric=manifest.metric, k=manifest.k, period=manifest.period,
+            feature_sha256=manifest.feature_sha256, training_sha256=manifest.training_sha256,
+            workspace_version_sha256=manifest.workspace_version_sha256, manifest_sha256=manifest.manifest_sha256,
+            schema_sha256=receipt.schema_sha256,
+        )
+        breadth = max(len(item["candidate_ids"]) for item in document["development"]) if metric.k is not None else 1
+    except (KeyError, TypeError, ValueError, ObjectStorageError):
+        return None
+    return GeneratedReferenceSelection(reference, receipt.size_bytes, breadth)
+
+
+def _suggest_reference_setup_resources(cursor, scope, selected, generated=None):
     """Propose existing small native ceilings, never an authorization or a fallback."""
     from ..persistence.python_evaluation_packages import _pinned_development_split
     split = _pinned_development_split(cursor, scope, selected)
@@ -77,17 +136,20 @@ def _suggest_reference_setup_resources(cursor, scope, selected):
         vcpus=native.vcpus, memory_bytes=native.memory_bytes, overlay_bytes=native.overlay_bytes,
         wall_seconds=native.wall_seconds, command_seconds=native.command_seconds, cpu_seconds=native.cpu_seconds,
         address_space_bytes=native.address_space_bytes, open_files=native.open_files, processes=native.processes,
-        max_file_bytes=native.max_file_bytes, max_dataset_bytes=native.max_input_bytes,
-        max_prediction_bytes=native.max_capture_bytes, max_artifact_bytes=0, max_artifacts=0,
+        max_file_bytes=native.max_file_bytes, max_dataset_bytes=generated.dataset_bytes if generated else native.max_input_bytes,
+        max_prediction_bytes=(native.max_file_bytes if generated and generated.reference.k is not None
+                              else native.max_capture_bytes), max_artifact_bytes=0, max_artifacts=0,
         artifact_retention_seconds=0, max_log_bytes=native.max_capture_bytes,
-        max_evaluation_samples=row[0], max_candidates_per_sample=1, max_evaluation_bytes=native.max_file_bytes,
+        max_evaluation_samples=row[0], max_candidates_per_sample=generated.max_candidates if generated else 1,
+        max_evaluation_bytes=native.max_file_bytes,
     )
 
 
 class PostgresResearchIntake:
-    def __init__(self, authorize, connect=None):
+    def __init__(self, authorize, connect=None, *, source_store=None):
         self._authorize = authorize
         self._connect = connect
+        self._source_store = source_store
 
     @contextmanager
     def _project(self, scope, who, *, write=False):
@@ -496,20 +558,31 @@ class PostgresResearchIntake:
                                 if body.reference_baseline_artifact_id is not None else None)
             suggested_resources = None
             scalar_reference = None
+            generated_reference = None
             if selected_dataset is not None and body.python_evaluation_draft and not review_pending:
+                from ..evaluation.baseline_intent import generated_reference_intent, requires_selected_reference
                 from .python_evaluation_packages import infer_plan_development_metric
                 review = body.objective_understanding
+                answers = review.clarification_answers if review else None
                 metric, _ = infer_plan_development_metric(
-                    cursor, scope, body.objective, selected_dataset,
-                    clarification_answers=review.clarification_answers if review else None)
-                if metric is not None and metric.k is None:
-                    from ..evaluation.baseline_intent import requires_selected_reference
-                    if chosen_reference is None and not requires_selected_reference(
-                        body.objective, review.clarification_answers if review else None, body.constraints
-                    ):
+                    cursor, scope, body.objective, selected_dataset, clarification_answers=answers)
+                if metric is not None:
+                    if chosen_reference is None:
+                        choice = generated_reference_intent(
+                            body.objective, answers, body.constraints, ranking=metric.k is not None)
+                        if choice is not None:
+                            method, period = choice
+                            generated_reference = _trusted_generated_reference(
+                                cursor, scope, selected_dataset, metric, method=method, period=period,
+                                source_store=self._source_store)
+                    if (chosen_reference is None and generated_reference is None and metric.k is None
+                            and not requires_selected_reference(body.objective, answers, body.constraints)):
                         scalar_reference = _trusted_scalar_reference(cursor, scope, selected_dataset, metric.metric)
-                    if (chosen_reference is not None or scalar_reference is not None) and body.python_execution_resources is None:
-                        suggested_resources = _suggest_reference_setup_resources(cursor, scope, selected_dataset)
+                    may_infer_resources = (generated_reference is not None or scalar_reference is not None
+                                           or (chosen_reference is not None and metric.k is None))
+                    if may_infer_resources and body.python_execution_resources is None:
+                        suggested_resources = _suggest_reference_setup_resources(
+                            cursor, scope, selected_dataset, generated_reference)
                         if suggested_resources is not None and suggested_resources.wall_seconds > body.work_limits.max_elapsed_seconds:
                             suggested_resources = None
             evidence, specialist = None, None
@@ -605,6 +678,8 @@ class PostgresResearchIntake:
             data["python_reference_baseline"] = chosen_reference.model_dump(mode="json")
         if scalar_reference is not None:
             data["python_scalar_reference"] = scalar_reference.model_dump(mode="json")
+        if generated_reference is not None:
+            data["python_generated_reference"] = generated_reference.reference.model_dump(mode="json")
         if suggested_resources is not None:
             from dataclasses import asdict
             data["python_execution_resources"] = asdict(suggested_resources)

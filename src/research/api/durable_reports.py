@@ -46,13 +46,13 @@ class PublishedCampaign:
 
 
 class PostgresReportCatalog:
-    def __init__(self, connect, *, semantic_profile=None, research_initiation_outbox=False):
+    def __init__(self, connect, *, semantic_profile=None, research_initiation_outbox=False, source_store=None):
         self._connect = connect
         self._semantic_profile = semantic_profile
         self.content = PostgresContentCatalog(self._authorized, semantic_profile=semantic_profile)
         self.administration = PostgresAdministration(self._authorized)
         self.inspection = PostgresInspection(self._authorized)
-        self.research = PostgresResearchIntake(self._authorized, connect)
+        self.research = PostgresResearchIntake(self._authorized, connect, source_store=source_store)
         self.python_plan_reviews = PythonPlanReviews(self.research._project)
         self.python_evaluation_packages = PythonEvaluationPackages(self.research._project)
         self.research_runs = PostgresResearchRuns(self.research._project, connect,

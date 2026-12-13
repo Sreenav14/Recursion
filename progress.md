@@ -308,3 +308,9 @@ The development status command compares the served OpenAPI document with the che
 - Phase 5. Movie ranking imports record sample coverage and exclusions so scores can be interpreted against the retained population. Candidate inputs exclude protected coverage metadata.
 - Phase 6. Setup shows known data, metric, runtime and baseline blockers together. Approval checks still apply to the exact package.
 - Phase 8. Experiments distinguishes proposals, sandbox attempts and scored candidates. Overview and Findings lead with the answer. All 237 frontend tests and the production build passed.
+
+## 2026-12-13 · Live integration
+- Restored the primary API, UI and four workers. Readiness and served contract passed. Fixed missing evaluator polling. Testing_1 inventory efb85110 recovered across restart (8 to 3 calls, four verified cases). Feature flags 17186de3 completed without restart (6 to 4). No model dispatch or Python sandbox in either fixture.
+- Isolated PostgreSQL recovered the exact dataset attachment twice without duplicate import or transferred consent. Unattended resumption still needs durable owner intent. NOAA c07bf562 lacks an approved seasonal baseline and exact runtime verification.
+- Hardened malformed report handling and removed demo history conflicts. Public evidence requires provenance. Database-only restore passed M1/M2 SQL. Coordinated recovery and remote CI remain open.
+- Final checks passed for 1,323 offline backend tests and 11 frontend routing tests. Live Chrome reload showed 8 to 3 calls with preserved output. Newly created workspaces need a supervisor restart for fixture discovery.

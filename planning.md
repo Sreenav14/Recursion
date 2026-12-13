@@ -110,3 +110,6 @@ Keep production readiness work in phase order. Establish fresh Compose and CI ev
 ## 2026-12-13 · Phase 0 gate update
 
 Project-scoped S3 publication and restart checks passed. Confirm the normal runtime startup and served contract when the active project can be started, and verify the amended workflow on a remote commit. Keep subsequent phase changes separate.
+
+## 2026-12-13 · Live confirmation
+Use the existing evaluator worker and advisory measurement lock for approved bundled confirmations. Pass workspace IDs from shared research discovery at startup and recheck active projects at poll time. A newly created workspace needs a scope refresh on restart. Keep independent Python and NOAA acceptance separate.

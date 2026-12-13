@@ -103,6 +103,24 @@ it.each(["owner", "viewer"] as const)("keeps the project notebook and recent res
   await waitFor(() => expect(notebook.getByRole("link", { name: "Draft in this project" })).toHaveAttribute("aria-current", "page"));
   expect(fetchMock.mock.calls.every(([url]) => !String(url).includes("/projects/other"))).toBe(true);
 });
+it("does not request durable research history on a demo project", async () => {
+  const projectApi = "/api/v1/workspaces/w/projects/demo";
+  localRoute("/w/w/p/demo");
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = input.toString();
+    if (url === "/_local/session") return json({ token: "demo-dev-token" });
+    if (url === "/api/v1/users/me") return json({ id: "demo-user", display_name: "Demo User", workspace_ids: ["w"], workspace_roles: { w: "owner" } });
+    if (url === "/api/v1/workspaces/w") return json({ id: "w", name: "Demo Workspace" });
+    if (url === projectApi) return json({ id: "demo", name: "Demo Project", workspace_id: "w", durable: false, status: "active" });
+    return json({ items: [], next_cursor: null });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  render(<App />);
+  expect(await screen.findByRole("heading", { name: "Demo Project" })).toBeVisible();
+  expect(screen.queryByRole("navigation", { name: "Recent research" })).toBeNull();
+  expect(fetchMock.mock.calls.some(([url]) => String(url).startsWith(projectApi + "/research/intakes"))).toBe(false);
+});
+
 it("shows a workspace project ledger with explicit scope and management consequences", async () => {
   localRoute("/w/ledger");
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {

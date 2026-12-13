@@ -345,6 +345,28 @@ class PlannedScalarReference(Contract):
         return self
 
 
+class PlannedGeneratedReference(Contract):
+    """Importer-verified feature and reproducible comparator pins for review."""
+    method: Literal["seasonal-lag-v1", "last-training-observation-v1", "training-item-popularity-v1"]
+    metric: Literal["mae", "rmse", "recall_at_k", "ndcg_at_k"]
+    k: Annotated[int, Field(ge=1, le=100)] | None
+    period: Annotated[int, Field(ge=1)] | None
+    feature_sha256: Digest
+    training_sha256: Digest
+    schema_sha256: Digest
+    workspace_version_sha256: Digest
+    manifest_sha256: Digest
+
+    @model_validator(mode="after")
+    def matches_method(self):
+        ranking = self.metric in ("recall_at_k", "ndcg_at_k")
+        if ranking != (self.k is not None) or ranking != (self.method == "training-item-popularity-v1"):
+            raise ValueError("The reference method and cutoff must match the evaluation metric.")
+        if (self.method == "seasonal-lag-v1") != (self.period is not None):
+            raise ValueError("Only a seasonal reference has a lag period.")
+        return self
+
+
 class ResearchPlan(Contract):
     id: UUID
     revision: PlanRevision = 1
@@ -383,6 +405,7 @@ class ResearchPlan(Contract):
     development_dataset: PlannedDevelopmentDataset | None = Field(default=None, exclude_if=lambda value: value is None)
     python_reference_baseline: PlannedPythonReferenceBaseline | None = Field(default=None, exclude_if=lambda value: value is None)
     python_scalar_reference: PlannedScalarReference | None = Field(default=None, exclude_if=lambda value: value is None)
+    python_generated_reference: PlannedGeneratedReference | None = Field(default=None, exclude_if=lambda value: value is None)
     python_execution_resources: ResearchResourceBudget | None = Field(default=None, exclude_if=lambda value: value is None)
     _guest_limits = field_validator("python_execution_resources", mode="before")(_decode_guest_resource_request)
     next_action: str

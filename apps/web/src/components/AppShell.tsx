@@ -104,7 +104,7 @@ function ProjectNavigation({ scope, planId, pathname, role }: { scope: ProjectSc
         <Plus size={15} className="shrink-0" aria-hidden /> Draft in this project
       </Link>}
     </nav>
-    <RecentResearch scope={scope} planId={planId} />
+    {project.data?.durable === true && <RecentResearch scope={scope} planId={planId} />}
   </div>;
 }
 function RecentResearch({ scope, planId }: { scope: ProjectScope; planId?: string }) {

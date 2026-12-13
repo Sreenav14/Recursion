@@ -99,5 +99,6 @@ elif sys.argv[1:]==['evaluation']:
             dsn=os.environ['LAB_DISCOVERY_DSN'], environ=dict(os.environ))
     serve_lab_evaluation(workspace_id=w,discover_connect=discovery,evaluation_connect=conn,stop=stop,
                          bind_python_reviews=bind_policies if enabled else None,
+                         fixture_workspaces=tuple(UUID(v) for v in os.environ.get('LAB_FIXTURE_WORKSPACES', '').split(',') if v),
                          import_development=import_development,**opts)
 else: raise RuntimeError('Unknown worker role')

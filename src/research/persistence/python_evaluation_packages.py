@@ -23,6 +23,16 @@ from ..kernel.research_contracts import ClarificationAnswer, Digest, PlanRevisio
 from .execution_profiles import ExecutionProfiles, ProfileRegistration
 from .runtime_catalog import RuntimeCatalog
 
+OBJECT_RANKING_PREDICTION_SCHEMA_SHA256 = fingerprint({
+    "schema": "object-ranking-predictions-v1",
+    "encoding": "utf-8",
+    "format": "strict-json",
+    "shape": "ordered-array",
+    "length": "exact-development-cohort-size",
+    "item": {"type": "ordered-array", "unique": True, "maximum_length": "approved-cutoff",
+             "items": "approved-candidate-identifiers"},
+})
+
 if TYPE_CHECKING:
     from ..development.reusable_python_policy import ReusablePythonPolicy
 
@@ -262,14 +272,59 @@ def read_numeric_development_feature(cursor, scope, profile):
     return receipt
 
 
-def _check_numeric_development_feature(cursor, scope, request, environment):
+def baseline_prediction_schema(spec):
+    from ..evaluation.object_research_metrics import OBJECT_SCALAR_PREDICTION_SCHEMA_SHA256
+
+    return (OBJECT_SCALAR_PREDICTION_SCHEMA_SHA256 if spec.k is None
+            else OBJECT_RANKING_PREDICTION_SCHEMA_SHA256)
+
+
+def _read_generated_reference_pin(cursor, scope, plan_id, plan_sha):
+    cursor.execute("SELECT to_regprocedure('ar.python_generated_reference_pin(uuid,uuid,uuid,text)') IS NOT NULL")
+    if cursor.fetchone() != (True,):
+        return None
+    cursor.execute("SELECT ar.python_generated_reference_pin(%s,%s,%s,%s)",
+                   (scope.workspace_id, scope.project_id, plan_id, plan_sha))
+    row = cursor.fetchone()
+    return row[0] if row else None
+
+
+def _check_generated_reference(raw, proposal, receipt, *, manifest_sha, workspace_sha, output_schema=None):
+    """Rebuild the exact registered template. A pin is not execution consent."""
+    from ..evaluation.reference_manifests import reference_manifest_from_pins
+    from ..kernel.research_contracts import PlannedGeneratedReference
+
+    recipe = PlannedGeneratedReference.model_validate(raw)
+    spec = ResearchMetricSpec(proposal.metric, proposal.k)
+    if (receipt is None or (recipe.metric, recipe.k) != (spec.metric, spec.k)
+            or (recipe.feature_sha256, recipe.schema_sha256) != (receipt.sha256, receipt.schema_sha256)
+            or (output_schema is not None and output_schema != baseline_prediction_schema(spec))):
+        raise PermissionError("The generated baseline does not match its exact feature or metric pins")
+    built = reference_manifest_from_pins(method=recipe.method, feature_sha256=recipe.feature_sha256,
+                                         training_sha256=recipe.training_sha256, metric=spec, period=recipe.period)
+    if ((built.manifest_sha256, built.workspace_version_sha256)
+            != (recipe.manifest_sha256, recipe.workspace_version_sha256)
+            or (manifest_sha, workspace_sha) != (recipe.manifest_sha256, recipe.workspace_version_sha256)):
+        raise PermissionError("The generated baseline does not match its canonical template")
+
+
+def _check_numeric_development_feature(cursor, scope, request, environment, *, plan_id=None, plan_sha=None):
     receipt = read_numeric_development_feature(cursor, scope, request.profile)
-    if receipt is None:
-        return  # Legacy manually reviewed packages retain their approved path.
     ds = environment.datasets[0]
-    if (receipt.model_dump(exclude={"schema_sha256", "media_type"}) != request.feature_object.model_dump()
-            or (receipt.schema_sha256, receipt.media_type) != (ds.schema_sha256, ds.media_type)):
+    if receipt is not None and (
+        receipt.model_dump(exclude={"schema_sha256", "media_type"}) != request.feature_object.model_dump()
+        or (receipt.schema_sha256, receipt.media_type) != (ds.schema_sha256, ds.media_type)
+    ):
         raise PermissionError("The evaluation package does not match its imported feature receipt")
+    generated = _read_generated_reference_pin(cursor, scope, plan_id, plan_sha) if plan_id is not None else None
+    if generated is not None:
+        _check_generated_reference(
+            generated, request.proposal, receipt,
+            manifest_sha=request.profile.workspace_manifest_sha256,
+            workspace_sha=request.baseline_manifest.get("version_sha256"),
+            output_schema=request.profile.output_schema_sha256,
+        )
+    return generated is not None
 
 
 class PythonObjectiveEvaluationRequirements(Contract):
@@ -431,6 +486,10 @@ def prepare_python_baseline(
         receipt = read_numeric_development_feature(cursor, scope, dataset)
         if receipt is None:
             return None  # No invented/backfilled feature pin for a legacy import.
+        generated = _read_generated_reference_pin(cursor, scope, plan_id, plan_sha256)
+        if generated is not None:
+            _check_generated_reference(generated, proposal, receipt, manifest_sha=baseline_manifest_sha256,
+                                       workspace_sha=baseline_version_sha256)
         runtime = RuntimeCatalog.approved(cursor, scope, transport.expected_image_ref).get(runtime_sha256)
         if (runtime is None or runtime.digest != runtime_sha256 or runtime.image_ref != transport.expected_image_ref
                 or not RuntimeCatalog._python_eligible(runtime)):
@@ -596,7 +655,8 @@ class PythonEvaluationPackages:
                 cursor.execute("""
                     SELECT i.plan_sha256,(i.plan->>'revision')::bigint,i.plan->>'objective',i.plan->'development_dataset',
                            i.plan->'python_reference_baseline',i.plan->'python_execution_resources',i.plan->'python_scalar_reference',
-                           i.plan#>'{objective_understanding,clarification_answers}',i.plan->'constraints'
+                           i.plan#>'{objective_understanding,clarification_answers}',i.plan->'constraints',
+                           i.plan->'python_generated_reference'
                     FROM ar.research_intakes i JOIN ar.python_plan_review_requests q
                       ON (i.workspace_id,i.project_id,i.id,i.plan_sha256)=(q.workspace_id,q.project_id,q.plan_id,q.plan_sha256)
                     JOIN ar.memberships m ON m.workspace_id=i.workspace_id AND m.user_id=%s AND m.role='owner'
@@ -646,6 +706,18 @@ class PythonEvaluationPackages:
                         raise Problem(409, "PYTHON_PACKAGE_REFERENCE_CHANGED", "Conflict",
                                       "Use the exact reference workspace pinned by the research plan.")
                 recipe = saved_plan[6] if len(saved_plan) > 6 else None
+                generated = saved_plan[9] if len(saved_plan) > 9 else None
+                if generated is not None:
+                    if source is not None or recipe is not None:
+                        raise PermissionError("The plan selected conflicting reference sources")
+                    _check_generated_reference(
+                        generated, request.proposal,
+                        SimpleNamespace(sha256=request.feature_object.sha256,
+                                        schema_sha256=environment.datasets[0].schema_sha256),
+                        manifest_sha=request.profile.workspace_manifest_sha256,
+                        workspace_sha=request.baseline_manifest.get("version_sha256"),
+                        output_schema=request.profile.output_schema_sha256,
+                    )
                 if recipe is not None:
                     from ..evaluation.baseline_intent import requires_selected_reference
                     if requires_selected_reference(saved_plan[2], saved_plan[7] if len(saved_plan) > 7 else None,
@@ -747,7 +819,7 @@ def _restore_request(draft, plan_sha):
 
 def reviewable_package_storage_ready(transport):
     """Allow least-privilege storage bootstrap for exact intact inputs, not execution."""
-    for _, plan_sha, package_sha, slug, rev, contract, draft, raw_cases, rows_expected in _read_pending(transport, 4):
+    for plan_id, plan_sha, package_sha, slug, rev, contract, draft, raw_cases, rows_expected in _read_pending(transport, 4):
         try:
             request = _restore_request(draft, plan_sha)
             env, payload = _packet(transport.scope, request)
@@ -755,7 +827,8 @@ def reviewable_package_storage_ready(transport):
                 continue
             _case_descriptor(transport.scope, raw_cases, env, request.profile.development_split_id, rows_expected)
             with transport._transaction(evaluating=True) as cursor:
-                _check_numeric_development_feature(cursor, transport.scope, request, env)
+                _check_numeric_development_feature(cursor, transport.scope, request, env,
+                                                   plan_id=plan_id, plan_sha=plan_sha)
                 if (request.approved_baseline_contract_sha256 is not None
                         and (request.approved_baseline_contract_sha256 != contract
                              or _resolve_designated_baseline(cursor, transport.scope, request) is None)):
@@ -800,12 +873,17 @@ def work_python_evaluation_package(transport, *, case_store, limit=4):
                     metric = ResearchMetricSpec(request.proposal.metric, request.proposal.k)
                     cohort = object_development_cohort_sha256(
                         environment=env, spec=metric, development_split_id=split, cases=cases)
+                    if (metric.k is not None
+                            and request.profile.output_schema_sha256 == OBJECT_RANKING_PREDICTION_SCHEMA_SHA256
+                            and any(len(row["candidate_ids"]) < metric.k for row in cases)):
+                        raise ValueError("The approved ranking cutoff exceeds a development candidate universe")
                 except (ValueError, RecursionError):
                     if decide_review(transport, plan_id, plan_sha, decline_reason="policy_mismatch"):
                         return True
                     continue
             with transport._transaction(evaluating=True) as cursor:
-                _check_numeric_development_feature(cursor, transport.scope, request, env)
+                _check_numeric_development_feature(cursor, transport.scope, request, env,
+                                                   plan_id=plan_id, plan_sha=plan_sha)
                 if not RuntimeCatalog.match_environment(cursor, transport.scope, env, request=request.proposal.runtime_request):
                     continue
                 registration = ExecutionProfiles.read_registered(cursor, transport.scope, slug, rev)
@@ -883,7 +961,7 @@ def resolve_approved_package_policy(cursor, scope, plan_id, plan_sha):
         if (not re.fullmatch(r"[a-f0-9]{64}", cohort)
                 or not _approved_package_pins_live(cursor, scope, request, env, digest)):
             return ApprovedPackageResolution("invalid")
-        _check_numeric_development_feature(cursor, scope, request, env)
+        _check_numeric_development_feature(cursor, scope, request, env, plan_id=plan_id, plan_sha=plan_sha)
         manifest = json.dumps(request.baseline_manifest, sort_keys=True, separators=(",", ":"),
                               ensure_ascii=False).encode("utf-8")
         policy = ReusablePythonPolicy(scope, _selection(request.proposal), env,
@@ -918,7 +996,7 @@ def _approved_reusable_package(cursor, scope, plan_id, plan_digest, *, expected_
                 or (expected_image is not None and environment.image_ref != expected_image)
                 or not _approved_package_pins_live(cursor, scope, request, environment, profile_sha)):
             return None
-        _check_numeric_development_feature(cursor, scope, request, environment)
+        _check_numeric_development_feature(cursor, scope, request, environment, plan_id=plan_id, plan_sha=plan_digest)
     except (AttributeError, KeyError, TypeError, ValueError, PermissionError):
         return None
     return source_plan, package_sha

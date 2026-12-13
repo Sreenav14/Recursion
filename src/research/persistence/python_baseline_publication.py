@@ -6,8 +6,8 @@ import re
 from uuid import UUID
 
 from ..api.object_storage import ObjectRef
-from ..evaluation.object_research_metrics import OBJECT_NUMERIC_EVALUATOR_VERSION, OBJECT_SCALAR_PREDICTION_SCHEMA_SHA256
-from ..evaluation.research_metrics import _strict_json
+from ..evaluation.object_research_metrics import OBJECT_NUMERIC_EVALUATOR_VERSION
+from ..evaluation.research_metrics import ResearchMetricSpec, _strict_json
 from ..experiments.microsandbox_local import _VERSION as MICROSANDBOX_VERSION
 from ..experiments.research_environment import MIB
 from ..kernel import Scope, fingerprint
@@ -16,7 +16,8 @@ from .execution_profiles import ExecutionProfiles, ProfileRegistration
 from .object_research_launch import OBJECT_RESEARCH_ADAPTER
 from .python_evaluation_packages import (
     PreparedPythonBaseline, PythonEvaluationPackageRequest, PythonEvaluationPackages, _canonical_python_baseline,
-    _packet, _pinned_development_split, _receipt_exists, objective_evaluation_requirements,
+    _check_generated_reference, _packet, _pinned_development_split, _receipt_exists, baseline_prediction_schema,
+    infer_development_metric,
 )
 from .runtime_catalog import RuntimeCatalog
 
@@ -190,7 +191,7 @@ def _registered_baseline_pair(cursor, prepared, *, artifacts, reader):
 def settle_python_baseline_package(control_connect, *, prepared, artifacts, manifest_reader):
     """Register the draft only; the existing independent 0101 worker decides it.
 
-    Protocol pins come from the concrete native runner and scalar evaluator.
+    Protocol pins come from the concrete native runner and selected evaluator.
     Neither a profile draft nor its package is execution consent or a score.
     """
     if (type(prepared) is not PreparedPythonBaseline or type(artifacts) is not tuple or len(artifacts) != 2
@@ -198,12 +199,13 @@ def settle_python_baseline_package(control_connect, *, prepared, artifacts, mani
         raise ValueError("Two exact independently settled baseline artifact identifiers are required")
     if not callable(getattr(manifest_reader, "copy_verified", None)):
         return None  # No scoped readback capability on the control lane.
-    if prepared.proposal.metric not in ("mae", "rmse"):
-        return None  # Numeric development import records scalar cases, not ranked universes.
     env = prepared.environment
     dataset, = env.datasets
     budget = env.resources
     manifest, provenance = prepared.artifacts
+    metric = ResearchMetricSpec(prepared.proposal.metric, prepared.proposal.k)
+    if metric.k is not None and metric.k > budget.max_candidates_per_sample:
+        return None  # The requested cutoff cannot fit the exact review limits.
     profile = ProfileRegistration(
         profile="baseline-" + _handoff_digest(prepared)[:40], revision=1,
         workspace_manifest_id=artifacts[0], workspace_manifest_sha256=manifest.sha256,
@@ -213,7 +215,7 @@ def settle_python_baseline_package(control_connect, *, prepared, artifacts, mani
         development_split_id=prepared.development_split_id, development_split_sha256=prepared.development_split_sha256,
         execution_adapter=OBJECT_RESEARCH_ADAPTER, runtime_version=MICROSANDBOX_VERSION, image_digest=env.image_digest,
         evaluator_adapter="numeric-metrics", evaluator_version=OBJECT_NUMERIC_EVALUATOR_VERSION,
-        output_schema_sha256=OBJECT_SCALAR_PREDICTION_SCHEMA_SHA256,
+        output_schema_sha256=baseline_prediction_schema(metric),
         max_seconds=budget.wall_seconds, max_memory_mib=budget.memory_bytes // MIB, max_disk_mib=budget.overlay_bytes // MIB,
         max_cpus=budget.vcpus, max_output_bytes=budget.max_prediction_bytes,
     )
@@ -228,7 +230,8 @@ def settle_python_baseline_package(control_connect, *, prepared, artifacts, mani
             return None
         cursor.execute("""
             SELECT q.requested_by,(i.plan->>'revision')::bigint,i.plan->>'objective',
-                   i.plan->'development_dataset',i.plan->'python_execution_resources',i.plan->'python_scalar_reference'
+                   i.plan->'development_dataset',i.plan->'python_execution_resources',i.plan->'python_scalar_reference',
+                   i.plan->'python_generated_reference',i.plan#>'{objective_understanding,clarification_answers}'
             FROM ar.research_intakes i
             JOIN ar.python_plan_review_requests q
               ON (q.workspace_id,q.project_id,q.plan_id,q.plan_sha256)=(i.workspace_id,i.project_id,i.id,i.plan_sha256)
@@ -238,7 +241,7 @@ def settle_python_baseline_package(control_connect, *, prepared, artifacts, mani
             CROSS JOIN LATERAL ar.python_plan_review_view(i.workspace_id,i.project_id,i.id,i.plan_sha256) review
             WHERE (i.workspace_id,i.project_id,i.id,i.plan_sha256)=(%s,%s,%s,%s)
               AND i.plan->'python_evaluation_draft'='true'::jsonb AND review.status='pending'
-              AND ((i.plan->'python_scalar_reference' IS NULL
+              AND ((i.plan->'python_scalar_reference' IS NULL AND i.plan->'python_generated_reference' IS NULL
                     AND src.bucket='ar-artifacts' AND src.kind='manual_evidence'
                     AND src.status='ready' AND src.media_type='application/json'
                     AND (src.retention_until IS NULL OR src.retention_until>clock_timestamp())
@@ -247,8 +250,11 @@ def settle_python_baseline_package(control_connect, *, prepared, artifacts, mani
                     AND src.object_version=i.plan#>>'{python_reference_baseline,object_version}'
                     AND src.media_type=i.plan#>>'{python_reference_baseline,media_type}'
                     AND to_jsonb(src.size_bytes)=i.plan#>'{python_reference_baseline,size_bytes}')
-                   OR (src.id IS NULL AND i.plan->'python_reference_baseline' IS NULL
-                       AND jsonb_typeof(i.plan->'python_scalar_reference')='object'))
+                   OR (src.id IS NULL AND i.plan->'python_reference_baseline' IS NULL AND
+                        ((jsonb_typeof(i.plan->'python_scalar_reference')='object'
+                          AND i.plan->'python_generated_reference' IS NULL)
+                         OR (jsonb_typeof(i.plan->'python_generated_reference')='object'
+                             AND i.plan->'python_scalar_reference' IS NULL))))
               AND NOT EXISTS (SELECT FROM ar.research_intakes n
                    WHERE (n.workspace_id,n.project_id,n.supersedes_plan_id)=(i.workspace_id,i.project_id,i.id))
               AND NOT EXISTS (SELECT FROM ar.research_runs r
@@ -259,6 +265,8 @@ def settle_python_baseline_package(control_connect, *, prepared, artifacts, mani
             return None
         actor, rev, objective, selected, resources = row[:5]
         designed_recipe = row[5] if len(row) > 5 else None
+        generated_recipe = row[6] if len(row) > 6 else None
+        answers = row[7] if len(row) > 7 else None
         if (type(actor) is not UUID or not actor.int or type(selected) is not dict
                 or (selected.get("dataset_id"), selected.get("version_id"), selected.get("manifest_sha256"))
                    != (str(dataset.dataset_id), str(dataset.version_id), prepared.dataset_manifest_sha256)
@@ -273,8 +281,20 @@ def settle_python_baseline_package(control_connect, *, prepared, artifacts, mani
                         trusted_recipe.feature_sha256) != (manifest.sha256, prepared.workspace_version_sha256,
                                                          prepared.feature_object.sha256)):
                 return None
-        requirements = objective_evaluation_requirements(objective, verified_scalar=designed_recipe is not None)
-        if (requirements.metric, requirements.cutoff) != (prepared.proposal.metric, prepared.proposal.k):
+        if generated_recipe is not None:
+            from types import SimpleNamespace
+
+            try:
+                _check_generated_reference(
+                    generated_recipe, prepared.proposal,
+                    SimpleNamespace(sha256=dataset.content_sha256, schema_sha256=dataset.schema_sha256),
+                    manifest_sha=manifest.sha256, workspace_sha=prepared.workspace_version_sha256,
+                    output_schema=profile.output_schema_sha256,
+                )
+            except (ValueError, PermissionError):
+                return None
+        if infer_development_metric(objective, verified_scalar=designed_recipe is not None,
+                                    clarification_answers=answers) != metric:
             return None  # Ambiguous metrics require the existing explicit independent review path.
         if (not RuntimeCatalog.match_environment(cursor, scope, env, request=prepared.proposal.runtime_request)
                 or _pinned_development_split(cursor, scope, selected)

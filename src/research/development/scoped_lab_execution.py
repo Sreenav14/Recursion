@@ -21,6 +21,8 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from ..evaluation.object_research_worker import work_object_evaluation
+from ..evaluation.repository_confirmation import work_repository_confirmation
+from ..persistence.experiment_slot import experiment_slot
 from ..evaluation.restricted_execution_worker import RestrictedEvaluationPoller
 from ..experiments.microsandbox_local import _VERSION
 from ..experiments.python_workspace import validate_python_image
@@ -523,7 +525,35 @@ def _serve_development_import(import_development, stop):
         stop.wait(_POLL_SECONDS)
 
 
-def serve_lab_evaluation(*, workspace_id, discover_connect, evaluation_connect, stop,
+def _confirm_fixtures(workspaces, discover_connect, evaluation_connect, worker_id):
+    """Discover only due bundled confirmations. Claim and score under the evaluator role."""
+    pending = []
+    with discover_connect() as discovery:
+        for workspace in workspaces:
+            with discovery.transaction(), discovery.cursor() as cursor:
+                cursor.execute("SELECT set_config('app.workspace_id', %s, true)", (str(workspace),))
+                cursor.execute("""
+                    SELECT DISTINCT j.project_id FROM ar.jobs j
+                    JOIN ar.projects p ON (p.workspace_id,p.id)=(j.workspace_id,j.project_id)
+                    JOIN ar.workspaces w ON w.id=p.workspace_id
+                    JOIN ar.research_runs r ON (r.workspace_id,r.project_id,r.confirmation_job_id)
+                        =(j.workspace_id,j.project_id,j.id)
+                    WHERE j.workspace_id=%s AND p.status='active' AND w.status='active'
+                      AND j.job_type='repository_fixture_confirmation' AND r.control_state='running'
+                      AND ((j.status='queued' AND j.run_after <= now()) OR j.status='reconciling'
+                           OR (j.status='running' AND j.lease_until <= now()))
+                """, (workspace,))
+                pending.extend(Scope(workspace_id=workspace, project_id=row[0]) for row in cursor.fetchall())
+    if pending:
+        with evaluation_connect() as evaluator:
+            for scope in pending:
+                with experiment_slot(evaluator) as acquired:
+                    if not acquired:
+                        return
+                    work_repository_confirmation(evaluator, scope=scope, worker_id=worker_id)
+
+
+def serve_lab_evaluation(*, workspace_id, discover_connect, evaluation_connect, stop, fixture_workspaces=(),
                          object_eligible=None, object_stores_for_scope=None,
                          object_image_for_scope=None, object_approved_environment=None, additional_python_scopes=None,
                          bind_python_reviews=None, object_images_for_scope=None, import_development=None):
@@ -546,8 +576,16 @@ def serve_lab_evaluation(*, workspace_id, discover_connect, evaluation_connect, 
                 if import_development is not None else None)
     if importer is not None:
         importer.start()
+    confirmation_worker = f"private-evaluator:{uuid4()}"
+    next_confirmation = 0.0
     try:
         while not stop.is_set():
+            if fixture_workspaces and monotonic() >= next_confirmation:
+                try:
+                    _confirm_fixtures(fixture_workspaces, discover_connect, evaluation_connect, confirmation_worker)
+                except Exception as exc:
+                    logging.warning("Bundled fixture confirmation unavailable (%s)", type(exc).__name__)
+                next_confirmation = monotonic() + 5
             try:
                 poller.poll(stop)
             except Exception:

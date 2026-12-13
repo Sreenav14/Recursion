@@ -234,6 +234,7 @@ def build_configured_application(
         report_catalog = PostgresReportCatalog(
             connect_base,
             semantic_profile=local_vectors.profile_id if local_vectors else None,
+            source_store=store.objects if s3_client is not None else None,
             research_initiation_outbox=(source_env.get("RECURSION_RESEARCH_INITIATION_OUTBOX") == "1"
                                         or source_env.get("KAFKA_ENABLED", "").strip().lower() in ("1", "true")),
         )

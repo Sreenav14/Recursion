@@ -9,6 +9,27 @@ from research.kernel import Scope
 
 
 class LabScopeTests(TestCase):
+    def test_fixture_confirmation_is_scoped_and_uses_independent_slot(self):
+        workspace, project = uuid4(), uuid4()
+        cursor, discovery, evaluator = Mock(), Mock(), Mock()
+        discovery.transaction.return_value = nullcontext()
+        discovery.cursor.return_value = nullcontext(cursor)
+        for rows, acquired in (([], True), ([(project,)], False), ([(project,)], True)):
+            cursor.fetchall.return_value = rows
+            connect = Mock(return_value=nullcontext(evaluator))
+            with (
+                patch.object(lab, "experiment_slot", return_value=nullcontext(acquired)),
+                patch.object(lab, "work_repository_confirmation") as confirm,
+            ):
+                lab._confirm_fixtures([workspace], lambda: nullcontext(discovery), connect, "worker")
+                self.assertEqual(cursor.execute.call_args.args[1], (workspace,))
+                self.assertEqual(connect.called, bool(rows))
+                if rows and acquired:
+                    confirm.assert_called_once_with(evaluator, scope=Scope(
+                        workspace_id=workspace, project_id=project), worker_id="worker")
+                else:
+                    confirm.assert_not_called()
+
     def test_discovery_refuses_any_wrong_workspace_before_dispatch(self):
         workspace = uuid4()
         valid = Scope(workspace_id=workspace, project_id=uuid4())

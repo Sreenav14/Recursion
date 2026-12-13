@@ -476,6 +476,13 @@ def build_primary_runtime(root, *, port, revision, old):
             raise RuntimeError('Invalid SJ_Test document commissioning marker')
         regular_knowledge = {'RECURSION_ENABLE_SJ_KNOWLEDGE':'1'}
     env.update(model | search_env('search_api') | {'KAFKA_ENABLED':'0'} | python_env | regular_knowledge)
+    # Pass scope IDs only. The independent evaluator never receives the research login.
+    from ..persistence.research_worker_scopes import shared_research_scopes
+
+    def research_connection():
+        return psycopg.connect(worker_dsn('research'), connect_timeout=4, autocommit=True)
+
+    fixture_workspaces = sorted({str(scope.workspace_id) for scope in shared_research_scopes(research_connection)})
     worker_base={k:v for k,v in env.items() if k.upper() in allow or k in {'PYTHONPATH','PYTHONDONTWRITEBYTECODE'}}
     # Reuse the existing Postgres saver but this role and schema exist only on the clone.
     checkpoint_dsn = make_conninfo(worker_dsn('checkpoint'), options='-c search_path=lab_checkpoints -c default_transaction_read_only=off')
@@ -511,6 +518,8 @@ def build_primary_runtime(root, *, port, revision, old):
             ("execution", ["-m", "workers.execution.primary_service", "execution"],
              exec_base | python_role_env["runner"] | {"LAB_EXECUTION_DSN": worker_dsn("exec")}),
             ("evaluation", ["-m", "workers.execution.primary_service", "evaluation"],
-             exec_base | python_role_env["evaluation"] | numeric_import_env | {"LAB_EVALUATION_DSN": worker_dsn("eval")}),
+             exec_base | python_role_env["evaluation"] | numeric_import_env | {
+                 "LAB_EVALUATION_DSN": worker_dsn("eval"),
+                 "LAB_FIXTURE_WORKSPACES": ",".join(fixture_workspaces)}),
         ),
     }

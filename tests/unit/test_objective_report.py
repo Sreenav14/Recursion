@@ -23,6 +23,17 @@ class ObjectiveReportTests(unittest.TestCase):
                 self.assertEqual(summary["assessment"], "model_self_check")
                 self.assertNotIn("comparison", summary)
 
+    def test_incomplete_synthesis_falls_back_to_unverified_report(self):
+        for extra in ({"reasoning": None}, {"criterion_verdicts": []}, {"criterion_verdicts": [None]},
+                      {"criterion_verdicts": [{"criterion_index": 2, "criterion": "Explain recovery",
+                                             "verdict": "met", "reason": "Covered"}]}):
+            with self.subTest(extra=extra):
+                study = _conceptual_study("met")
+                study["synthesis"].update(extra)
+                summary = objective_summary(study, None)
+                self.assertEqual(summary["status"], "unverified")
+                self.assertNotIn("assessment", summary)
+
     def test_distinguish_unsent_passage_from_missing_and_delivered(self):
         summary = objective_summary({
             "collected_project_sources": [{"id": "a"}, {"id": "b"}],
