@@ -27,7 +27,7 @@ from ..kernel import fingerprint
 from ..knowledge.project_evidence import ProjectEvidenceUnavailable
 from ..knowledge.requirement_evidence import accepts_excerpt, acquire_evidence, match_resources
 from ..kernel.contracts import Contract
-from ..kernel.research_contracts import InvestigationNeed, ObjectiveModelBudget, PlannedScalarReference, ReviewedObjective
+from ..kernel.research_contracts import InvestigationNeed, ObjectiveModelBudget, PlannedGeneratedReference, PlannedScalarReference, ReviewedObjective
 from .resource_routing import assign_needs, evaluator_needs, prioritize_sources
 from .study_memory import recall, snapshot, validate_resolutions
 from .objective_completeness import (
@@ -555,6 +555,12 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
         scalar_reference = PlannedScalarReference.model_validate(plan["python_scalar_reference"])
         if scalar_reference.metric != selector.get("metric") or selector.get("k") is not None:
             raise ValueError("The planned scalar input protocol does not match the approved evaluation.")
+    generated_reference = None
+    if selector is not None and plan.get("python_generated_reference") is not None:
+        generated_reference = PlannedGeneratedReference.model_validate(plan["python_generated_reference"])
+        if scalar_reference is not None or (generated_reference.metric, generated_reference.k) != (
+                selector.get("metric"), selector.get("k")):
+            raise ValueError("The planned generated reference does not match the approved evaluation.")
     compact_approved_plan = selector is not None and specialist_policy is None
     approved_requirements_context = [
         item.model_dump(mode="json", include={"id", "category", "expectation"}) for item in approved_requirements
@@ -854,7 +860,7 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
                 "Do not score the candidate or read protected answers; the independent evaluator owns scoring. "
                 "The optional artifact path is for an approved model artifact, not a report."
             )
-            if scalar_reference is not None:
+            if scalar_reference is not None or (generated_reference is not None and generated_reference.k is None):
                 # The compiler adds this marker for the verified scalar import,
                 # not from a model's proposed input shape. Describe fields only.
                 workspace_context["workspace_request"] += (
@@ -865,6 +871,17 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
                     "Read the numeric feature arrays by position; do not expect named columns or labels. "
                     "Write a strict UTF-8 JSON array of finite numbers only (not identifiers, null, bool, "
                     "NaN or infinity), in development-row order."
+                )
+            elif generated_reference is not None and generated_reference.k is not None:
+                # The generated ranking reference is bound to the verified
+                # ranking feature format, not to model-invented columns.
+                workspace_context["workspace_request"] += (
+                    " The approved input is JSON with schema, origin, training and development fields. "
+                    "Training rows are [user, item, rating] integer triples. Each development query "
+                    "contains sample_id, user and candidate_ids (strings), without relevance labels. "
+                    "Train on the training partition only. Produce one ordered list of distinct allowed "
+                    f"candidate_ids per development query, with at most {generated_reference.k} IDs per list. "
+                    "Preserve development-query order. Do not output scores, labels or invented IDs."
                 )
         if requirement_receipt is not None:
             workspace_context["objective_execution_requirements"] = requirement_receipt["requirements"]
