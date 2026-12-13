@@ -68,7 +68,8 @@ def required_resources(plan):
     if not eligible(plan):
         return ()
     review = getattr(plan, "objective_understanding", None)
-    return tuple(n for n in (review.interpretation.needs or []) if n.required) if review else ()
+    return tuple(n for n in (review.interpretation.needs or [])
+                 if n.required and getattr(n, "kind", None) in (None, "development_dataset")) if review else ()
 
 
 def _text(*parts):
@@ -144,7 +145,7 @@ def source_diagnosis(plan, scope) -> tuple[str, str]:
         return "DATASET_REVIEW_PENDING", "Finish reviewing the objective before choosing a development dataset."
     review = getattr(plan, "objective_understanding", None)
     if review and review.interpretation.needs is not None and not required_resources(plan):
-        return "DATASET_REQUIREMENTS_MISSING", "The review identified no required resources. Specify the data needed or select a prepared dataset."
+        return "DATASET_REQUIREMENTS_MISSING", "The review identified no required development dataset. Specify the data needed or select a prepared dataset."
     if requested_project_names(plan):
         if not project_dataset_name(plan):
             return "DATASET_NAME_AMBIGUOUS", "Choose one unambiguous dataset name from this project."

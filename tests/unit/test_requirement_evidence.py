@@ -27,6 +27,29 @@ def passage(text):
 
 
 class AcquisitionTests(unittest.TestCase):
+    def test_non_document_inputs_are_not_fulfilled_by_descriptive_passages(self):
+        study = plan(("Training observations", True), ("Final observations", True), ("Prior results", True))
+        for need, kind in zip(study["objective_understanding"]["interpretation"]["needs"],
+                              ("development_dataset", "evaluation_data", "project_knowledge"), strict=True):
+            need["kind"] = kind
+        gather = Mock(return_value=[passage("Training observations and final observations")])
+        reader = Mock()
+        result = acquire_evidence(study, gather, reader, lambda: True)
+        self.assertEqual(gather.call_count, 1)
+        reader.assert_not_called()
+        self.assertTrue(all(not item["source_ids"] for item in result["resource_matches"]))
+
+    def test_explicit_experiment_requirements_do_not_leak_into_self_contained_reviews(self):
+        from research.kernel.research_contracts import ReviewedObjective
+        from research.orchestration.resource_routing import plan_requirements
+        review = ReviewedObjective.model_validate(plan()["objective_understanding"])
+        self.assertEqual(plan_requirements(review), [])
+        items = plan_requirements(review, python_draft=True, metric="MAE")
+        self.assertEqual({item["kind"] for item in items if item["status"] == "pending"},
+                         {"runtime", "development_dataset", "baseline", "evaluation_data"})
+        self.assertEqual([item["kind"] for item in items if item["status"] == "available"], ["metric"])
+
+
     def test_adaptive_reader_uses_project_subject_for_generic_need_without_new_destinations(self):
         study = plan(("Crash recovery", True)) | {"objective": "Compare recovery protocols"}
         study["objective_understanding"]["clarification_answers"] = [

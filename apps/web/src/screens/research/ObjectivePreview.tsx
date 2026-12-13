@@ -37,6 +37,9 @@ export function ResourceNeeds({ needs }: Pick<ObjectiveInterpretation, "needs">)
       <ul className="grid gap-3">
         {needs.map(need => <li key={need.resource} className="grid gap-1 break-words">
           <div className="flex flex-wrap items-baseline gap-x-2">
+            {need.kind && <span className="rounded-md bg-raised px-2 py-1 text-xs font-medium capitalize">
+              {need.kind.replace(/_/g, " ")}
+            </span>}
             <strong>{need.resource}</strong>
             <span className="text-xs text-muted">{need.required ? "Required for a supported answer" : "Optional"}</span>
           </div>

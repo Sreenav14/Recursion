@@ -788,7 +788,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           <ul className="list-disc pl-5 text-sm">{plan.research_questions.map(question => <li key={question}>{question}</li>)}</ul></> : null}
         {plan.evaluation_criteria?.length ? <><h2 className="mt-2 text-sm font-semibold">Evaluation criteria</h2>
           <ul className="list-disc pl-5 text-sm">{plan.evaluation_criteria.map(item => <li key={item}>{item}</li>)}</ul></> : null}
-        {plan.required_resources?.map(item => <p key={item.label} className="py-1 text-sm">{item.label} ({item.required ? "required" : "optional"}). {item.detail}</p>)}
+        {!plan.objective_understanding?.interpretation.needs && plan.required_resources?.map(item => <p key={item.label} className="py-1 text-sm">{item.label} ({item.required ? "required" : "optional"}). {item.detail}</p>)}
         {plan.external_references?.map((item, index) => <p key={index} className="break-words py-1 text-sm">Provided reference · {item}</p>)}
         {plan.constraints?.map((item, index) => <p key={index} className="break-words py-1 text-sm">Constraint · {item}</p>)}
         {plan.blockers?.map(item => <p key={item.code} className="py-1 text-sm text-muted">{item.summary} {item.remediation}</p>)}
@@ -858,7 +858,12 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
         <h2 className="font-semibold">Saved objective interpretation</h2>
         <p>{plan.objective_understanding.interpretation.intent}</p>
         <p>{plan.objective_understanding.interpretation.problem}</p>
-        <ResourceNeeds needs={plan.objective_understanding.interpretation.needs} />
+        <ResourceNeeds needs={plan.required_resources?.some(item => item.kind && item.kind !== "reference")
+          ? plan.required_resources.map(item => ({
+            resource: item.label, purpose: item.detail, required: item.required,
+            kind: item.kind === "unclassified" ? undefined : item.kind,
+          }))
+          : plan.objective_understanding.interpretation.needs} />
         <details>
           <summary>Outcomes, constraints and success criteria</summary>
           {Object.entries({

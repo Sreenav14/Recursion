@@ -580,6 +580,25 @@ class PostgresResearchIntake:
             for field in ("methodology", "methodology_label", "methodology_rationale", "research_questions",
                           "evaluation_criteria", "plan_steps", "required_resources", "blockers"):
                 data.pop(field, None)
+        if not review_pending and body.objective_understanding is not None:
+            from ..orchestration.resource_routing import plan_requirements
+
+            from .python_evaluation_packages import infer_development_metric
+
+            review = body.objective_understanding
+            scoring = infer_development_metric(body.objective, clarification_answers=review.clarification_answers)
+            metric_name = None
+            if scoring is not None:
+                metric_name = scoring.metric.removesuffix("_at_k").upper()
+                if scoring.k is not None:
+                    metric_name += f"@{scoring.k}"
+            requirements = plan_requirements(
+                review, objective=body.objective, constraints=body.constraints,
+                python_draft=body.python_evaluation_draft, dataset=selected_dataset,
+                reference=chosen_reference, metric=metric_name,
+            )
+            if requirements is not None:
+                data["required_resources"] = requirements
         if selected_dataset is not None:
             data["development_dataset"] = selected_dataset
         if chosen_reference is not None:

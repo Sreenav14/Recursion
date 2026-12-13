@@ -111,6 +111,11 @@ class ObjectiveInterpretationInput(Contract):
 
 class InvestigationNeed(Contract):
     """Advisory input to planning. Availability and permission are verified separately."""
+    # Omit on legacy receipts so their serialized content and digest do not change.
+    kind: Literal["literature", "public_reference", "project_knowledge", "development_dataset",
+                  "evaluation_data", "repository", "dependency", "runtime", "baseline", "test_cases",
+                  "metric", "expertise", "other"] | None = Field(default=None, exclude_if=lambda v: v is None)
+
     resource: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
     purpose: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
     required: bool
@@ -234,7 +239,7 @@ class ResourceRequirement(Contract):
     kind: str
     label: str
     required: bool = False
-    status: Literal["available", "optional", "missing", "unsupported"]
+    status: Literal["available", "optional", "missing", "unsupported", "pending"]
     detail: str
 
 

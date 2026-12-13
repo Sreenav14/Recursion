@@ -307,7 +307,7 @@ export function objectiveSources(study: Record<string, unknown> | null) {
 }
 
 const plannedResourceStatus = {
-  available: "Available in plan", optional: "Optional", missing: "Not available", unsupported: "Unsupported",
+  available: "Available in plan", optional: "Optional", missing: "Not available", unsupported: "Unsupported", pending: "Needs verification",
 } as const;
 
 export function ObjectiveResourceReadiness({ plan, study }: {

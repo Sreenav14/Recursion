@@ -60,6 +60,55 @@ def prioritize_sources(indices, matches, internal, public):
     return list(selected.values())
 
 
+def plan_requirements(review, *, objective="", constraints=(), python_draft=False, dataset=None,
+                      reference=None, metric=None):
+    """Project reviewed needs and explicit evaluation prerequisites into the signed plan."""
+    from ..evaluation.baseline_intent import requires_selected_reference
+    from ..kernel.research_contracts import ResourceRequirement
+
+    if review is None or (review.interpretation.needs is None and not python_draft):
+        return None
+    rows = []
+
+    def add(kind, label, detail, required=True):
+        rows.append(ResourceRequirement(kind=kind, label=label, required=required,
+                                        status="pending" if required else "optional", detail=detail))
+
+    for need in review.interpretation.needs or ():
+        add(need.kind or "unclassified", need.resource, need.purpose, need.required)
+
+    def require(kind, label, detail):
+        candidates = [r for r in rows if r.kind == kind]
+        if not candidates:
+            add(kind, label, detail)
+        elif len(candidates) == 1:
+            rows[rows.index(candidates[0])] = candidates[0].model_copy(update={"required": True, "status": "pending"})
+        elif not any(r.required for r in candidates):
+            add(kind, label, detail)
+
+    measured = any(r.required and r.kind == "evaluation_data" for r in rows)
+    if python_draft or measured:
+        if python_draft:
+            require("development_dataset", "Development inputs", "Prepare inputs for the proposed experiment.")
+            require("evaluation_data", "Independent evaluation data", "Keep scoring cases separate from training.")
+            require("runtime", "Approved Python environment", "Check compatibility and isolation before running code.")
+        if python_draft or requires_selected_reference(objective, review.clarification_answers, constraints):
+            require("baseline", "Comparison baseline", "Verify the reference method on the same evaluation cases.")
+        if python_draft or metric:
+            require("metric", "Scoring rule", "Define how to measure the requested outcome.")
+        # A pin confirms an input, never permission to use it or an independent result.
+        for kind, value in (("development_dataset", dataset and dataset["name"]),
+                            ("baseline", reference and "Selected reference workspace"),
+                            ("metric", metric)):
+            matches = [r for r in rows if r.kind == kind and r.required]
+            if value and len(matches) == 1:
+                row = matches[0]
+                rows[rows.index(row)] = row.model_copy(update={
+                    "detail": f"{row.detail} Selected for review — {value}.", "status": "available",
+                })
+    return [row.model_dump(mode="json") for row in rows]
+
+
 def evaluator_needs(needs, benchmark):
     """Recognize explicitly supplied decision cohorts, never unrelated external datasets."""
     if not benchmark or not needs:

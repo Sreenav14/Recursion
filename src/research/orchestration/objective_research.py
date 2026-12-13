@@ -23,7 +23,7 @@ from ..intelligence.gateway_errors import (
 from ..intelligence.litellm_adapter import LiteLLMRequestError
 from ..kernel import fingerprint
 from ..knowledge.project_evidence import ProjectEvidenceUnavailable
-from ..knowledge.requirement_evidence import acquire_evidence, match_resources
+from ..knowledge.requirement_evidence import accepts_excerpt, acquire_evidence, match_resources
 from ..kernel.contracts import Contract
 from ..kernel.research_contracts import InvestigationNeed, ObjectiveModelBudget, PlannedScalarReference, ReviewedObjective
 from .resource_routing import assign_needs, evaluator_needs, prioritize_sources
@@ -490,6 +490,12 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
     review_context = {}
     if review is not None:
         review_context["objective_understanding"] = review.model_dump(mode="json")
+        if plan.get("required_resources") and review.interpretation.needs is not None:
+            review_context["planned_inputs"] = [
+                {"kind": row["kind"], "resource": row["label"], "required": row["required"],
+                 "purpose": row["detail"], "plan_status": row["status"]}
+                for row in plan["required_resources"] if row.get("kind") != "reference"
+            ]
         if acquired is None and review.interpretation.needs is not None:
             acquired = acquire_evidence(plan, gather, collect_public, alive, adaptive=share_findings == 2, bound=bound)
         requested_method = plan.get("requested_domain")
@@ -1112,7 +1118,7 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
         acquisition = {"resource_matches": matches,
                        "collected_project_sources": acquired["project_sources"],
                        "public_lookup": acquired["public_lookup"]}
-        for row in matches:
+        for need, row in zip(review.interpretation.needs or (), matches, strict=True):
             if row["status"] == "evaluator_input":
                 continue
             if needs and row["required"] and row["source_ids"] and not row["reviewed_by"]:
@@ -1121,12 +1127,18 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
                             "Review the excerpts or revise the assignment budget.")
             if row["required"] and not row["source_ids"]:
                 missing_required = True
-                gaps.append(f"No matching passage was found for {row['resource']}. Supply a source or revise the research scope.")
+                if accepts_excerpt(need):
+                    gaps.append(f"No matching passage was found for {row['resource']}. Supply a source or revise the research scope.")
+                else:
+                    gaps.append(f"Verify {row['resource']} separately before relying on the result. {need.purpose}")
     if omitted_roles:
         gaps.append("The approved call limit excluded these specialist roles: " + ", ".join(omitted_roles))
     if unresolved:
         gaps.append(f"{len(unresolved)} public reference requests returned no usable passage.")
-    if not bound and not public_sources and not acquisition.get("collected_project_sources") and not any(item["evidence"] for item in summaries):
+    if (not bound and not public_sources and not acquisition.get("collected_project_sources")
+            and not any(item["evidence"] for item in summaries)
+            and (not review or review.interpretation.needs is None or any(
+                n.required and accepts_excerpt(n) for n in review.interpretation.needs))):
         gaps.append("No project excerpts or authorized public references were acquired for this run.")
     if not measured and (benchmark or generate_workspace or plan.get("experiment_required")):
         gaps.append("No experimental result was measured for this objective.")

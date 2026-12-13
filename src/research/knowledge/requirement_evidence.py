@@ -111,7 +111,14 @@ def _terms(text):
             else word for word in words}
 
 
+def accepts_excerpt(need):
+    # A document about an asset cannot establish that the asset was prepared.
+    return getattr(need, "kind", None) in (None, "literature", "public_reference", "project_knowledge")
+
+
 def _score(need, source, *, adaptive=False, objective=""):
+    if not accepts_excerpt(need) or (getattr(need, "kind", None) == "project_knowledge" and not source.get("version_id")):
+        return 0
     words = _terms(source["excerpt"])
     specific = _terms(need.resource)
     overlap = words & specific
@@ -152,7 +159,7 @@ def acquire_evidence(plan, gather, collect_public, alive, *, adaptive=False, bou
     for index, need in sorted(enumerate(needs), key=lambda pair: not pair[1].required):
         if not alive():
             raise RuntimeError("The objective lease is no longer active.")
-        if index in bound or any(_score(need, item, **scoring) for item in project.values()):
+        if index in bound or not accepts_excerpt(need) or any(_score(need, item, **scoring) for item in project.values()):
             continue
         # Search text never becomes a network destination, repository or command.
         query = f"{need.resource} {need.purpose}"[:240]
@@ -166,7 +173,9 @@ def acquire_evidence(plan, gather, collect_public, alive, *, adaptive=False, bou
 
     if not alive():
         raise RuntimeError("The objective lease is no longer active.")
-    missing = [need for index, need in enumerate(needs) if index not in bound and not any(_score(need, item, **scoring) for item in project.values())]
+    missing = [need for index, need in enumerate(needs)
+               if index not in bound and accepts_excerpt(need) and getattr(need, "kind", None) != "project_knowledge"
+               and not any(_score(need, item, **scoring) for item in project.values())]
     public, issues = [], []
     requested = {url for url in plan.get("external_references", []) if url.startswith("https://")}
     read = bool(collect_public and (missing or requested))

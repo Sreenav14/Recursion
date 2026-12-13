@@ -127,3 +127,7 @@ The live NOAA plan requests the same month last year. A training-only diagnostic
 ## 2026-12-12 · Phase 2 objective intake and plan review
 
 A conceptual comparison of agent memory designs required one clarification and no extra resources. The default offline action cannot deliver a fresh recommendation. Highlight the optional agent analysis path while keeping provider consent unchecked. Clarifications receive focus on response. Use the first blocking setup detail and prefer available acquisition over manual upload guidance.
+
+## 2026-12-12 · Phase 3 dynamic requirement discovery
+
+Automatic plans previously dropped the resource list even when the signed interpretation provided needs. An excerpt can help substantiate a documentary requirement but cannot supply an executable input. Preserve legacy untyped receipts. Project-knowledge needs do not trigger public lookups. Pending means verification is outstanding, not proof of absence. Explicit Python evaluation contributes its prerequisites even when a planner lists only a subset. The draft records selected inputs, separate from runtime approval, evidence and scoring.

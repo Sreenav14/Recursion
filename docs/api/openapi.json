@@ -2085,6 +2085,32 @@
         "additionalProperties": false,
         "description": "Advisory input to planning. Availability and permission are verified separately.",
         "properties": {
+          "kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "literature",
+                  "public_reference",
+                  "project_knowledge",
+                  "development_dataset",
+                  "evaluation_data",
+                  "repository",
+                  "dependency",
+                  "runtime",
+                  "baseline",
+                  "test_cases",
+                  "metric",
+                  "expertise",
+                  "other"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind"
+          },
           "purpose": {
             "maxLength": 240,
             "minLength": 1,
@@ -7252,7 +7278,8 @@
               "available",
               "optional",
               "missing",
-              "unsupported"
+              "unsupported",
+              "pending"
             ],
             "title": "Status",
             "type": "string"

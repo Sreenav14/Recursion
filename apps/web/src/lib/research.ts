@@ -83,7 +83,7 @@ export interface ObjectiveInterpretationInput {
 
 export interface ObjectiveInterpretation {
   receipt?: string;
-  needs?: { resource: string; purpose: string; required: boolean }[] | null;
+  needs?: { kind?: string | null; resource: string; purpose: string; required: boolean }[] | null;
   intent: string;
   problem: string;
   expected_outcomes: string[];
@@ -216,7 +216,7 @@ export interface ResearchPlan extends ResearchIntakeInput {
   evaluation_criteria?: string[];
   plan_steps?: { id: string; title: string; description: string }[];
   proposed_specialists?: { role: string; objective: string }[];
-  required_resources?: { label: string; required: boolean; detail: string; status?: "available" | "optional" | "missing" | "unsupported" }[];
+  required_resources?: { kind?: string; label: string; required: boolean; detail: string; status?: "available" | "optional" | "missing" | "unsupported" | "pending" }[];
   blockers?: { code: string; summary: string; remediation: string }[];
   scope: { path: string; reason: string; line: number | null }[];
   findings: string[];

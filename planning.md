@@ -82,3 +82,7 @@ Limit runtime catalog enrollment to the approved Testing_1 project. Keep the old
 ## 2026-12-12 · Phase 2 objective intake and plan review
 
 Use the original Phase 2 workflow scope. Keep automatic method selection, expose optional choices compactly and distinguish agent analysis from offline review. Preserve separate permissions. M1/M2 live acceptance open, M3 partial.
+
+## 2026-12-12 · Phase 3 dynamic requirement discovery
+
+Use the existing interpretation contract to categorize resources and keep purpose, necessity and verification state in new plan revisions. Only development inputs may be routed to dataset discovery. Independent evaluation inputs stay separate. No new planner, technology or permissions. M1 and M2 live gates open and M3 partial.
