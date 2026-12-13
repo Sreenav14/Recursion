@@ -190,17 +190,37 @@ def snapshot(runs, *, version=2):
     return memory
 
 
-def recall(memory, parent, question):
+def recall(memory, parent, question, *, criteria=()):
     """Place disputed findings and the parent first when the context must shrink."""
     disputed = {key for issue in memory["conflicts"] for key in issue["entry_ids"]}
     terms = set(re.findall(r"\w+", question.casefold()))
 
     def priority(entry):
         words = set(re.findall(r"\w+", entry["hypothesis"].casefold()))
-        return entry["id"] in disputed, entry["specialist_id"] == parent, len(words & terms)
+        if not criteria:
+            return entry["id"] in disputed, entry["specialist_id"] == parent, len(words & terms)
+        words.update(re.findall(r"\w+", " ".join([
+            entry["title"], entry["proposed_test"], *entry["open_questions"]]).casefold()))
+        coverage = sum(bool(words & set(re.findall(r"\w+", criterion.casefold()))) for criterion in criteria)
+        return (entry["id"] in disputed, entry["specialist_id"] == parent, len(words & terms),
+                coverage, len(entry["matched_sources"]), -entry["unverified_citations"])
 
+    ordered = sorted(memory["entries"], key=priority, reverse=True)
+    if criteria:
+        # Prefer distinct leads in bounded context. Keep duplicates and all
+        # conflict records intact in durable memory; move equivalent leads last.
+        seen, unique, repeated = set(), [], []
+        for entry in ordered:
+            identity = fingerprint({key: entry[key] for key in (
+                "hypothesis", "proposed_test", "open_questions", "matched_sources", "unverified_citations")})
+            if entry["id"] in disputed or entry["specialist_id"] == parent or identity not in seen:
+                unique.append(entry)
+            else:
+                repeated.append(entry)
+            seen.add(identity)
+        ordered = unique + repeated
     leads = []
-    for entry in sorted(memory["entries"], key=priority, reverse=True):
+    for entry in ordered:
         lead = entry | {"disputed": entry["id"] in disputed}
         for issue in memory["conflicts"]:
             if issue.get("statements") and entry["id"] in issue["entry_ids"]:
