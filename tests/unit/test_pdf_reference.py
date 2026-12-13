@@ -1,6 +1,7 @@
 from hashlib import sha256
 from pathlib import Path
 from unittest import TestCase, skipUnless
+from urllib.parse import urlsplit
 from unittest.mock import MagicMock, patch
 import shutil
 
@@ -36,14 +37,13 @@ class PDFReferenceTests(TestCase):
     def test_reader_acquires_complete_document_and_selects_relevant_page(self):
         body = sample_pdf()
         connection = MagicMock()
-        response = connection.__enter__.return_value.getresponse.return_value
+        response = connection.getresponse.return_value
         response.status = 200
         response.headers.get_content_type.return_value = "application/pdf"
         response.getheader.return_value = "identity"
         response.read.return_value = body
         with (patch("research.knowledge.public_references._approved_connection",
-                    return_value=(__import__("urllib.parse", fromlist=["urlsplit"]).urlsplit(
-                        "https://papers.example/paper.pdf"), connection)),
+                    return_value=(urlsplit("https://papers.example/paper.pdf"), connection)),
               patch("research.knowledge.pdf_text.configured_pdf_extractor", return_value=Path("/approved/pdftotext")),
               patch("research.knowledge.pdf_text.extract_pdf_text",
                     return_value=["Introduction", "Orbital stability follows from the stated perturbation assumptions."]) as extract):
