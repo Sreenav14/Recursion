@@ -78,3 +78,7 @@ Verify runtime commissioning separately from model availability. The active work
 ## 2026-12-12 · Live runtime and comparator review
 
 Limit runtime catalog enrollment to the approved Testing_1 project. Keep the old workspace-wide worker and storage policies unchanged. Require a matching reference for explicit comparator requests before independent review and separate start consent. M1 and M2 acceptance remain open and M3 remains partial.
+
+## 2026-12-12 · Phase 2 objective intake and plan review
+
+Use the original Phase 2 workflow scope. Keep automatic method selection, expose optional choices compactly and distinguish agent analysis from offline review. Preserve separate permissions. M1/M2 live acceptance open, M3 partial.

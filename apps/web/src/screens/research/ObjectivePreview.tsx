@@ -82,6 +82,12 @@ export function ObjectivePreview({ scope, input, available, checking, metered, a
       setAnswers(new Map());
     },
   });
+  useEffect(() => {
+    if (!preview) return;
+    const target = document.getElementById(preview.clarifying_questions.length ? "objective-questions" : "objective-preview");
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView?.({ block: "start" });
+  }, [preview]);
   const protectPreview = mutation.isPending || Boolean(preview);
   useEffect(() => {
     if (!protectPreview) return;
@@ -113,12 +119,12 @@ export function ObjectivePreview({ scope, input, available, checking, metered, a
     {!mutation.isPending && <>
     {!preview && <Button type="button" variant={available ? "primary" : "default"} className="w-fit" disabled={!canSend}
       onClick={() => requestInterpretation(input)}><Sparkles size={16} aria-hidden />Interpret objective</Button>}
-    <p className="text-sm text-muted">{available
+    {!preview && <p className="text-sm text-muted">{available
       ? metered ? "The configured planner is metered. You can approve one interpretation before sending the objective."
         : "Sends this draft, your answers, supplied references, and scoped attachment metadata to the no-cost planner. It does not send attachment contents or start research."
       : checking ? "Checking planner availability."
         : metered ? "Metered interpretation is unavailable here. A workspace owner can authorize it for an eligible project."
-          : "A verified no-cost planner is not available for preview. You can save the objective as pending."}</p>
+          : "A verified no-cost planner is not available for preview. You can save the objective as pending."}</p>}
     </>}
     {paidRequest && <Dialog open title="Authorize one metered interpretation" onClose={() => setPaidRequest(undefined)}
       footer={<>
@@ -136,26 +142,31 @@ export function ObjectivePreview({ scope, input, available, checking, metered, a
     {mutation.variables?.key === draftKey && mutation.error && <ProblemNotice error={mutation.error} />}
     {preview && <section aria-label="Objective interpretation" className="grid gap-3 border border-line p-4">
       <h2 className="font-semibold">Objective interpretation</h2>
-      <p><span className="font-medium">Intent:</span> {preview.intent}</p>
-      <p><span className="font-medium">Problem:</span> {preview.problem}</p>
-      {([
-        ["Expected outcomes", preview.expected_outcomes],
-        ["Expected deliverables", preview.deliverables],
-        ["Explicit constraints", [...new Set([...preview.declared_constraints, ...preview.explicit_constraint_quotes])]],
-        ["Inferred constraints", preview.inferred_constraints],
-        ["Assumptions", preview.assumptions],
-        ["Unspecified information", preview.unspecified_information],
-        ["Success criteria", preview.success_criteria],
-      ] as const).map(([label, items]) => <div key={label}>
-        <h3 className="font-medium">{label}</h3>
-        {items.length ? <ul className="list-disc pl-5">{items.map((item, index) => <li key={index}>{item}</li>)}</ul>
-          : <p className="text-sm text-muted">None identified.</p>}
-      </div>)}
-      <ResourceNeeds needs={preview.needs} />
-      {priorAnswers.length > 0 && <div>
-        <h3 className="font-medium">Your clarification answers</h3>
-        <dl>{priorAnswers.map(item => <div key={item.question}><dt>{item.question}</dt><dd className="whitespace-pre-wrap break-words">{item.answer}</dd></div>)}</dl>
-      </div>}
+      <p className="text-lg font-medium">{preview.intent}</p>
+      {preview.problem !== preview.intent && <p>{preview.problem}</p>}
+      <div className="grid gap-3 sm:grid-cols-2">
+        {([
+          ["Expected outcomes", preview.expected_outcomes],
+          ["Success criteria", preview.success_criteria],
+          ["Expected deliverables", preview.deliverables],
+          ["Explicit constraints", [...new Set([...preview.declared_constraints, ...preview.explicit_constraint_quotes])]],
+        ] as const).map(([label, items]) => items.length > 0 && <div key={label} className="research-brief">
+          <h3 className="font-semibold">{label}</h3>
+          <ul className="list-disc pl-5">{items.map((item, index) => <li key={index}>{item}</li>)}</ul>
+        </div>)}
+      </div>
+      {Boolean(preview.inferred_constraints.length || preview.assumptions.length || preview.unspecified_information.length) &&
+        <details className="research-options">
+          <summary>Assumptions and open details</summary>
+          {([
+            ["Inferred constraints", preview.inferred_constraints],
+            ["Assumptions", preview.assumptions],
+            ["Unspecified information", preview.unspecified_information],
+          ] as const).map(([label, items]) => items.length > 0 && <div key={label} className="mt-2">
+            <h3 className="font-medium">{label}</h3>
+            <ul className="list-disc pl-5">{items.map((item, index) => <li key={index}>{item}</li>)}</ul>
+          </div>)}
+        </details>}
       {questions.length > 0 ? <div id="objective-questions" tabIndex={-1} className="grid scroll-mt-24 gap-3">
         <h3 className="font-medium">Information needed to continue</h3>
         {questions.map(({ question, why_required }, index) => <Field key={question}
@@ -169,11 +180,16 @@ export function ObjectivePreview({ scope, input, available, checking, metered, a
               setAnswers(value => new Map(value).set(question, next));
             }} />
         </Field>)}
-        <Button type="button" className="w-fit" onClick={update}
+        <Button type="button" variant="primary" className="w-fit" onClick={update}
           disabled={!canSend || overAnswerLimit || invalidAnswer}>Update interpretation</Button>
         {overAnswerLimit && <p className="text-sm text-muted">Add the remaining details to the objective to begin a new review.</p>}
       </div> : <p className="text-sm text-muted">No essential clarification is needed.</p>}
-      <p className="text-sm text-muted">The original objective and choices are unchanged. Saving the plan keeps this interpretation and your answers.</p>
+      <ResourceNeeds needs={preview.needs} />
+      {priorAnswers.length > 0 && <div>
+        <h3 className="font-medium">Your clarification answers</h3>
+        <dl>{priorAnswers.map(item => <div key={item.question}><dt>{item.question}</dt><dd className="whitespace-pre-wrap break-words">{item.answer}</dd></div>)}</dl>
+      </div>}
+
     </section>}
     {!preview && last && <p className="text-sm text-muted">The draft changed. Interpret it again to update the preview.</p>}
   </div>;

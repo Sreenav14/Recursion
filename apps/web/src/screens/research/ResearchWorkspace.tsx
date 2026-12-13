@@ -486,7 +486,10 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
     ? importer.data ? "Upload a development bundle under Project resources → Benchmarks."
       : "Dataset upload requires a ready importer for this project."
     : undefined;
-  const setupDetail = [setupExplanation, datasetGuidance].filter(Boolean).join(" ");
+  const blockedCheck = setupChecks.find(check => check.state === "blocked");
+  const setupDetail = acquiringDataset
+    ? "A compatible source is available. Review the dataset request above to prepare it for this plan."
+    : [blockedCheck?.detail || setupExplanation, datasetGuidance].filter(Boolean).join(" ");
   const reviewBlocks = Boolean(automaticStart || ((plan.python_plan_review_required || pythonReview.data) && !routeApproved))
     || pythonReview.isError || pythonReview.isPending;
   const pythonReady = pythonExperimentAvailable === true && canAuthorizeBudget === true && localObjectiveModels === true && !reviewBlocks;
@@ -988,7 +991,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           {!setupChecks.length && pythonReview.data?.status === "pending" && <p role="status">Independent review requested for this exact plan. Nothing runs until the evaluator validates the setup and the plan is approved to start.</p>}
           {acquiringDataset && <PublicDatasetSetup key={plan.id} scope={scope} plan={plan}
             managed={setupChecks.some(item => item.key === "dataset_source")} />}
-          {!acquiringDataset && pythonReview.data?.status === "pending" && setupExplanation && <p role="status">{setupDetail}</p>}
+          {!acquiringDataset && (!blockedCheck || datasetGuidance) && pythonReview.data?.status === "pending" && setupExplanation && <p role="status">{setupDetail}</p>}
           {pythonReview.data?.status === "pending" && pythonReview.data.suggested_evaluation_metric && <p role="status">
             Suggested scoring rule: {pythonReview.data.suggested_evaluation_metric.replace(/_at_k$/, '').toUpperCase()}
             {pythonReview.data.suggested_evaluation_k ? "@" + pythonReview.data.suggested_evaluation_k : ""}.
@@ -1060,9 +1063,9 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
         {objectiveReview && !allowModel && !plan.generate_workspace && !needsExperimentConsent &&
           <p className="mb-3 max-w-2xl text-sm text-muted">Offline review only checks prior project results and saved criteria.
             It won’t call a model, retrieve external sources or produce a new recommendation.
-            {canUseModel && " Enable model research below to involve specialists."}</p>}
-        {objectiveReview && canUseModel && <label className="mb-3 flex max-w-2xl items-start gap-2 text-sm">
-          <input type="checkbox" checked={allowModel} disabled={approve.isPending}
+          </p>}
+        {objectiveReview && canUseModel && <label className="mb-3 flex max-w-2xl cursor-pointer items-start gap-3 rounded-xl border border-line bg-raised p-4 text-sm">
+          <input type="checkbox" className="mt-1" checked={allowModel} disabled={approve.isPending}
             onChange={event => {
               setAllowModel(event.target.checked);
               if (!event.target.checked) {
@@ -1070,7 +1073,13 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
                 setAllowPublic(false);
               }
             }} />
-          Send the objective, constraints and matched project excerpts to the approved model provider.
+          <span className="grid gap-1">
+            <strong>Use research agents for a new analysis</strong>
+            <span>Send the objective, constraints and matched project excerpts to the approved model provider.</span>
+            <span className="text-muted">{allowModel ? "Review the limits below before starting."
+              : "Select this option to review limits before starting."}
+              {(modelRequiresBudget || localObjectiveModels) && " Provider charges may apply."}</span>
+          </span>
         </label>}
         {allowModel && localObjectiveModels && !modelRequiresBudget &&
           <p className="mb-3 text-sm text-muted">{modelReadiness || "The configured models can incur provider charges."} These limits control calls and estimated tokens. They do not cap the bill.</p>}
@@ -1151,7 +1160,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
                 ? "Workspace generation requires a workspace owner to approve model research."
                 : modelReadiness || "Waiting for a model research worker for this project."}
             </p>)}
-        <Button className="min-h-11" variant="primary" disabled={approve.isPending || blockedExperimentScope || ((pythonEvaluation || needsExperimentConsent) && (!canOptIntoExecution || !automaticExecution)) || (plan.generate_workspace && !allowModel) || (allowModel && (!canUseModel || !validBudget))}
+        <Button className="min-h-11" variant={objectiveReview && canUseModel && !allowModel ? "default" : "primary"} disabled={approve.isPending || blockedExperimentScope || ((pythonEvaluation || needsExperimentConsent) && (!canOptIntoExecution || !automaticExecution)) || (plan.generate_workspace && !allowModel) || (allowModel && (!canUseModel || !validBudget))}
           onClick={() => approve.mutate()}>
           {approve.isPending ? "Queuing…" : allowModel && modelRequiresBudget && spendMicros
             ? `Approve up to ${usd(spendMicros)} and start` : allowModel ? "Approve and start model research"

@@ -129,6 +129,18 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
   const interpretationNeeded = capabilities.isPending ||
     (previewAvailable && !currentReview && interpretationUnavailable !== previewKey) ||
     Boolean(currentReview?.value.interpretation.clarifying_questions.length);
+  const choices = [
+    pythonEvaluation ? "Independent Python experiment" : restrictedContract ? "Registered experiment" :
+      experimentRequired ? "Experiment required" : undefined,
+    effectiveDomain !== "auto" && !restrictedContractId ? "Custom method" : undefined,
+    previewInput.snapshot_id && "Repository attached",
+    previewInput.draft_code && !independentMode && "Code draft",
+    references.length > 0 && "References",
+    constraint.trim() && "Constraints",
+    priorPlan && "Prior research",
+    !independentMode && benchmarkText.trim() && "Benchmark",
+    wallSeconds > 0 && "Custom limits",
+  ].filter(Boolean);
   const effectiveLimits = pythonEvaluation
     ? { max_stages: 4, max_elapsed_seconds: Math.min(wallSeconds || 900, 900) }
     : limits;
@@ -219,14 +231,19 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
                 const { receipt, ...interpretation } = value;
                 if (receipt) setReviewed({ key, receipt, value: { interpretation, clarification_answers } });
               }} />
+            <div className="research-choices">
+              <span className="research-eyebrow">{choices.length ? "Your choices" : "Automatic planning"}</span>
+              <p>{choices.length ? choices.join(" · ") : "Describe the outcome you want. Recursion will suggest a method and identify the resources it needs."}</p>
+            </div>
+            <div className="research-customize">
             <details className="research-options">
               <summary><SlidersHorizontal aria-hidden size={17} />Method and experiment settings (optional)<ChevronDown aria-hidden size={16} /></summary>
               <div className="mt-3 grid gap-4">
-                <label className="flex items-start gap-2 text-sm">
-                  <input type="checkbox" checked={experimentRequired || independentMode} disabled={busy || independentMode}
+                {!independentMode && <label className="flex items-start gap-2 text-sm">
+                  <input type="checkbox" checked={experimentRequired} disabled={busy}
                     onChange={event => setExperimentRequired(event.target.checked)} />
                   This objective requires a sandbox experiment and independent evaluation
-                </label>
+                </label>}
                 {experimentRequired && !independentMode && <p className="text-sm text-muted">
                   Select an available evaluation workflow below. Without one, the plan will identify the blocker and cannot be approved as investigation only.
                 </p>}
@@ -371,8 +388,12 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
                 </Field>}
               </div>
             </details>
-            <div className="research-submit">
+            </div>
+            <div className="research-submit" hidden={!objective.trim() && previewAvailable}>
             <div className="grid gap-1">
+            {!interpretationNeeded && currentReview && <p className="text-sm text-muted">
+              Save this direction for review. You’ll approve access and spending separately.
+            </p>}
             {interpretationNeeded && <p role="status" className="text-sm text-muted">
               {interpreting ? "Plan review unlocks after the planner replies and any questions are answered."
                 : capabilities.isPending ? "Checking planner access…"
@@ -388,7 +409,7 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
               }}>{interpreting ? "View preview progress" : currentReview && interpretationNeeded ? "Go to questions"
                 : currentReview ? "View interpretation" : interpretationUnavailable === previewKey ? "View preview error" : "Go to interpretation"}</button>}
             </div>
-            <div><Button type="submit" variant="primary" disabled={!objective.trim() || busy || invalidReferences || interpretationNeeded || restrictedContractUnavailable || pythonUnavailable || referenceUnavailable ||
+            <div><Button type="submit" variant={interpretationNeeded ? "default" : "primary"} disabled={!objective.trim() || busy || invalidReferences || interpretationNeeded || restrictedContractUnavailable || pythonUnavailable || referenceUnavailable ||
               Boolean(!independentMode && (domain === "repository" || domain === "auto") && archive && !snapshot)}>
               {save.isPending ? "Saving…" : interpretationNeeded || currentReview ? "Review research plan" : "Save objective as pending"}
               <ArrowRight size={16} aria-hidden />
