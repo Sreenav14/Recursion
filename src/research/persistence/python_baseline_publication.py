@@ -28,6 +28,33 @@ _FIELDS = {"kind", "key", "sha256", "size_bytes", "object_version", "state"}
 _BUCKET = "ar-artifacts"
 
 
+def reference_manifest_from_study(study, version_sha256):
+    """Extract an exact generated workspace as an inert comparator proposal.
+
+    Only a project-authorized, retained investigation may supply this input.
+    The caller publishes it through the existing manual-artifact catalog; a
+    subsequent exact-plan evaluator review is still mandatory.
+    """
+    from ..experiments.workspace import ExperimentalWorkspace
+
+    if (type(study) is not dict or study.get("review_kind") != "live_objective_study"
+            or type(version_sha256) is not str or re.fullmatch(r"[a-f0-9]{64}", version_sha256) is None):
+        raise ValueError("Select a retained generated Python workspace.")
+    manifests = study.get("experimental_workspaces", [])
+    if type(manifests) is not list:
+        raise ValueError("Invalid retained workspace list.")
+    matches = [manifest for manifest in manifests if type(manifest) is dict
+               and manifest.get("version_sha256") == version_sha256]
+    if len(matches) != 1:
+        raise ValueError("The selected generated reference workspace is missing or ambiguous.")
+    try:
+        workspace = ExperimentalWorkspace.verify_manifest(matches[0], expected_version=version_sha256)
+        canonical = workspace.manifest(matches[0]["parent_sha256"])
+        return _canonical_python_baseline(canonical, version_sha256)
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        raise ValueError("The selected workspace is not a canonical Python reference.") from error
+
+
 def read_python_baseline_source(scope, *, ref, media_type, source_store):
     """Read only the owner's exact ready workspace JSON artifact. Never list alternatives.
 
