@@ -199,7 +199,7 @@ def collect_public_references(urls, allowed_hosts, *, objective="", alive=None):
     return evidence, unresolved
 
 
-def fetch_public_dataset_bundle(url, allowed_hosts, *, expected_sha256):
+def fetch_public_dataset_bundle(url, allowed_hosts, *, expected_sha256, return_content=False):
     """Fetch a complete pinned development bundle through the existing HTTPS policy."""
     from ..evaluation.development_inputs import MAX_BUNDLE_BYTES, prepare_development_inputs
 
@@ -219,4 +219,4 @@ def fetch_public_dataset_bundle(url, allowed_hosts, *, expected_sha256):
     declared = _strict_json(prepared.source_declaration.decode("ascii"))
     if (declared["origin"], declared["reference"]) != ("public_web", url):
         raise ValueError("Public dataset provenance does not match the approved source.")
-    return prepared
+    return body if return_content else prepared
