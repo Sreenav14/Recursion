@@ -399,6 +399,7 @@ class ResearchPlan(Contract):
     require_objective_completeness: bool = False
     restricted_contract: RegisteredRestrictedContract | None = None
     python_evaluation_draft: bool = False
+    inferred_python_draft: bool = Field(default=False, exclude_if=lambda value: not value)
     python_plan_review_required: bool = Field(default=False, exclude_if=lambda value: not value)
     experiment_required: bool = False
     experimental_execution_scope: ExperimentalExecutionScope | None = None
