@@ -23,6 +23,20 @@ class ObjectiveReportTests(unittest.TestCase):
                 self.assertEqual(summary["assessment"], "model_self_check")
                 self.assertNotIn("comparison", summary)
 
+    def test_synthesis_reopens_when_source_receipts_are_missing(self):
+        study = _conceptual_study("met")
+        study["resource_matches"] = [{"resource": "Required evidence", "required": True, "source_ids": []}]
+        self.assertEqual(objective_summary(study, None)["status"], "answer_needs_review")
+        study["resource_matches"] = []
+        study["citation_audit"] = [{"claims": [{"quote_matched": False, "evidence_id": "missing"}]}]
+        self.assertEqual(objective_summary(study, None)["status"], "answer_needs_review")
+
+    def test_unmeasured_conceptual_research_does_not_imply_experiment(self):
+        summary = objective_summary({"execution_status": "unverified"}, None)
+        self.assertEqual(summary["status"], "unverified")
+        self.assertNotIn("improvement", summary["conclusion"])
+        self.assertNotIn("comparison", summary)
+
     def test_incomplete_synthesis_falls_back_to_unverified_report(self):
         for extra in ({"reasoning": None}, {"criterion_verdicts": []}, {"criterion_verdicts": [None]},
                       {"criterion_verdicts": [{"criterion_index": 2, "criterion": "Explain recovery",
@@ -88,6 +102,9 @@ class ObjectiveReportTests(unittest.TestCase):
             self.assertIn(metric, summary["conclusion"])
             self.assertIn("40 development samples", summary["conclusion"])
             self.assertEqual(summary["comparison"]["direction"], direction)
+            gain = (0.5 - value) if direction == "minimize" else (value - 0.5)
+            self.assertAlmostEqual(summary["comparison"]["absolute_improvement"], gain)
+            self.assertAlmostEqual(summary["comparison"]["relative_improvement"], gain / 0.5)
             self.assertIn("development samples only", summary["limitations"][0])
             self.assertNotIn("private", str(summary))
             self.assertIn("holdout" if status == "improved" else "baseline", summary["next_step"])
