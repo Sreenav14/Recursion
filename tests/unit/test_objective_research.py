@@ -466,8 +466,11 @@ class ObjectiveResearchTests(unittest.TestCase):
             if route == "planner":
                 return ObjectiveProposal.model_validate({"title": "Deduplicate logs", "interpretation": "Compare merge behavior",
                     "questions": ["How should runs be merged?"], "success_criteria": ["Keep duplicate counts exact"],
+                    "methodology": "Compare streaming merges using a bounded buffer and exact record preservation.",
                     "specialists": [{"role": "Merge designer", "question": "Compare streaming alternatives", "profile": "research"}]})
             self.assertIs(request.structured_contract, WorkspaceSpecialistResult)
+            self.assertEqual(payload["methodology"],
+                             "Compare streaming merges using a bounded buffer and exact record preservation.")
             parent = payload["parent_workspace"]
             parents.append(parent)
             return WorkspaceSpecialistResult.model_validate({"open_questions": [], "approaches": [{
