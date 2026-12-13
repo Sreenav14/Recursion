@@ -236,11 +236,13 @@ class PostgresContentCatalog:
         return None
 
     def discover_development_inputs(self, scope, who, key, name, source, fetch):
-        from ..evaluation.dataset_discovery import registered_source
+        from ..evaluation.dataset_discovery import ConfiguredDevelopmentBundle, registered_source, source_allowed
         adapter = registered_source(source)
         if adapter is None:
             raise Problem(422, "DATASET_SOURCE_UNSUPPORTED", "Dataset unavailable",
                           "No compatible registered source is available.")
+        if isinstance(adapter, ConfiguredDevelopmentBundle) and not source_allowed(adapter, scope):
+            raise Problem(403, "DATASET_SOURCE_DISABLED", "Forbidden", "The configured source is not enabled.")
         digest = fingerprint(["discover-v1", source] if not adapter.REVISION else [adapter.REVISION, source])
 
         def reusable(cursor):
@@ -270,6 +272,8 @@ class PostgresContentCatalog:
             try:
                 content = fetch()
                 spec = {"source_sha256": sha256(content).hexdigest()}
+                if isinstance(adapter, ConfiguredDevelopmentBundle) and spec["source_sha256"] != adapter.digest:
+                    raise ValueError("The configured dataset bundle changed.")
                 validated = prepare_development_inputs(content, **spec)
                 declaration = json.loads(validated.source_declaration)
                 expected = adapter.ORIGIN
