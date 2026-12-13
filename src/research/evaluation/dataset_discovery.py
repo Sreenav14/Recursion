@@ -1,7 +1,10 @@
 """Select a registered public adapter. Search terms never become URLs."""
 
+import os
 import re
+from dataclasses import dataclass
 from unicodedata import normalize
+from urllib.parse import urlsplit
 
 from ..knowledge.requirement_evidence import public_lookup_restricted
 from . import movie_ranking, noaa_monthly_co, noaa_monthly_co2
@@ -12,10 +15,67 @@ from .synthetic_retrieval import RetrievalSource, retrieval_source
 SOURCES = (noaa_monthly_co, noaa_monthly_co2, movie_ranking, SyntheticMovies)
 
 
+@dataclass(frozen=True, slots=True)
+class ConfiguredDevelopmentBundle:
+    """A deployment-approved compatible bundle; never a model-invented URL."""
+    SOURCE: str
+    NAME: str
+    digest: str
+    ORIGIN = "public_web"
+    WORKSPACE_SETTING = None
+
+    @property
+    def REVISION(self):
+        return f"development-bundle-v1:{self.digest}"
+
+    def fetch_bundle(self):
+        from ..knowledge.public_references import fetch_public_dataset_bundle
+
+        return fetch_public_dataset_bundle(
+            self.SOURCE, _allowed_hosts(), expected_sha256=self.digest, return_content=True)
+
+
+def _allowed_hosts():
+    return frozenset(host.strip().casefold() for host in
+                     os.environ.get("RECURSION_DATASET_PUBLIC_HOSTS", "").split(",") if host.strip())
+
+
+def configured_sources():
+    """Resolve generic source descriptors at runtime, not through domain adapters."""
+    from .research_metrics import _strict_json
+
+    try:
+        raw = _strict_json(os.environ.get("RECURSION_PUBLIC_DATASET_BUNDLES", "[]"))
+        if type(raw) is not list or len(raw) > 100:
+            return ()
+        sources = []
+        for row in raw:
+            if (type(row) is not dict or set(row) != {"url", "name", "sha256"}
+                    or any(type(row[key]) is not str for key in row)
+                    or not 1 <= len(row["name"].strip()) <= 120
+                    or not row["name"].isprintable() or not 1 <= len(row["url"]) <= 1000
+                    or re.fullmatch(r"[0-9a-f]{64}", row["sha256"]) is None):
+                return ()
+            parsed = urlsplit(row["url"])
+            if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                    or parsed.password is not None or parsed.port not in (None, 443)
+                    or parsed.query or parsed.fragment or "\\" in row["url"]
+                    or any(ord(char) < 32 for char in row["url"])):
+                return ()
+            sources.append(ConfiguredDevelopmentBundle(row["url"], row["name"].strip(), row["sha256"]))
+        if (len({source.SOURCE for source in sources}) != len(sources)
+                or len({source.NAME.casefold() for source in sources}) != len(sources)
+                or {source.SOURCE for source in sources} & {source.SOURCE for source in SOURCES}):
+            return ()
+        return tuple(sources)
+    except (TypeError, ValueError):
+        return ()
+
+
 def registered_source(reference):
     if re.fullmatch(r"recursion:temporal-retrieval-v1:[0-9a-f]{64}", reference):
         return RetrievalSource
-    return next(source for source in SOURCES if source.SOURCE == reference)
+    return next((source for source in (*SOURCES, *configured_sources()) if source.SOURCE == reference), None)
 
 
 def source_allowed(source, scope):
@@ -24,13 +84,15 @@ def source_allowed(source, scope):
 
     if type(source) is RetrievalSource:
         return True
+    if isinstance(source, ConfiguredDevelopmentBundle):
+        return source in configured_sources() and urlsplit(source.SOURCE).hostname in _allowed_hosts()
     if source not in SOURCES:
         return False
     if source.ORIGIN == "synthetic":
         return True
     if source.WORKSPACE_SETTING:
         return os.environ.get(source.WORKSPACE_SETTING) == str(scope.workspace_id)
-    return urlsplit(source.SOURCE).hostname in os.environ.get("RECURSION_DATASET_PUBLIC_HOSTS", "").split(",")
+    return urlsplit(source.SOURCE).hostname in _allowed_hosts()
 
 
 def eligible(plan):
@@ -54,7 +116,10 @@ def requested_project_names(plan):
                         *getattr(plan, "constraints", ()),
                         *(answer.answer for answer in getattr(review, "clarification_answers", ()))):
         if instruction.strip().casefold().startswith("dataset:"):
-            names.append(instruction.partition(":")[2].strip())
+            name = instruction.partition(":")[2].strip()
+            if name.startswith("https://"):
+                continue
+            names.append(name)
         elif re.search(r"\bproject\s+dataset\b", instruction, re.I):
             # An excluded, incomplete or ambiguous local reference must never
             # trigger a guessed attachment or fall through to a download.
@@ -132,6 +197,27 @@ def public_development_source(plan):
         r"(?:data(?:sets?)?|observations?|measurements?|ratings?|files?))\b", description
     ) for description in descriptions):
         return None
+    if not generated:
+        # Only exact configured source names or user-supplied URL identities
+        # can select a generic bundle. Related subject words are insufficient.
+        supplied = [plan.objective, *getattr(plan, "external_references", ()),
+                    *getattr(plan, "constraints", ()),
+                    *(answer.answer for answer in getattr(review, "clarification_answers", ()))]
+        configured = configured_sources()
+        explicit_urls = {source.SOURCE for source in configured
+                         if any(source.SOURCE == url.rstrip(".,;)]") for item in supplied
+                                for url in re.findall(r"https://[^\s<>]+", item))}
+        # Explicit dataset URLs must never fall through to an unrelated adapter.
+        explicit_dataset_url = any(item.strip().startswith("Dataset: https://") or
+                                   item.strip().casefold().startswith("dataset: https://") for item in supplied)
+        exact = [source for source in configured if source.SOURCE in explicit_urls or
+                 any(_text(need.resource) == _text(source.NAME) for need in needs) or
+                 any(_text(item).strip() in (_text(source.NAME), "dataset: " + _text(source.NAME))
+                     for item in supplied)]
+        if explicit_urls:
+            exact = [source for source in exact if source.SOURCE in explicit_urls]
+        if exact or explicit_dataset_url:
+            return exact[0] if len(exact) == 1 and (not explicit_dataset_url or explicit_urls) else None
     context = _text(limits, *descriptions)
     matches = []
     for source in SOURCES:
