@@ -1208,7 +1208,12 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
         gaps.append("No experimental result was measured for this objective.")
     if generate_workspace:
         gaps.append("Generated programs require an isolated runner and independent evaluator acceptance.")
-        if registered is None:
+        if selector is not None:
+            if not workspace_versions:
+                gaps.append("No generated workspace is available for the approved evaluation package.")
+            else:
+                gaps.append("Awaiting independent execution and scoring of the approved evaluation package.")
+        elif registered is None:
             gaps.append("Evaluator-owned test inputs and an authorized execution target have not been pinned.")
         elif not workspace_versions:
             gaps.append("No generated workspace satisfied the registered decision profile.")
