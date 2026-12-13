@@ -49,6 +49,34 @@ class ConfiguredDatasetTests(TestCase):
             self.assertIsNone(public_development_source(self.plan(constraints=["Work offline."])))
             self.assertIsNone(public_development_source(self.plan(name="Different materials data")))
 
+    def test_configured_raw_table_uses_existing_private_import_boundary(self):
+        from hashlib import sha256
+        from research.evaluation.dataset_discovery import ConfiguredTabularDataset
+        from research.evaluation.development_inputs import prepare_development_inputs
+
+        raw = b"temperature,response,partition\n10,11,training\n20,22,training\n30,33,development\n"
+        row = {"url": self.url, "name": self.name, "sha256": sha256(raw).hexdigest(),
+               "tabular": {"license": "CC BY 4.0", "delimiter": ",", "feature_columns": ["temperature"],
+                           "target_column": "response", "partition_column": "partition"}}
+        with self.config([row]):
+            source = registered_source(self.url)
+            self.assertIsInstance(source, ConfiguredTabularDataset)
+            with patch("research.knowledge.public_references.fetch_public_tabular_source", return_value=raw):
+                bundle = source.fetch_bundle()
+            result = prepare_development_inputs(bundle, source_sha256=sha256(bundle).hexdigest())
+            self.assertEqual(json.loads(result.source_declaration)["source_sha256"], row["sha256"])
+            self.assertEqual(json.loads(result.source_declaration)["origin"], "public_web")
+            self.assertEqual(json.loads(result.features)["development"], [
+                {"sample_id": "row-2", "features": [30.0]}])
+            self.assertEqual(json.loads(result.development_cases), [{"sample_id": "row-2", "target": 33.0}])
+            with patch("research.knowledge.public_references.fetch_public_tabular_source", return_value=raw + b"x"):
+                with self.assertRaises(ValueError):
+                    source.fetch_bundle()
+        with self.config([row | {"tabular": row["tabular"] | {"license": "CC0"}}]):
+            self.assertNotEqual(registered_source(self.url).REVISION, source.REVISION)
+        with self.config([row | {"tabular": row["tabular"] | {"feature_columns": ["response"]}}]):
+            self.assertIsNone(registered_source(self.url))
+
     def test_invalid_and_ambiguous_configuration_fails_closed(self):
         base = {"url": self.url, "name": self.name, "sha256": self.digest}
         for rows in ([base, base], [base | {"sha256": "unknown"}],
