@@ -236,7 +236,8 @@ class PostgresContentCatalog:
         return None
 
     def discover_development_inputs(self, scope, who, key, name, source, fetch):
-        from ..evaluation.dataset_discovery import ConfiguredDevelopmentBundle, registered_source, source_allowed
+        from ..evaluation.dataset_discovery import (ConfiguredDevelopmentBundle, ConfiguredTabularDataset,
+                                                     registered_source, source_allowed)
         adapter = registered_source(source)
         if adapter is None:
             raise Problem(422, "DATASET_SOURCE_UNSUPPORTED", "Dataset unavailable",
@@ -272,13 +273,18 @@ class PostgresContentCatalog:
             try:
                 content = fetch()
                 spec = {"source_sha256": sha256(content).hexdigest()}
-                if isinstance(adapter, ConfiguredDevelopmentBundle) and spec["source_sha256"] != adapter.digest:
+                if (isinstance(adapter, ConfiguredDevelopmentBundle)
+                        and not isinstance(adapter, ConfiguredTabularDataset)
+                        and spec["source_sha256"] != adapter.digest):
                     raise ValueError("The configured dataset bundle changed.")
                 validated = prepare_development_inputs(content, **spec)
                 declaration = json.loads(validated.source_declaration)
                 expected = adapter.ORIGIN
                 if declaration["origin"] != expected or declaration["reference"] != source:
                     raise ValueError("Unexpected dataset provenance.")
+                if isinstance(adapter, ConfiguredTabularDataset) and (
+                        declaration["source_sha256"] != adapter.digest or declaration["license"] != adapter.license):
+                    raise ValueError("The prepared table does not match its approved source provenance.")
             except (HTTPException, OSError, ValueError) as error:
                 raise Problem(503, "DATASET_SOURCE_UNAVAILABLE", "Dataset unavailable",
                               "The public observations could not be retrieved and validated.") from error
