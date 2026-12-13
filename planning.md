@@ -86,3 +86,7 @@ Use the original Phase 2 workflow scope. Keep automatic method selection, expose
 ## 2026-12-12 · Phase 3 dynamic requirement discovery
 
 Use the existing interpretation contract to categorize resources and keep purpose, necessity and verification state in new plan revisions. Only development inputs may be routed to dataset discovery. Independent evaluation inputs stay separate. No new planner, technology or permissions. M1 and M2 live gates open and M3 partial.
+
+## 2026-12-12 · Approval conflict recovery
+
+Preserve immutable execution permissions. On MODEL_EXECUTION_CHANGED refresh only the current plan run without retrying approval. M1 and M2 live gates open, M3 partial.

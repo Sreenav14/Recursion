@@ -342,15 +342,34 @@ class PostgresResearchRuns:
                     """, (*identity[:2], previous.investigation.job_id))
                     stored = cursor.fetchone()
                     pinned = stored[0] if stored else {}
-                    if pinned.get("model_execution", "offline") != approval.model_execution or (live and (
-                        (approval.model_budget is not None and ObjectiveModelBudget.from_job(pinned) != limits_policy)
-                        or pinned.get("fetch_public_references", False) != approval.fetch_public_references
-                        or pinned.get("save_public_references", False) != approval.save_public_references
-                        or pinned.get("automatic_restricted_execution", False) != approval.automatic_restricted_execution
-                        or (pinned.get("model_runtime_sha256") is not None
-                            and pinned.get("model_runtime_sha256") != model_runtime_sha256)
-                    )):
-                        raise Problem(409, "MODEL_EXECUTION_CHANGED", "Conflict", "The approved execution mode and limits are immutable.")
+                    changes = []
+                    if pinned.get("model_execution", "offline") != approval.model_execution:
+                        changes.append("execution mode")
+                    elif live:
+                        if approval.model_budget is not None:
+                            original = ObjectiveModelBudget.from_job(pinned)
+                            for field, label in (
+                                ("max_tokens", "token limit"), ("max_calls", "model call limit"),
+                                ("max_iterations", "follow-up limit"), ("max_spend_micros", "spending limit"),
+                                ("specialist_budget", "specialist limits"),
+                            ):
+                                if getattr(original, field) != getattr(limits_policy, field):
+                                    changes.append(label)
+                            if original != limits_policy and not changes:
+                                changes.append("model budget")
+                        for field, label in (
+                            ("fetch_public_references", "public source access"),
+                            ("save_public_references", "source storage"),
+                            ("automatic_restricted_execution", "automatic execution"),
+                        ):
+                            if pinned.get(field, False) != getattr(approval, field):
+                                changes.append(label)
+                        if pinned.get("model_runtime_sha256") not in (None, model_runtime_sha256):
+                            changes.append("model configuration")
+                    if changes:
+                        raise Problem(409, "MODEL_EXECUTION_CHANGED", "This plan already has a run",
+                                      f"The new request differs from the approved settings ({', '.join(changes)}). "
+                                      "The original run is unchanged. Use a new plan revision to change settings.")
                 return previous
             require_current_plan(cursor, identity)
             if experiment_mode == "reviewed_python":

@@ -198,6 +198,33 @@ it("reviews and approves an objective-only plan without a repository", async () 
   expect(client.approveResearchPlan).toHaveBeenCalledWith(scope, plan);
 });
 
+it("recovers the existing run after a conflicting approval without resubmitting", async () => {
+  const scope = { workspaceId: "w", projectId: "p" };
+  const plan: ResearchPlan = {
+    id: "conflict", revision: 1, domain: "exploratory_research", objective: "Compare designs",
+    snapshot_id: null, scope: [], findings: [], hypothesis: null, next_action: "Review", state: "plan_ready",
+    plan_sha256: "a".repeat(64),
+  };
+  const queued = { status: "queued", attempt: 0, evidence: null, error: null } as const;
+  client.getResearchRun.mockResolvedValueOnce(null).mockResolvedValue({
+    plan_id: plan.id, plan_sha256: plan.plan_sha256, investigation: queued, experiment: queued,
+    control_state: "running", control_revision: 0, mode: "objective_review",
+  } satisfies ResearchRun);
+  client.approveResearchPlan.mockRejectedValueOnce(new ApiError({
+    type: "about:blank", status: 409, title: "Conflict", code: "MODEL_EXECUTION_CHANGED",
+    detail: "The approved execution mode and limits are immutable.", request_id: "req-conflict",
+  }));
+  const count = client.approveResearchPlan.mock.calls.length;
+  window.history.replaceState(null, "", "/w/w/p/p/research/conflict");
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ResearchWorkspace scope={scope} plan={plan} canApprove />
+  </QueryClientProvider>);
+  fireEvent.click(await screen.findByRole("button", { name: "Start offline review" }));
+  expect(await screen.findByText(/Showing the existing run/)).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Start offline review" })).toBeNull();
+  expect(client.approveResearchPlan.mock.calls.length).toBe(count + 1);
+});
+
 it("requires explicit consent to queue a verified-free model run", async () => {
   const scope = { workspaceId: "w", projectId: "p" };
   const plan: ResearchPlan = {

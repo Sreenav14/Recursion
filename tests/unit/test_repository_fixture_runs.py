@@ -96,6 +96,18 @@ class ResearchRunTests(unittest.TestCase):
         self.assertFalse(result.confirmation_required)
 
     @patch("research.persistence.research_runs.PostgresJobs")
+    def test_conflicting_mode_names_the_setting_without_launching_again(self, jobs):
+        self.cursor.fetchone.side_effect = [
+            (self.digest, None, None, None, 1, None, "greenfield_engineering", False, None),
+            (*self.rendered()[:-1], True), ({"model_execution": "local_development"},),
+        ]
+        with self.assertRaises(Problem) as caught:
+            self.store.approve(self.scope, self.who, self.plan, self.approval)
+        self.assertEqual(caught.exception.code, "MODEL_EXECUTION_CHANGED")
+        self.assertIn("execution mode", caught.exception.detail)
+        jobs.assert_not_called()
+
+    @patch("research.persistence.research_runs.PostgresJobs")
     def test_experimental_workspace_requires_model_execution_before_queueing(self, queue_type):
         self.cursor.fetchone.return_value = (self.digest, None, None, None, 1, None, "greenfield_engineering", True, None)
         with self.assertRaises(Problem) as caught:

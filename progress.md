@@ -270,3 +270,7 @@ Live Chrome in Testing_1 used two metered planner requests for initial interpret
 ## 2026-12-12 · Phase 3 dynamic requirement discovery
 
 One metered preview through an isolated updated API using the live provider returned HTTP 200. NOAA produced separate development_dataset and evaluation_data needs and zero clarifications. Replayed that reply against the actual saved experiment configuration. Dataset and MAE selected, baseline, exact runtime and independent evaluation pending. Only the development need matched the NOAA adapter. The live shared-memory plan produced zero requirements and no dataset candidate. Live review still reports approved_baseline_required. 70 focused checks passed including the schema snapshot. No run started or plan rewritten. The serving API and workers still need a coordinated reload to accept new typed plans. Keep the current user session open.
+
+## 2026-12-12 · Approval conflict recovery
+
+Testing_1 live shared-memory plan e3c9c52e-232b-5f3a-a56d-6e15e90103eb had one run, both review jobs succeeded. Approved limits were 96,000 tokens and three follow-ups. No new approval sent. 19 backend checks, targeted UI recovery and TypeScript passed. Updated API diagnostics need a service reload.

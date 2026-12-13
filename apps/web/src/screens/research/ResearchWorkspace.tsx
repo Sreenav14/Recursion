@@ -542,6 +542,8 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
     },
   });
   const approve = useMutation({
+    mutationKey: [...key, "approve"],
+    retry: false,
     mutationFn: () => {
       if (pythonEvaluation) {
         if (!canOptIntoExecution || !automaticExecution || !validBudget || run.data !== null)
@@ -571,7 +573,14 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
         : client.approveResearchPlan(scope, plan, "verified_free", modelBudget);
     },
     onSuccess: result => cache.setQueryData(key, result),
+    onError: async error => {
+      if (error instanceof ApiError && error.code === "MODEL_EXECUTION_CHANGED") {
+        // Another tab or a previous request may already have started this revision.
+        await cache.invalidateQueries({ queryKey: key, exact: true });
+      }
+    },
   });
+  const approvalConflict = approve.error instanceof ApiError && approve.error.code === "MODEL_EXECUTION_CHANGED";
   const planQueries = ["research-plan", scope.workspaceId, scope.projectId];
   const revise = useMutation({
     mutationFn: ({ objective, snapshotId, adoptSpecialistScope = false, guidance }: {
@@ -990,7 +999,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
         }}>Confirm cancellation</Button>
       }><p>Queued work will stop and unfinished lanes can no longer publish results.</p></Dialog>
       {command.error && <ProblemNotice error={command.error} />}
-      {pythonEvaluation && !archived && !plan.superseded_by_id && run.data === null && (
+      {pythonEvaluation && !approvalConflict && !archived && !plan.superseded_by_id && run.data === null && (
         <section aria-label="Independent plan review" className="grid gap-2 py-2 text-sm">
           <SetupReadiness checks={setupChecks} />
           {!setupChecks.length && pythonReview.data?.status === "pending" && <p role="status">Independent review requested for this exact plan. Nothing runs until the evaluator validates the setup and the plan is approved to start.</p>}
@@ -1064,7 +1073,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           {requestReview.error && <ProblemNotice error={requestReview.error} />}
         </section>
       )}
-      {canRunPlan && !pythonEvaluation && !plan.superseded_by_id && run.data === null && canApprove && <div>
+      {canRunPlan && !approvalConflict && !pythonEvaluation && !plan.superseded_by_id && run.data === null && canApprove && <div>
         {objectiveReview && !allowModel && !plan.generate_workspace && !needsExperimentConsent &&
           <p className="mb-3 max-w-2xl text-sm text-muted">Offline review only checks prior project results and saved criteria.
             It won’t call a model, retrieve external sources or produce a new recommendation.
@@ -1175,7 +1184,17 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
       </div>}
       {canRunPlan && !pythonEvaluation && !plan.superseded_by_id && run.data === null && !canApprove &&
         <Notice tone="info">Research runs require project write access and an enabled repository worker.</Notice>}
-      {approve.error && <ProblemNotice error={approve.error} />}
+      {approvalConflict ? <Notice tone="info">
+        <strong>This plan already has a run.</strong>{" "}
+        The new settings were not applied. Use a new plan revision to change them.
+        {currentRun ? " Showing the existing run." : <Button type="button" disabled={run.isFetching}
+          onClick={() => void run.refetch()}>Load existing run</Button>}
+        {approve.error instanceof ApiError && <details className="mt-2 text-sm">
+          <summary>Approval details</summary>
+          <p>{approve.error.problem.detail}</p>
+          <p>Request {approve.error.problem.request_id}</p>
+        </details>}
+      </Notice> : approve.error && <ProblemNotice error={approve.error} />}
       {canRunPlan && run.error && <ProblemNotice error={run.error} />}
       {canRunPlan && run.isPending && <p role="status" className="text-sm text-muted">Loading research run status…</p>}
     </ResearchRunHeader>

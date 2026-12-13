@@ -131,3 +131,7 @@ A conceptual comparison of agent memory designs required one clarification and n
 ## 2026-12-12 · Phase 3 dynamic requirement discovery
 
 Automatic plans previously dropped the resource list even when the signed interpretation provided needs. An excerpt can help substantiate a documentary requirement but cannot supply an executable input. Preserve legacy untyped receipts. Project-knowledge needs do not trigger public lookups. Pending means verification is outstanding, not proof of absence. Explicit Python evaluation contributes its prerequisites even when a planner lists only a subset. The draft records selected inputs, separate from runtime approval, evidence and scoring.
+
+## 2026-12-12 · Approval conflict recovery
+
+A repeated approval can conflict on mode, budget, public read or storage permissions, automatic execution or model configuration. No audit event identified the specific changed field in the reported request. Name changed settings in future responses without revealing route fingerprints.
