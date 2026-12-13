@@ -6003,6 +6003,23 @@
             "title": "Evidence",
             "type": "string"
           },
+          "findings": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 600,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 6,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Findings"
+          },
           "objective": {
             "title": "Objective",
             "type": "string"
