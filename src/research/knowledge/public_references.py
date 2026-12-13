@@ -295,11 +295,12 @@ def fetch_public_tabular_source(url, allowed_hosts, *, expected_sha256):
     parsed, connection = _approved_connection(url, allowed_hosts)
     with connection:
         connection.request("GET", parsed.path or "/", headers={
-            "Accept": "text/csv, text/tab-separated-values, text/plain, application/octet-stream",
+            "Accept": "text/csv, text/tab-separated-values, text/plain, application/octet-stream, application/json, application/x-ndjson",
             "Accept-Encoding": "identity"})
         response = connection.getresponse()
         if (response.status != 200 or response.headers.get_content_type() not in (
-                "text/csv", "text/tab-separated-values", "text/plain", "application/octet-stream")
+                "text/csv", "text/tab-separated-values", "text/plain", "application/octet-stream",
+                "application/json", "application/x-ndjson", "application/ndjson")
                 or response.getheader("Content-Encoding", "identity").lower() != "identity"):
             raise ValueError("The approved source did not return a numerical table.")
         raw = response.read(MAX_BUNDLE_BYTES + 1)
