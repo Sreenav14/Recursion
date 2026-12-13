@@ -85,6 +85,20 @@ class GeneratedReferenceSupervisorTests(TestCase):
         self.assertIsNone(self.pending("Evaluate NDCG@3 against item popularity.", raw))
         self.assertIsNone(self.pending("Evaluate MAE against item popularity.", raw))
 
+    def test_owner_pinned_arbitrary_ranking_reference_uses_same_review_path(self):
+        digest = "f"*64
+        key = f"{self.scope.workspace_id}/{self.scope.project_id}/manual/{digest}"
+        self.cursor.fetchone.side_effect = [(True,), (
+            self.plan, "e"*64, "Compare NDCG@5 against a user-selected matrix factorization model.",
+            self.selected, asdict(self.resources), None, [],
+            "ar-artifacts", key, "version-1", digest, 1000, "application/json", [],
+        )]
+        pending = setup.pending_python_reference(self.connect, self.scope)
+        self.assertIsNotNone(pending)
+        self.assertIsNone(pending.recipe)
+        self.assertEqual(pending.source.sha256, digest)
+        self.assertEqual((pending.proposal.metric, pending.proposal.k), ("ndcg_at_k", 5))
+
     def test_manifest_tampering_never_reaches_preparation(self):
         _, raw = self.recipe(PERSISTENCE, ResearchMetricSpec("mae"))
         pending = self.pending("Predict with MAE against the last training observation.",
