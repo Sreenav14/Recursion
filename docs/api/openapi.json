@@ -6310,6 +6310,11 @@
             "title": "Id",
             "type": "string"
           },
+          "inferred_python_draft": {
+            "default": false,
+            "title": "Inferred Python Draft",
+            "type": "boolean"
+          },
           "linked_campaign_id": {
             "anyOf": [
               {
