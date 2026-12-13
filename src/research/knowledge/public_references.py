@@ -266,6 +266,28 @@ def discover_scholarly_abstracts(queries, allowed_hosts, *, alive):
     return evidence[:3], unresolved
 
 
+def fetch_public_tabular_source(url, allowed_hosts, *, expected_sha256):
+    """Read a complete pinned UTF-8 numerical table, never execute remote content."""
+    from ..evaluation.development_inputs import MAX_BUNDLE_BYTES
+
+    if type(expected_sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is None:
+        raise ValueError("A public table requires its exact source digest.")
+    parsed, connection = _approved_connection(url, allowed_hosts)
+    with connection:
+        connection.request("GET", parsed.path or "/", headers={
+            "Accept": "text/csv, text/tab-separated-values, text/plain, application/octet-stream",
+            "Accept-Encoding": "identity"})
+        response = connection.getresponse()
+        if (response.status != 200 or response.headers.get_content_type() not in (
+                "text/csv", "text/tab-separated-values", "text/plain", "application/octet-stream")
+                or response.getheader("Content-Encoding", "identity").lower() != "identity"):
+            raise ValueError("The approved source did not return a numerical table.")
+        raw = response.read(MAX_BUNDLE_BYTES + 1)
+    if not 1 <= len(raw) <= MAX_BUNDLE_BYTES or sha256(raw).hexdigest() != expected_sha256:
+        raise ValueError("The public table did not match its exact bounded source digest.")
+    return raw
+
+
 def fetch_public_dataset_bundle(url, allowed_hosts, *, expected_sha256, return_content=False):
     """Fetch a complete pinned development bundle through the existing HTTPS policy."""
     from ..evaluation.development_inputs import MAX_BUNDLE_BYTES, prepare_development_inputs
