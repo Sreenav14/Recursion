@@ -61,7 +61,7 @@ def prioritize_sources(indices, matches, internal, public):
 
 
 def plan_requirements(review, *, objective="", constraints=(), python_draft=False, dataset=None,
-                      reference=None, metric=None):
+                      reference=None, metric=None, prepared_reference=None):
     """Project reviewed needs and explicit evaluation prerequisites into the signed plan."""
     from ..evaluation.baseline_intent import requires_selected_reference
     from ..kernel.research_contracts import ResourceRequirement
@@ -98,7 +98,8 @@ def plan_requirements(review, *, objective="", constraints=(), python_draft=Fals
             require("metric", "Scoring rule", "Define how to measure the requested outcome.")
         # A pin confirms an input, never permission to use it or an independent result.
         for kind, value in (("development_dataset", dataset and dataset["name"]),
-                            ("baseline", reference and "Selected reference workspace"),
+                            ("baseline", (reference and "Selected reference workspace") or
+                             (prepared_reference and f"Prepared reference: {prepared_reference.method}")),
                             ("metric", metric)):
             matches = [r for r in rows if r.kind == kind and r.required]
             if value and len(matches) == 1:
