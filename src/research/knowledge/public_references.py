@@ -220,12 +220,13 @@ def discover_scholarly_abstracts(queries, allowed_hosts, *, alive):
         try:
             _, connection = _approved_connection(f"https://{host}/works", allowed_hosts)
             target = "/works?" + urlencode({"query.bibliographic": query, "rows": 3,
-                "select": "DOI,title,abstract,type"})
+                "filter": "has-abstract:true", "select": "DOI,title,abstract,type"})
             with connection:
-                connection.request("GET", target, headers={"Accept": "application/json",
+                connection.request("GET", target, headers={"Accept": "application/json, application/vnd.crossref-api-message+json",
                     "Accept-Encoding": "identity", "User-Agent": "RecursionResearch/1.0"})
                 response = connection.getresponse()
-                if (response.status != 200 or response.headers.get_content_type() != "application/json"
+                if (response.status != 200 or response.headers.get_content_type() not in (
+                        "application/json", "application/vnd.crossref-api-message+json")
                         or response.getheader("Content-Encoding", "identity").lower() != "identity"):
                     raise ValueError("Unexpected scholarly index response.")
                 body = response.read(MAX_RESPONSE_BYTES + 1)
