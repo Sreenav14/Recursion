@@ -25,6 +25,7 @@ jobs:
           uv sync --locked --all-extras --group dev
       - name: Verify deterministic contracts
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           uv run --offline --locked --no-sync python -c 'import subprocess; from research.development.context_ablation_setup import FROZEN_COMMIT; subprocess.run(["git", "cat-file", "-e", FROZEN_COMMIT + "^{commit}"], check=True)'
           uv run --offline --locked --no-sync python tests/run_offline.py
           uv run --offline --locked --no-sync alembic heads
