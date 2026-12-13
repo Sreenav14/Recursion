@@ -14230,6 +14230,73 @@
         "summary": "Start Restricted Execution"
       }
     },
+    "/api/v1/workspaces/{workspace_id}/projects/{project_id}/research/intakes/{plan_id}/run/reference-workspaces/{workspace_version_sha256}": {
+      "post": {
+        "operationId": "publish_reference_workspace_api_v1_workspaces__workspace_id__projects__project_id__research_intakes__plan_id__run_reference_workspaces__workspace_version_sha256__post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "plan_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Plan Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "workspace_version_sha256",
+            "required": true,
+            "schema": {
+              "title": "Workspace Version Sha256",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Workspace Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Publish Reference Workspace"
+      }
+    },
     "/api/v1/workspaces/{workspace_id}/projects/{project_id}/research/intakes/{plan_id}/run/references": {
       "get": {
         "operationId": "register_references_api_v1_workspaces__workspace_id__projects__project_id__research_intakes__plan_id__run_references_get",
