@@ -91,6 +91,30 @@ def test_import_heartbeat_distinguishes_idle_and_recent_failed_write_without_sto
 
 
 class NumericImportHandoffTests(TestCase):
+    def test_invalid_ranking_queue_row_fails_before_any_write_and_clears_protected_content(self):
+        scope = Scope(workspace_id=uuid4(), project_id=uuid4())
+        connection, publisher, observers = MagicMock(), Mock(), Mock()
+        cursor = connection.cursor.return_value.__enter__.return_value
+        body = json.dumps({
+            "source": {"origin": "synthetic", "reference": "test", "license": "test",
+                       "source_sha256": "a" * 64},
+            "feature_schema": {"format": "ranking"}, "features": [{"question": "test"}],
+            "development_cases": [{"sample_id": "test", "candidate_ids": ["first"],
+                                   "target": {"unlisted-private-label": 1}}],
+        }).encode()
+        row = (uuid4(), None, uuid4(), "numeric", body, 0, {"source_sha256": sha256(body).hexdigest()})
+        cursor.fetchone.side_effect = [(False,), row, (False,)]
+        self.assertTrue(process_queued_import(connection, None, workspace_id=scope.workspace_id,
+                                             project_id=scope.project_id, numeric_publisher=publisher,
+                                             on_numeric_storage_outcome=observers))
+        publisher.publish.assert_not_called()
+        observers.assert_not_called()
+        query, args = cursor.execute.call_args.args
+        self.assertEqual(args[:2], ("failed", True))
+        self.assertIn("THEN NULL ELSE content", query)
+        self.assertIn("claim_token = %s", query)
+        self.assertNotIn("unlisted-private-label", str(cursor.execute.call_args_list))
+
     def test_verified_numeric_import_commits(self):
         _check_numeric_registration()
 

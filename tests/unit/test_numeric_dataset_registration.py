@@ -79,6 +79,29 @@ class NumericRegistrationTests(TestCase):
         with self.assertRaises(ValueError):
             prepare_development_inputs(b'{"source":{}}', source_sha256="0"*64)
 
+    def test_incompatible_cohorts_are_rejected_before_publication_without_echoing_labels(self):
+        ranking = {"sample_id": "question", "target": {"valid": 1}, "candidate_ids": ["valid", "alternative"]}
+        scalar = {"sample_id": "scalar", "target": 1}
+        for cases in ([scalar, ranking], [ranking, scalar], [scalar | {"target": True}],
+                      [scalar | {"target": "hidden-label"}], [ranking | {"candidate_ids": ["valid", "valid"]}],
+                      [ranking | {"candidate_ids": "valid"}], [ranking | {"target": {"hidden-label": 1}}],
+                      [ranking | {"target": {"valid": 0}}], [ranking | {"target": {"valid": True}}],
+                      [ranking | {"target": {"valid": -1}}]):
+            with self.subTest(cases=cases), self.assertRaises(ValueError) as failure:
+                self.bundle([{"input": 1}], cases, {"input": "number"})
+            self.assertNotIn("hidden-label", str(failure.exception))
+
+    def test_adapter_candidate_pools_must_match_protected_cases(self):
+        row = {"sample_id": "sample", "candidate_ids": ["first", "second"]}
+        case = row | {"target": {"second": 1}}
+        schema = {"format": "ranking"}
+        prepared = self.bundle({"development": [row]}, [case], schema)
+        self.assertNotIn(b"target", prepared.features)
+        for rows in ([row, row], [row | {"sample_id": "other"}], [row | {"candidate_ids": ["first"]}],
+                     [row | {"target": case["target"]}]):
+            with self.subTest(rows=rows), self.assertRaisesRegex(ValueError, "Ranking features"):
+                self.bundle({"development": rows}, [case], schema)
+
     def test_exact_separate_keys_and_input_pin(self):
         pins = development_registration(*self.args, **self.versions)
         self.assertEqual(pins.sample_count, 1)

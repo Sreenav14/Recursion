@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from ..experiments.research_environment import _DATASET_TYPES
 from ..kernel import fingerprint
-from .research_metrics import _id, _number, _strict_json
+from .research_metrics import MAX_RELEVANCE, _id, _number, _strict_json
 
 MAX_BUNDLE_BYTES = 256 * 1024
 MAX_DEVELOPMENT_CASES = 1000
@@ -33,6 +33,54 @@ class PreparedDevelopmentInputs:
 
 def _json(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+def _validate_case_sequence(cases):
+    """Reject cohorts that cannot satisfy any supported evaluator contract.
+
+    This is a transport check. Metric, resource limits and scoring remain
+    independent evaluator decisions. Errors must not disclose protected values.
+    """
+    if type(cases) is not list or not 1 <= len(cases) <= MAX_DEVELOPMENT_CASES:
+        raise ValueError("Provide a bounded set of separate development cases.")
+    ranking = type(cases[0]) is dict and "candidate_ids" in cases[0]
+    fields = {"sample_id", "target"} | ({"candidate_ids"} if ranking else set())
+    ids = []
+    for row in cases:
+        if type(row) is not dict or row.keys() != fields or not _id(row["sample_id"]):
+            raise ValueError("Invalid or inconsistent development case shape.")
+        ids.append(row["sample_id"])
+        target = row["target"]
+        if not ranking:
+            if not _number(target):
+                raise ValueError("Scalar cases require finite numeric targets within evaluator bounds.")
+            continue
+        items = row["candidate_ids"]
+        if type(items) is not list or not items or not all(_id(item) for item in items):
+            raise ValueError("Ranking cases require a nonempty list of candidate IDs.")
+        candidates = set(items)
+        if len(candidates) != len(items):
+            raise ValueError("Ranking candidate IDs must be unique within each sample.")
+        if (type(target) is not dict or not target or not target.keys() <= candidates
+                or not all(type(grade) is int and 0 <= grade <= MAX_RELEVANCE for grade in target.values())
+                or not any(target.values())):
+            raise ValueError("Ranking targets require valid relevance grades for listed candidates.")
+    if len(set(ids)) != len(ids):
+        raise ValueError("Development case IDs must be unique.")
+    return ids
+
+
+def _validate_ranking_features(features, cases):
+    """When an adapter supplies explicit candidate pools, align them before publishing either channel."""
+    rows = features.get("development") if type(features) is dict else None
+    if type(rows) is not list or not any(type(row) is dict and "candidate_ids" in row for row in rows):
+        return
+    if len(rows) != len(cases):
+        raise ValueError("Ranking features and cases must have the same sample count.")
+    for row, case in zip(rows, cases, strict=True):
+        if (type(row) is not dict or "target" in row or row.get("sample_id") != case["sample_id"]
+                or "candidate_ids" not in case or row.get("candidate_ids") != case["candidate_ids"]):
+            raise ValueError("Ranking features must match the case order and candidate IDs without targets.")
 
 
 def prepare_development_inputs(content, *, source_sha256):
@@ -72,17 +120,8 @@ def prepare_development_inputs(content, *, source_sha256):
         raise ValueError("JSON features must contain an object or array.")
     if media_type != "application/json" and (type(features) is not str or not features.strip() or "\x00" in features):
         raise ValueError("Text features must contain nonempty UTF-8 data.")
-    if type(cases) is not list or not 1 <= len(cases) <= MAX_DEVELOPMENT_CASES:
-        raise ValueError("Provide a bounded set of separate development cases.")
-    ids = []
-    for row in cases:
-        if (type(row) is not dict
-                or set(row) not in ({"sample_id", "target"}, {"sample_id", "target", "candidate_ids"})
-                or not _id(row["sample_id"])):
-            raise ValueError("Invalid development case shape.")
-        ids.append(row["sample_id"])
-    if len(set(ids)) != len(ids):
-        raise ValueError("Development case IDs must be unique.")
+    ids = _validate_case_sequence(cases)
+    _validate_ranking_features(features, cases)
     feature_bytes = _json(features) if media_type == 'application/json' else features.encode('utf-8')
     # The explicit scalar shape can be assessed without seeing target values
     # during proposal. Verify the training/development boundary while the
