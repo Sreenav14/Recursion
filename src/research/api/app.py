@@ -1285,6 +1285,31 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         research_catalog(proj)
         return report_catalog.research_runs.read(content_scope(proj), who, plan_id)
 
+    @app.post(P + "/research/intakes/{plan_id}/run/reference-workspaces/{workspace_version_sha256}", status_code=201)
+    def publish_reference_workspace(request: Request, plan_id: UUID, workspace_version_sha256: str,
+                                    proj=Depends(content_project), who: Principal = Depends(principal)):
+        from ..persistence.python_baseline_publication import reference_manifest_from_study
+
+        research_catalog(proj)
+        scope = content_scope(proj)
+        key = creation_key(request)
+        if not key:
+            raise Problem(400, "IDEMPOTENCY_KEY_REQUIRED", "Bad Request", "An Idempotency-Key header is required.")
+        run = report_catalog.research_runs.read(scope, who, plan_id)
+        if (run is None or run.control_state == "cancelled" or run.investigation.status != "succeeded"):
+            raise _not_found("Completed research investigation")
+        try:
+            content = reference_manifest_from_study(run.investigation.evidence, workspace_version_sha256)
+        except ValueError as error:
+            raise Problem(422, "REFERENCE_WORKSPACE_INVALID", "Validation Failed", str(error)) from None
+        body = ArtifactCreate(name="Generated reference " + workspace_version_sha256[:16],
+                              media_type="application/json",
+                              content_base64=base64.b64encode(content).decode("ascii"))
+        view = report_catalog.content.register_artifact(scope, who, store.objects, body, content, key)
+        if view is None:
+            raise _not_found("Writable project")
+        return view
+
     @app.get(P + "/research/intakes/{plan_id}/run/references")
     @app.post(P + "/research/intakes/{plan_id}/run/references")
     def register_references(request: Request, plan_id: UUID, proj=Depends(content_project), who: Principal = Depends(principal)):
