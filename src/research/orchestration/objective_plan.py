@@ -40,6 +40,36 @@ def legacy_keyword_method(objective):
     return "exploratory_research"
 
 
+def reviewed_python_draft(body):
+    """Propose an existing numerical execution lane from signed semantic needs.
+
+    This is not authorization. Ambiguous, unsupported or explicitly selected
+    methods retain their current intake path. The evaluator still binds the
+    exact dataset, comparator, runtime, metric and resource ceilings.
+    """
+    review = body.objective_understanding
+    if (body.domain != "auto" or review is None or review.interpretation.clarifying_questions
+            or body.snapshot_id or body.fixture or body.decision_benchmark or body.restricted_contract_id
+            or body.python_evaluation_draft or body.generate_workspace or body.experiment_required
+            or body.require_objective_completeness or body.external_references
+            or (body.work_limits is not None and
+                (body.work_limits.max_stages != 4 or body.work_limits.max_elapsed_seconds > 900))):
+        return False
+    kinds = {need.kind for need in (review.interpretation.needs or ()) if need.required}
+    if not {"development_dataset", "evaluation_data", "runtime"} <= kinds:
+        return False
+    # An inferred requirement must never override a user's explicit exclusion.
+    instructions = [body.objective, *body.constraints, *review.interpretation.explicit_constraint_quotes,
+                    *(answer.answer for answer in review.clarification_answers)]
+    if any(re.search(r"\b(?:no|not|never|without|avoid|exclude|don't|do not)\b[^.!?\n]*"
+                     r"\b(?:code|coding|experiment\w*|execut\w*|runtime|dataset\w*|simulation\w*)\b",
+                     text, re.I) for text in instructions):
+        return False
+    from ..persistence.python_evaluation_packages import infer_development_metric
+
+    return infer_development_metric(body.objective, clarification_answers=review.clarification_answers) is not None
+
+
 def objective_plan(method, *, has_snapshot, has_fixture, automatic=False):
     if method in OBJECTIVE_METHODS:
         label, rationale, question = OBJECTIVE_METHODS[method]
