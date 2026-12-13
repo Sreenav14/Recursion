@@ -111,3 +111,11 @@ Vite recorded a full reload at 19:38:23 local when a workspace test changed. Tha
 ## 2026-12-12 · Clarifications and dataset setup
 
 The saved greenfield plan requested independent Python review. The project contains no datasets. Live import readiness was true but source matching was false. The two requested resources were literature and public documentation. Installed synthetic generation only supports movie ranking. Ask the planner for development inputs, baseline and independent data for measured performance objectives. This does not install a new generator.
+
+## 2026-12-12 · Phase 1 setup dependencies
+
+The importer persists queued work, but the web client used to attach the result and request review. A plan-digest-bound request now delegates that handoff to a bounded API continuation. A unique scoped development-only version is required. Recheck ownership, current plan and review state. Review requests contain no execution budget. Stale, ambiguous and revoked inputs stop processing. No automatic generation is inferred when requirements only describe literature. If the API exits before attachment or the import takes more than about 65 seconds, resume from the existing import. After attachment, review can be requested on the revision if interrupted.
+
+## 2026-12-12 · Live dataset handoff
+
+Live NOAA trial confirmed importer availability and all six readiness checks through the new API against the active project. The local runtime review policy still points to a deleted workspace. Testing_1 has no runtime approval. Do not infer execution permission from a model pin.

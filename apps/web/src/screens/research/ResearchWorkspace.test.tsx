@@ -9,7 +9,7 @@ import { objectiveOutcome, ObjectiveOverview } from "./ObjectiveRunViews";
 
 const client = vi.hoisted(() => ({ developmentInputsAvailable: vi.fn().mockResolvedValue(false), getPythonPlanReview: vi.fn().mockResolvedValue(null), requestPythonPlanReview: vi.fn(), revokePythonPlanAuthorization: vi.fn(), getResearchRun: vi.fn(), getResearchSource: vi.fn(), commandResearchRun: vi.fn(),
   reviseResearchPlan: vi.fn(), uploadRepository: vi.fn(), approveResearchPlan: vi.fn(), startResearchExecution: vi.fn(),
-  importDevelopmentInputs: vi.fn(), getDatasetImport: vi.fn(), importedVersion: vi.fn(),
+  importDevelopmentInputs: vi.fn(), getDatasetImport: vi.fn(), importedVersion: vi.fn(), getResearchPlan: vi.fn(),
   researchActivity: vi.fn<(
     scope: ProjectScope, planId: string, before?: string, signal?: AbortSignal
   ) => Promise<Page<ResearchLaneEvent>>>().mockResolvedValue({ items: [], next_cursor: null }) }));
@@ -1151,6 +1151,36 @@ it.each([
   expect(client.approveResearchPlan).toHaveBeenCalledTimes(starts);
   client.importDevelopmentInputs.mockReset();
   client.developmentInputsAvailable.mockReset().mockResolvedValue(false);
+});
+
+it("delegates attachment to the server only for the selected plan and shows the new revision", async () => {
+  const scope = { workspaceId: "w", projectId: "p" };
+  const plan: ResearchPlan = {
+    id: "managed", revision: 1, domain: "greenfield_engineering", objective: "Estimate demand",
+    snapshot_id: null, scope: [], findings: [], hypothesis: null, next_action: "Review",
+    state: "plan_ready", plan_sha256: "a".repeat(64), python_evaluation_draft: true,
+  };
+  const prior = client.importDevelopmentInputs.mock.calls.length;
+  const revisions = client.reviseResearchPlan.mock.calls.length;
+  client.getResearchRun.mockResolvedValueOnce(null);
+  client.getPythonPlanReview.mockResolvedValueOnce({
+    status: "pending", automatic_setup_blocker: "select_development_dataset",
+    setup_checks: [{ key: "dataset_source", state: "ready", detail: "Matching observations" }],
+  });
+  client.developmentInputsAvailable.mockResolvedValue(true);
+  client.importDevelopmentInputs.mockResolvedValueOnce({ id: "import", status: "queued", dataset_id: "dataset" });
+  client.getResearchPlan.mockResolvedValueOnce({ ...plan, superseded_by_id: "prepared" });
+  window.history.replaceState(null, "", "/w/w/p/p/research/" + plan.id);
+  render(<QueryClientProvider client={new QueryClient()}><ResearchWorkspace scope={scope} plan={plan}
+    canApprove canAuthorizeBudget automaticPythonModelAvailable={false} /></QueryClientProvider>);
+  const button = await screen.findByRole("button", { name: "Prepare dataset and request review" });
+  expect(client.importDevelopmentInputs).toHaveBeenCalledTimes(prior);
+  fireEvent.click(button);
+  expect(await screen.findByRole("link", { name: /Open the revised plan and check/ })).toHaveAttribute("href", "/w/w/p/p/research/prepared");
+  const form = client.importDevelopmentInputs.mock.calls.at(-1)![1];
+  expect(form.get("review_plan_sha256")).toBe(plan.plan_sha256);
+  expect(form.get("plan_id")).toBe(plan.id);
+  expect(client.reviseResearchPlan).toHaveBeenCalledTimes(revisions);
 });
 
 it.each(["queued", "ready"])("reviews a %s dataset revision without copying start authorization", async status => {

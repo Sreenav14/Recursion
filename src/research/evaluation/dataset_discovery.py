@@ -75,10 +75,7 @@ def _text(*parts):
     return normalize("NFKC", " ".join(parts)).casefold()
 
 
-def public_development_source(plan):
-    """Require a unique compatible adapter. Reviewed details cannot replace the user's target."""
-    if not eligible(plan) or requested_project_names(plan):
-        return None
+def _instructions(plan):
     review = getattr(plan, "objective_understanding", None)
     answers = [a.answer for a in getattr(review, "clarification_answers", ())]
     objective = _text(plan.objective, *answers)
@@ -86,7 +83,15 @@ def public_development_source(plan):
     if review:
         constraints.extend(getattr(review.interpretation, "declared_constraints", ()))
         constraints.extend(getattr(review.interpretation, "explicit_constraint_quotes", ()))
-    limits = _text(objective, *constraints)
+    return objective, constraints, _text(objective, *constraints)
+
+
+def public_development_source(plan):
+    """Require a unique compatible adapter. Reviewed details cannot replace the user's target."""
+    if not eligible(plan) or requested_project_names(plan):
+        return None
+    review = getattr(plan, "objective_understanding", None)
+    objective, constraints, limits = _instructions(plan)
     if re.search(r"\b(?:project dataset|no datasets?|private data|proprietary)\b", limits):
         return None
     generated = bool(re.search(r"\bsynthetic\b", limits))
@@ -127,3 +132,39 @@ def public_development_source(plan):
         ):
             matches.append(source)
     return matches[0] if len(matches) == 1 else None
+
+
+def source_diagnosis(plan, scope) -> tuple[str, str]:
+    """Explain selection only. Project catalog, importer readiness and publication are separate checks."""
+    if plan is None or plan.superseded_by_id or not plan.python_evaluation_draft:
+        return "DATASET_PLAN_CHANGED", "Select a current Python evaluation plan to check its dataset requirements."
+    if plan.development_dataset:
+        return "DATASET_ALREADY_ATTACHED", "This plan already has a development dataset."
+    if getattr(plan, "objective_review_pending", False):
+        return "DATASET_REVIEW_PENDING", "Finish reviewing the objective before choosing a development dataset."
+    review = getattr(plan, "objective_understanding", None)
+    if review and review.interpretation.needs is not None and not required_resources(plan):
+        return "DATASET_REQUIREMENTS_MISSING", "The review identified no required resources. Specify the data needed or select a prepared dataset."
+    if requested_project_names(plan):
+        if not project_dataset_name(plan):
+            return "DATASET_NAME_AMBIGUOUS", "Choose one unambiguous dataset name from this project."
+        return "DATASET_NAME_UNRESOLVED", "Resolve the named dataset in this project or select its exact prepared version."
+
+    source = public_development_source(plan)
+    if source is not None:
+        if not source_allowed(source, scope):
+            return "DATASET_SOURCE_DISABLED", "The matching source is disabled for this workspace or deployment. Select an authorized project dataset."
+        return "DATASET_SOURCE_AVAILABLE", f"A registered source matches this plan ({source.NAME}). Import readiness is checked separately."
+
+    objective, constraints, limits = _instructions(plan)
+    needs = required_resources(plan)
+    if re.search(r"\bsynthetic\b", limits) or any(
+        re.search(r"\bsynthetic\b", _text(need.resource, need.purpose)) for need in needs
+    ):
+        return "DATASET_GENERATION_UNSUPPORTED", "No unique generator matches the explicit instructions and required data. Clarify whether simulated data is acceptable or select a prepared dataset."
+    if public_lookup_restricted({"objective": objective, "constraints": constraints}, adaptive=True):
+        return "DATASET_SOURCE_RESTRICTED", "The project instructions restrict public retrieval. Select a prepared dataset in this project."
+    if needs and not any(source.matches_resource(_text(need.resource, need.purpose))
+                         for source in SOURCES for need in needs):
+        return "DATASET_REQUIREMENTS_MISSING", "No required resource describes data a registered source can prepare. Specify the target, inputs and evaluation task."
+    return "DATASET_SOURCE_UNSUPPORTED", "No unique registered source matches this objective and its constraints. Clarify the dataset or select a prepared version."

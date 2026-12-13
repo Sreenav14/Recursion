@@ -1021,7 +1021,17 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         if packages is None:
             return review
         discovery = packages.discover(scope, who, plan_id)
-        return review.model_copy(update={"evaluation_package_status": discovery.status,
+        from ..persistence.python_plan_review import SetupCheck
+        checks = discovery.setup_checks() if hasattr(type(discovery), "setup_checks") else []
+        if discovery.automatic_setup_blocker == "select_development_dataset":
+            if not development_inputs_available(proj, who):
+                state, detail = "blocked", "Dataset imports are unavailable for this project."
+            else:
+                candidate = research_catalog(proj).read(scope, who, plan_id)
+                state, detail = dataset_source_status(candidate, scope, who)
+            checks.append({"key": "dataset_source", "state": state, "detail": detail})
+        return review.model_copy(update={"setup_checks": [SetupCheck(**item) for item in checks],
+                                        "evaluation_package_status": discovery.status,
                                         "suggested_evaluation_metric": discovery.suggested_metric,
                                         "suggested_evaluation_k": discovery.suggested_k,
                                         "suggested_evaluation_metric_reason": discovery.suggested_metric_reason,
@@ -1530,7 +1540,7 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                                        required=True)
 
     from ..evaluation.dataset_discovery import (
-        public_development_source, requested_project_names, required_resources, source_allowed,
+        public_development_source, requested_project_names, required_resources, source_allowed, source_diagnosis,
     )
 
     def project_input(plan, scope, who):
@@ -1544,6 +1554,16 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
             raise Problem(409, "DATASET_NAME_UNRESOLVED", "Dataset unavailable",
                           "Choose one unambiguous prepared dataset in this project.")
         return existing
+
+    def dataset_source_status(plan, scope, who):
+        try:
+            if project_input(plan, scope, who) is not None:
+                return "ready", "A matching prepared dataset is available in this project."
+        except Problem as error:
+            if error.code not in ("DATASET_NAME_UNRESOLVED", "DATASET_NAME_AMBIGUOUS"):
+                raise
+        code, detail = source_diagnosis(plan, scope)
+        return ("ready" if code == "DATASET_SOURCE_AVAILABLE" else "blocked"), detail
 
     @app.get(P + "/datasets/development-inputs", response_model=bool)
     def development_inputs_available(proj=Depends(content_project), who: Principal = Depends(principal)):
@@ -1559,19 +1579,13 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
             return False
         scope = content_scope(proj)
         plan = research_catalog(proj).read(scope, who, plan_id)
-        try:
-            if project_input(plan, scope, who) is not None:
-                return True
-        except Problem as error:
-            if error.code in ("DATASET_NAME_UNRESOLVED", "DATASET_NAME_AMBIGUOUS"):
-                return False
-            raise
-        source = public_development_source(plan)
-        return source is not None and source_allowed(source, scope)
+        return dataset_source_status(plan, scope, who)[0] == "ready"
 
     @app.post(P + "/datasets/development-inputs", response_model=DatasetImportView, status_code=202)
     async def import_development_inputs(
-        request: Request, file: UploadFile | None = File(None), name: str = Form(..., min_length=1, max_length=120),
+        request: Request, tasks: BackgroundTasks, file: UploadFile | None = File(None),
+        name: str = Form(..., min_length=1, max_length=120),
+        review_plan_sha256: str | None = Form(None, pattern="^[a-f0-9]{64}$"),
         plan_id: UUID | None = Form(None), proj=Depends(content_project), who: Principal = Depends(principal),
     ):
         import os
@@ -1583,13 +1597,21 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         key = creation_key(request)
         if not key:
             raise Problem(400, "IDEMPOTENCY_KEY_REQUIRED", "Bad Request", "An Idempotency-Key header is required.")
+        if review_plan_sha256 and plan_id is None:
+            raise Problem(422, "DATASET_PLAN_REQUIRED", "Plan required", "Select a plan for independent review.")
         if plan_id is not None:
+            from ..orchestration.dataset_setup import check_setup, continue_setup
+
             scope = content_scope(proj)
             plan = await run_in_threadpool(research_catalog(proj).read, scope, who, plan_id)
             if file is not None or plan is None or not plan.python_evaluation_draft or plan.development_dataset or plan.superseded_by_id:
                 raise Problem(409, "DATASET_PLAN_CHANGED", "Conflict", "Select a current plan that needs a dataset.")
+            if review_plan_sha256:
+                await run_in_threadpool(check_setup, report_catalog, scope, who, plan, review_plan_sha256)
             existing = await run_in_threadpool(project_input, plan, scope, who)
             if existing is not None:
+                if review_plan_sha256:
+                    tasks.add_task(continue_setup, report_catalog, scope, who, plan, existing)
                 return existing
             source = public_development_source(plan)
             if source is None:
@@ -1600,6 +1622,8 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                 scope, who, f"discover:{plan.id}", source.NAME, source.SOURCE, source.fetch_bundle)
             if result is None:
                 raise _not_found("Writable project")
+            if review_plan_sha256:
+                tasks.add_task(continue_setup, report_catalog, scope, who, plan, result)
             return result
         if file is None:
             raise Problem(422, "DATASET_INPUT_REQUIRED", "Validation Failed", "Supply a development bundle or plan ID.")

@@ -166,6 +166,49 @@ class PythonEvaluationPackageDiscovery(Contract):
         "runtime_catalog_needs_review", "approved_baseline_required", "exact_profile_compatibility_unverified",
     ] | None = None
 
+    def setup_checks(self) -> list[dict[str, str]]:
+        """Describe observed prerequisites without turning discovery into an execution grant."""
+        checks = {
+            "dataset": ("waiting", "Dataset discovery is unavailable."),
+            "feature": ("waiting", "Feature validation requires a ready development split."),
+            "metric": ("waiting", "The scoring rule has not been checked here."),
+            "runtime": ("waiting", "Exact runtime compatibility has not been verified."),
+            "baseline": ("waiting", "An exact baseline match has not been verified."),
+        }
+        if self.status != "unavailable":
+            checks["dataset"] = {
+                "not_selected": ("blocked", "Select a development dataset for this plan."),
+                "not_ready": ("blocked", "The selected dataset has no available pinned development split."),
+                "ready": ("ready", "The pinned development split is available."),
+            }[self.development_dataset]
+            if self.development_dataset == "ready":
+                checks["feature"] = {
+                    "not_applicable": ("waiting", "The feature receipt has not been checked."),
+                    "unavailable": ("blocked", "Feature receipt verification is unavailable."),
+                    "missing": ("blocked", "The selected dataset needs a feature receipt."),
+                    "ready": ("ready", "A feature receipt exists for the selected dataset."),
+                }[self.feature_receipt]
+            requirements = self.requirements
+            if requirements or self.automatic_setup_blocker == "confirm_independent_scoring_rule":
+                checks["metric"] = ("blocked", "Confirm the scoring rule for independent evaluation.")
+            if (requirements and requirements.score_design == "inferred" and requirements.metric
+                    and self.automatic_setup_blocker != "confirm_independent_scoring_rule"):
+                try:
+                    spec = ResearchMetricSpec(requirements.metric, requirements.cutoff)
+                except ValueError:
+                    spec = None
+                if spec and requirements.direction in (None, spec.direction):
+                    cutoff = f"@{spec.k}" if spec.k is not None else ""
+                    name = spec.metric.removesuffix("_at_k").upper()
+                    checks["metric"] = ("ready", f"The proposed scoring rule is {name}{cutoff}.")
+            if self.automatic_setup_blocker == "runtime_catalog_needs_review":
+                checks["runtime"] = ("blocked", "The runtime catalog needs review.")
+            elif self.automatic_setup_blocker == "approved_runtime_required":
+                checks["runtime"] = ("blocked", "The project needs an approved Python runtime.")
+            elif self.automatic_setup_blocker == "approved_baseline_required":
+                checks["baseline"] = ("blocked", "The project needs an approved baseline for this evaluation.")
+        return [{"key": key, "state": state, "detail": detail} for key, (state, detail) in checks.items()]
+
 
 class NumericDevelopmentFeatureReceipt(PythonFeatureObjectPins):
     schema_sha256: Digest

@@ -342,6 +342,18 @@
               }
             ],
             "title": "Plan Id"
+          },
+          "review_plan_sha256": {
+            "anyOf": [
+              {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Plan Sha256"
           }
         },
         "required": [
@@ -4428,6 +4440,20 @@
             "title": "Requested At",
             "type": "string"
           },
+          "setup_checks": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/SetupCheck"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Setup Checks"
+          },
           "status": {
             "enum": [
               "pending",
@@ -7733,6 +7759,43 @@
           "upper_used_bytes"
         ],
         "title": "SandboxReceipt",
+        "type": "object"
+      },
+      "SetupCheck": {
+        "additionalProperties": false,
+        "properties": {
+          "detail": {
+            "title": "Detail",
+            "type": "string"
+          },
+          "key": {
+            "enum": [
+              "dataset",
+              "dataset_source",
+              "feature",
+              "metric",
+              "runtime",
+              "baseline"
+            ],
+            "title": "Key",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "ready",
+              "blocked",
+              "waiting"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "state",
+          "detail"
+        ],
+        "title": "SetupCheck",
         "type": "object"
       },
       "SourcePath": {

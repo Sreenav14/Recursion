@@ -7,7 +7,56 @@ import { navigate } from "../../lib/router";
 import { Button } from "../../components/ui/Button";
 import { ProblemNotice } from "../../components/ui/Notice";
 
-export function PublicDatasetSetup({ scope, plan }: { scope: ProjectScope; plan: ResearchPlan }) {
+type Props = { scope: ProjectScope; plan: ResearchPlan };
+
+export function PublicDatasetSetup({ scope, plan, managed }: Props & { managed?: boolean }) {
+  return managed ? <ManagedSetup scope={scope} plan={plan} /> : <LegacySetup scope={scope} plan={plan} />;
+}
+
+function ManagedSetup({ scope, plan }: Props) {
+  const { client } = useSession();
+  const submit = useMutation({
+    retry: false,
+    mutationFn: () => {
+      const form = new FormData();
+      form.set("name", "Development dataset discovery");
+      form.set("plan_id", plan.id);
+      form.set("review_plan_sha256", plan.plan_sha256);
+      return client.importDevelopmentInputs(scope, form, "discover-" + plan.id);
+    },
+  });
+  const imported = submit.data;
+  const progress = useQuery({
+    queryKey: ["dataset-setup", scope.workspaceId, scope.projectId, plan.id, submit.submittedAt],
+    enabled: Boolean(imported),
+    retry: false,
+    queryFn: async ({ signal }) => {
+      const updated = await client.getResearchPlan(scope, plan.id, signal);
+      if (updated.superseded_by_id) return { next: updated.superseded_by_id };
+      const status = imported?.status === "queued" ? await client.getDatasetImport(scope, imported.id) : imported;
+      return { status: status?.status, paused: Date.now() - submit.submittedAt > 75000 };
+    },
+    refetchInterval: query => query.state.error || query.state.data?.next || query.state.data?.paused ||
+      query.state.data?.status === "failed" ? false : 3000,
+  });
+  const next = progress.data?.next;
+  if (next) return <a className="underline" href={researchPath(scope, next)}>Open the revised plan and check independent review</a>;
+  if (progress.data?.status === "failed") return <p role="alert">Dataset preparation failed. Check the import under Benchmarks.</p>;
+  const error = submit.error || progress.error;
+  if (imported && !error && !progress.data?.paused) return <p role="status">
+    Preparing the dataset and requesting independent review. You can leave this page. Check saved plans for the revision.
+  </p>;
+  return <div className="grid gap-2 text-sm">
+    {error && <ProblemNotice error={error} />}
+    {progress.data?.paused && <p>The import may still be running. Resume setup to check the existing import.</p>}
+    <p>Use the matching source to prepare a new plan revision. Starting it requires separate approval.</p>
+    <Button className="w-fit" type="button" disabled={submit.isPending} onClick={() => submit.mutate()}>
+      {submit.isPending ? "Requesting setup…" : error || progress.data?.paused ? "Resume dataset setup" : "Prepare dataset and request review"}
+    </Button>
+  </div>;
+}
+
+function LegacySetup({ scope, plan }: Props) {
   const { client } = useSession();
   const started = useRef(false);
   const attaching = useRef(false);

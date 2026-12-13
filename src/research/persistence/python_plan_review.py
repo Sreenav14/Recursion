@@ -16,7 +16,14 @@ class PythonPlanReviewRequest(Contract):
     accept_metered_usage: bool = False
 
 
+class SetupCheck(Contract):
+    key: Literal["dataset", "dataset_source", "feature", "metric", "runtime", "baseline"]
+    state: Literal["ready", "blocked", "waiting"]
+    detail: str
+
+
 class PythonPlanReviewView(Contract):
+    setup_checks: list[SetupCheck] | None = None
     status: Literal["pending", "approved", "declined", "approval_stale"]
     reason: Literal["no_approved_dataset", "no_approved_baseline", "policy_mismatch", "out_of_scope"] | None
     requested_at: datetime

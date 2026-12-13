@@ -19,6 +19,7 @@ import type { ProjectScope } from "../../lib/types";
 import { CampaignsTab } from "../project/CampaignsTab";
 import { ResearchRunHeader } from "./ResearchRunHeader";
 import { PublicDatasetSetup } from "./PublicDatasetSetup";
+import { pendingSetupChecks, SetupReadiness } from "./SetupReadiness";
 import { RunJourney } from "./RunJourney";
 import { ResearchAgentActivity, ResearchOutputs } from "./ResearchWorkPanels";
 import { ExperimentHistory, NumericExecutionResult } from "./ExperimentHistory";
@@ -471,13 +472,15 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
   }, [routeApproved, cache, scope.workspaceId, scope.projectId]);
   const automaticStart = pythonReview.data?.automatic_start;
   const setupBlocker = pythonReview.data?.automatic_setup_blocker;
+  const setupChecks = pendingSetupChecks(pythonReview.data);
   const importer = useDevelopmentInputAvailability(scope, setupBlocker === "select_development_dataset");
   const publicSource = useDevelopmentInputAvailability(scope,
     canApprove && !archived && !plan.superseded_by_id && setupBlocker === "select_development_dataset" &&
     importer.data === true && !importer.isError, plan.id);
   const setupExplanation = setupBlocker && Object.hasOwn(setupBlockerCopy, setupBlocker)
     ? setupBlockerCopy[setupBlocker] : undefined;
-  const acquiringDataset = canApprove && !archived && !plan.superseded_by_id && setupBlocker === "select_development_dataset" && importer.data === true &&
+  const acquiringDataset = canPreparePython && !archived && !plan.superseded_by_id &&
+    (!automaticStart || automaticStart === "authorized") && setupBlocker === "select_development_dataset" && importer.data === true &&
     publicSource.data === true && !publicSource.isError && !importer.isError;
   const datasetGuidance = setupBlocker === "select_development_dataset" && importer.data !== undefined
     ? importer.data ? "Upload a development bundle under Project resources → Benchmarks."
@@ -981,8 +984,10 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
       {command.error && <ProblemNotice error={command.error} />}
       {pythonEvaluation && !archived && !plan.superseded_by_id && run.data === null && (
         <section aria-label="Independent plan review" className="grid gap-2 py-2 text-sm">
-          {pythonReview.data?.status === "pending" && <p role="status">Independent review requested for this exact plan. Nothing runs until the evaluator validates the setup and the plan is approved to start.</p>}
-          {acquiringDataset && <PublicDatasetSetup key={plan.id} scope={scope} plan={plan} />}
+          <SetupReadiness checks={setupChecks} />
+          {!setupChecks.length && pythonReview.data?.status === "pending" && <p role="status">Independent review requested for this exact plan. Nothing runs until the evaluator validates the setup and the plan is approved to start.</p>}
+          {acquiringDataset && <PublicDatasetSetup key={plan.id} scope={scope} plan={plan}
+            managed={setupChecks.some(item => item.key === "dataset_source")} />}
           {!acquiringDataset && pythonReview.data?.status === "pending" && setupExplanation && <p role="status">{setupDetail}</p>}
           {pythonReview.data?.status === "pending" && pythonReview.data.suggested_evaluation_metric && <p role="status">
             Suggested scoring rule: {pythonReview.data.suggested_evaluation_metric.replace(/_at_k$/, '').toUpperCase()}
@@ -991,7 +996,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
               " The verified dataset has one numeric target. MAE is the default for comparing typical error in the target's units. RMSE remains requested for reporting."}
             The independent evaluator must validate it before execution.
           </p>}
-          {!setupExplanation && pythonReview.data?.status === "pending" &&
+          {!setupChecks.length && !setupExplanation && pythonReview.data?.status === "pending" &&
             pythonReview.data.evaluation_package_status === "missing_assets" &&
             !pythonReview.data.suggested_evaluation_metric && <p role="status">
             A scoring rule could not be inferred confidently. Clarify what would count as a better result in the research objective.
@@ -1004,7 +1009,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
             pythonReview.data.evaluation_package_status === "existing_profile_needs_package" && <p role="status">
             Approved evaluation resources exist in this project. They still need to be checked against this exact research plan.
           </p>}
-          {!(setupExplanation && pythonReview.data?.status === "pending") && pythonReview.data?.project_has_review_profile === false &&
+          {!setupChecks.length && !(setupExplanation && pythonReview.data?.status === "pending") && pythonReview.data?.project_has_review_profile === false &&
             pythonReview.data.evaluation_package_status !== "package_requested" && <p className="text-muted">
             This project has no active independently approved Python evaluation profile. An evaluator must approve a reference baseline and development dataset before this plan can start.
           </p>}

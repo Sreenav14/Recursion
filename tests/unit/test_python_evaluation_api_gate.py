@@ -95,6 +95,51 @@ class PythonEvaluationEntryPointTest(TestCase):
             self.assertIs(self.client.get(endpoint, headers=_headers()).json(), False)
         self.catalog.content.discover_development_inputs.assert_not_called()
 
+    def test_review_reports_all_checks_and_can_prepare_without_transferring_authorization(self):
+        from research.persistence.python_evaluation_packages import PythonEvaluationPackageDiscovery
+        from research.persistence.python_plan_review import PythonPlanReviewView
+
+        plan = SimpleNamespace(id=self.plan, plan_sha256=self.digest, objective='Use project dataset "Samples"',
+                               python_evaluation_draft=True, development_dataset=None, superseded_by_id=None,
+                               objective_review_pending=False, objective_understanding=None)
+        self.catalog.research.read.return_value = plan
+        self.catalog.python_plan_reviews = Mock()
+        self.catalog.python_plan_reviews.read.return_value = PythonPlanReviewView(
+            status="pending", reason=None, requested_at=self.now, decided_at=None, automatic_start="authorized")
+        self.catalog.python_evaluation_packages.discover.return_value = PythonEvaluationPackageDiscovery(
+            status="missing_assets", automatic_setup_blocker="select_development_dataset")
+        imported = SimpleNamespace(id=uuid4(), dataset_id=uuid4(), name="Samples", status="ready")
+        version = SimpleNamespace(id=uuid4(), dataset_id=imported.dataset_id, corpus_version_id=None,
+                                  verification_status="development_only")
+        revised = SimpleNamespace(id=uuid4(), revision=2, supersedes_plan_id=self.plan, plan_sha256="b" * 64,
+                                  development_dataset=SimpleNamespace(version_id=version.id))
+        self.catalog.research.revise.return_value = revised
+        self.catalog.content = Mock()
+        self.catalog.content.named_development_import.return_value = imported
+        self.catalog.content.datasets.return_value = [version]
+        self.catalog.content.dataset_imports.return_value = [imported]
+        path = self.path.split("/research/")[0] + "/datasets/development-inputs"
+        form = {"plan_id": str(self.plan), "name": "Dataset", "review_plan_sha256": self.digest}
+        headers = {**_headers(), "Idempotency-Key": str(uuid4())}
+        with patch.dict("os.environ", {"RECURSION_ENABLE_NUMERIC_IMPORT": "1"}):
+            view = self.client.get(self.path, headers=_headers()).json()
+            checks = {item["key"]: item["state"] for item in view["setup_checks"]}
+            self.assertEqual(len(checks), 6)
+            self.assertEqual((checks["dataset"], checks["dataset_source"]), ("blocked", "ready"))
+            self.catalog.research.revise.assert_not_called()
+            stale = self.client.post(path, data=form | {"review_plan_sha256": "f"*64}, headers=headers)
+            self.assertEqual(stale.status_code, 409)
+            self.catalog.research.revise.assert_not_called()
+            result = self.client.post(path, data=form, headers=headers)
+            self.assertEqual(result.status_code, 202, result.text)
+        self.assertEqual(self.catalog.research.revise.call_args.args[3].dataset_version_id, version.id)
+        request = self.catalog.python_plan_reviews.request.call_args.args
+        self.assertEqual((request[2], request[3].revision, request[3].plan_sha256), (revised.id, 2, "b"*64))
+        self.assertIsNone(request[3].model_budget)
+        self.assertFalse(request[3].accept_metered_usage)
+        self.catalog.content.discover_development_inputs.assert_not_called()
+        self.catalog.research_runs.approve.assert_not_called()
+
     def test_movies_require_explicit_workspace_commissioning_and_synthetic_is_separate(self):
         endpoint = self.path.replace("/python-review", "/public-development-source")
         self.catalog.content = Mock()
