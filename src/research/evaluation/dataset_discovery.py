@@ -35,6 +35,43 @@ class ConfiguredDevelopmentBundle:
             self.SOURCE, _allowed_hosts(), expected_sha256=self.digest, return_content=True)
 
 
+@dataclass(frozen=True, slots=True)
+class ConfiguredTabularDataset(ConfiguredDevelopmentBundle):
+    license: str
+    delimiter: str
+    feature_columns: tuple[str, ...]
+    target_column: str
+    partition_column: str
+
+    @property
+    def REVISION(self):
+        from ..kernel import fingerprint
+        return "public-tabular-v1:" + fingerprint([
+            self.digest, self.license, self.delimiter, self.feature_columns,
+            self.target_column, self.partition_column])
+
+    def fetch_bundle(self):
+        from hashlib import sha256
+        from ..knowledge.public_references import fetch_public_tabular_source
+        from .development_inputs import _json, _tabular_upload, prepare_development_inputs
+
+        raw = fetch_public_tabular_source(self.SOURCE, _allowed_hosts(), expected_sha256=self.digest)
+        # Normalize the exact downloaded bytes using the same private
+        # importer as user-supplied CSV. Keep the genuine source declaration.
+        if sha256(raw).hexdigest() != self.digest:
+            raise ValueError("Public table digest changed.")
+        source = {"origin": "public_web", "reference": self.SOURCE,
+                  "license": self.license, "source_sha256": self.digest}
+        data = _tabular_upload({"source": source | {"origin": "upload"}, "tabular": {
+            "csv": raw.decode("utf-8"), "delimiter": self.delimiter,
+            "feature_columns": list(self.feature_columns), "target_column": self.target_column,
+            "partition_column": self.partition_column}})
+        data["source"] = source
+        content = _json(data)
+        prepare_development_inputs(content, source_sha256=sha256(content).hexdigest())
+        return content
+
+
 def _allowed_hosts():
     return frozenset(host.strip().casefold() for host in
                      os.environ.get("RECURSION_DATASET_PUBLIC_HOSTS", "").split(",") if host.strip())
@@ -50,8 +87,9 @@ def configured_sources():
             return ()
         sources = []
         for row in raw:
-            if (type(row) is not dict or set(row) != {"url", "name", "sha256"}
-                    or any(type(row[key]) is not str for key in row)
+            if (type(row) is not dict or set(row) not in ({"url", "name", "sha256"},
+                                                          {"url", "name", "sha256", "tabular"})
+                    or any(type(row[key]) is not str for key in ("url", "name", "sha256"))
                     or not 1 <= len(row["name"].strip()) <= 120
                     or not row["name"].isprintable() or not 1 <= len(row["url"]) <= 1000
                     or re.fullmatch(r"[0-9a-f]{64}", row["sha256"]) is None):
@@ -62,7 +100,26 @@ def configured_sources():
                     or parsed.query or parsed.fragment or "\\" in row["url"]
                     or any(ord(char) < 32 for char in row["url"])):
                 return ()
-            sources.append(ConfiguredDevelopmentBundle(row["url"], row["name"].strip(), row["sha256"]))
+            if "tabular" not in row:
+                sources.append(ConfiguredDevelopmentBundle(row["url"], row["name"].strip(), row["sha256"]))
+                continue
+            table = row["tabular"]
+            if (type(table) is not dict or set(table) != {"license", "delimiter", "feature_columns",
+                    "target_column", "partition_column"}
+                    or any(type(table[key]) is not str or not table[key].strip()
+                           or len(table[key]) > 120 for key in ("license", "target_column", "partition_column"))
+                    or table["delimiter"] not in (",", "\t", ";", " ")
+                    or type(table["feature_columns"]) is not list
+                    or not 1 <= len(table["feature_columns"]) <= 64
+                    or any(type(name) is not str or not name.strip() or len(name) > 120
+                           for name in table["feature_columns"])):
+                return ()
+            columns = [*table["feature_columns"], table["target_column"], table["partition_column"]]
+            if len(set(columns)) != len(columns):
+                return ()
+            sources.append(ConfiguredTabularDataset(row["url"], row["name"].strip(), row["sha256"],
+                table["license"], table["delimiter"], tuple(table["feature_columns"]),
+                table["target_column"], table["partition_column"]))
         if (len({source.SOURCE for source in sources}) != len(sources)
                 or len({source.NAME.casefold() for source in sources}) != len(sources)
                 or {source.SOURCE for source in sources} & {source.SOURCE for source in SOURCES}):
