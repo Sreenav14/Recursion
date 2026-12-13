@@ -7,7 +7,7 @@ from http.client import HTTPException, HTTPSConnection
 from ipaddress import ip_address
 import re
 import socket
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 MAX_RESPONSE_BYTES = 131_072
 
@@ -197,6 +197,73 @@ def collect_public_references(urls, allowed_hosts, *, objective="", alive=None):
                          "url": url, "retrieved_at": datetime.now(timezone.utc).isoformat(),
                          "excerpt_sha256": digest})
     return evidence, unresolved
+
+
+def discover_scholarly_abstracts(queries, allowed_hosts, *, alive):
+    """Find publisher-deposited abstracts via a fixed, approved scholarly index.
+
+    Search strings are reviewed public literature requirements, never URLs,
+    private source excerpts, credentials, or candidate instructions.
+    An index entry is not a full-text review or verification of a claim.
+    """
+    import json
+
+    host = "api.crossref.org"
+    if host not in allowed_hosts:
+        return [], []
+    evidence, unresolved, seen = [], [], set()
+    for query in list(dict.fromkeys(queries))[:3]:
+        if not alive():
+            raise RuntimeError("The objective lease is no longer active.")
+        if not isinstance(query, str) or not 1 <= len(query.strip()) <= 240:
+            continue
+        try:
+            _, connection = _approved_connection(f"https://{host}/works", allowed_hosts)
+            target = "/works?" + urlencode({"query.bibliographic": query, "rows": 3,
+                "select": "DOI,title,abstract,type"})
+            with connection:
+                connection.request("GET", target, headers={"Accept": "application/json",
+                    "Accept-Encoding": "identity", "User-Agent": "RecursionResearch/1.0"})
+                response = connection.getresponse()
+                if (response.status != 200 or response.headers.get_content_type() != "application/json"
+                        or response.getheader("Content-Encoding", "identity").lower() != "identity"):
+                    raise ValueError("Unexpected scholarly index response.")
+                body = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(body) > MAX_RESPONSE_BYTES:
+                raise ValueError("Scholarly index response exceeded its limit.")
+            data = json.loads(body)
+            items = data["message"]["items"]
+            if not isinstance(items, list):
+                raise ValueError("Invalid scholarly index response.")
+        except (HTTPException, OSError, ValueError, KeyError, TypeError):
+            unresolved.append({"url": f"https://{host}/works", "reason": "scholarly_index_unavailable"})
+            continue
+        for item in items[:3]:
+            if not isinstance(item, dict):
+                continue
+            doi = item.get("DOI")
+            titles = item.get("title")
+            abstract = item.get("abstract")
+            if (not isinstance(doi, str) or not re.fullmatch(r"10\.[0-9]{4,9}/[^\s?#<>\\]+", doi)
+                    or len(doi) > 240 or doi.casefold() in seen
+                    or not isinstance(titles, list) or not titles or not isinstance(titles[0], str)
+                    or not isinstance(abstract, str) or not abstract.strip()):
+                continue
+            # Do not promote title-only hits to research evidence.
+            parser = _VisibleText()
+            parser.feed(abstract)
+            text = " ".join(parser.parts)
+            if not text.strip():
+                continue
+            seen.add(doi.casefold())
+            excerpt = _passage(text, query)
+            digest = sha256(excerpt.encode("utf-8")).hexdigest()
+            evidence.append({"id": f"public:{digest}", "name": titles[0][:240],
+                "excerpt": excerpt, "excerpt_sha256": digest,
+                "url": f"https://{host}/works/{quote(doi, safe='/')}",
+                "retrieved_at": datetime.now(timezone.utc).isoformat(),
+                "source_kind": "publisher_deposited_abstract", "doi": doi})
+    return evidence[:3], unresolved
 
 
 def fetch_public_dataset_bundle(url, allowed_hosts, *, expected_sha256, return_content=False):
