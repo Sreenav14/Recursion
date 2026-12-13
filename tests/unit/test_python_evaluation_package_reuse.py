@@ -23,7 +23,7 @@ class ReusablePythonPackageTests(TestCase):
         self.profile.model_dump.return_value = {"profile": "same-profile", "revision": 3, "proof": "frozen"}
         self.request = SimpleNamespace(profile=self.profile, proposal=SimpleNamespace(runtime_request=None),
                                        approved_baseline_contract_sha256=None)
-        self.env = SimpleNamespace(image_ref="approved-image")
+        self.env = SimpleNamespace(image_ref="approved-image", datasets=(SimpleNamespace(),))
         self.row = (self.prior, self.package_sha, self.cohort, self.profile.profile,
                     self.profile.revision, self.profile_sha, self.draft)
 
