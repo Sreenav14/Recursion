@@ -105,6 +105,19 @@ class ConfiguredDatasetTests(TestCase):
                                  [{"sample_id": "row-2", "target": 33.0}])
                 self.assertEqual(json.loads(result.source_declaration)["source_sha256"], row["sha256"])
 
+    def test_auto_encoding_uses_declared_columns_and_rejects_unknown_formats(self):
+        from research.evaluation.development_inputs import detect_tabular_encoding
+        columns = ("temperature", "response", "partition")
+        for delimiter in (",", "\t", ";", " "):
+            raw = delimiter.join(columns) + "\n1" + delimiter + "2" + delimiter + "training"
+            self.assertEqual(detect_tabular_encoding(raw, columns),
+                             {"csv": raw, "delimiter": delimiter})
+        for raw, format in (('[{"temperature":1}]', "json"), ('{"temperature":1}\n{"temperature":2}', "ndjson")):
+            self.assertEqual(detect_tabular_encoding(raw, columns), {"records": raw, "format": format})
+        for raw in ("unrecognized file format", "temperature,response,unrelated"):
+            with self.assertRaises(ValueError):
+                detect_tabular_encoding(raw, columns)
+
     def test_invalid_and_ambiguous_configuration_fails_closed(self):
         base = {"url": self.url, "name": self.name, "sha256": self.digest}
         for rows in ([base, base], [base | {"sha256": "unknown"}],
