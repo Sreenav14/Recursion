@@ -1,6 +1,7 @@
 """Derive reviewable objective requirements; static checks are not measurement."""
 
 import ast
+import sys
 from typing import Annotated, Literal
 
 from pydantic import Field, StringConstraints, model_validator
@@ -83,9 +84,57 @@ def approved_python_resource_requirements(selector: dict | None) -> tuple[Object
     )
 
 
+def _module_roots(workspace, kind):
+    """The object loader searches the staged root and the entrypoint's directory."""
+    directory = workspace.entrypoint.rpartition("/")[0]
+    roots = set()
+    for file in workspace.files:
+        if file.kind != kind or not file.path.endswith(".py"):
+            continue
+        path = file.path.removesuffix(".py")
+        roots.add(path.partition("/")[0])
+        if directory and path.startswith(directory + "/"):
+            roots.add(path[len(directory) + 1:].partition("/")[0])
+    return roots
+
+
+def _python_diagnostics(workspace, file, tree, *, dependency_free):
+    """Inspect unconditional imports without importing the workspace or probing installed packages."""
+    local = _module_roots(workspace, "source")
+    tests = _module_roots(workspace, "test")
+    seen = set()
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            if node.level:
+                if file.path == workspace.entrypoint:
+                    yield {"code": "relative_entrypoint_import", "path": file.path, "line": node.lineno,
+                           "hint": "The launcher runs this file as __main__. Import a staged module by absolute name."}
+                continue
+            imports = [node.module]
+        elif isinstance(node, ast.Import):
+            imports = [alias.name for alias in node.names]
+        else:
+            continue
+        for name in imports:
+            root = name.partition(".")[0]
+            if root in seen or root in local or root in sys.stdlib_module_names:
+                continue
+            seen.add(root)
+            if root in tests:
+                code = "test_module_not_staged"
+                hint = "Move required helpers into a Python source file. Tests are excluded from the runtime."
+            elif dependency_free:
+                code = "undeclared_python_dependency"
+                hint = "Use the standard library or a staged module, or request a reviewed dependency."
+            else:
+                continue
+            yield {"code": code, "path": file.path, "line": node.lineno, "module": root[:64], "hint": hint}
+
+
 def assess_objective_workspace(*, requirements: ObjectiveRequirements | None, manifest: dict, expected_version: str,
                                approved_resource_ids: frozenset[str] = frozenset(),
-                               approved_requirements: tuple[ObjectiveRequirement, ...] = ()):
+                               approved_requirements: tuple[ObjectiveRequirement, ...] = (),
+                               diagnostic_feedback=False):
     """Check inspectable structure and external prerequisite coverage, never run code.
 
     Approved IDs and requirements must come from scoped authorization, not
@@ -106,17 +155,47 @@ def assess_objective_workspace(*, requirements: ObjectiveRequirements | None, ma
             {"code": "manifest_not_pinned"},
         ], "missing_resources": [], "requirements_sha256": evidence["requirements_sha256"]}
     files = {file.path: file for file in workspace.files}
-    symbols = {}
+    symbols, stubs = {}, set()
+    # The public selector comes from the control plane. Generated requirements
+    # alone cannot opt a workspace into this loader or authorize dependencies.
+    python_loader = diagnostic_feedback and bool(approved_requirements)
     for file in workspace.files:
+        if python_loader and file.kind != "test" and (file.kind != "source" or not file.path.endswith(".py")):
+            findings.append({"code": "unsupported_python_workspace_file", "path": file.path,
+                             "hint": "Stage only .py source. The approved loader supplies data and environment."})
+            continue
         if not file.path.endswith(".py") or file.kind not in ("source", "test"):
             continue
         try:
             tree = ast.parse(file.content)
-        except (SyntaxError, ValueError, RecursionError):
-            findings.append({"code": "python_syntax_invalid", "path": file.path})
+            if diagnostic_feedback:
+                # Catch context errors that parsing alone accepts (e.g. top-level
+                # return). No generated module is imported or executed.
+                compile(tree, "<generated>", "exec", dont_inherit=True)
+        except (SyntaxError, ValueError, RecursionError, OverflowError) as error:
+            finding = {"code": "python_syntax_invalid", "path": file.path}
+            if diagnostic_feedback:
+                finding.update({"reason": type(error).__name__,
+                                "hint": "Correct the syntax or invalid statement placement in this file."})
+                if isinstance(error, SyntaxError):
+                    finding.update({"line": error.lineno, "column": error.offset})
+            findings.append(finding)
             continue
+        if python_loader and file.kind == "source":
+            findings.extend(_python_diagnostics(workspace, file, tree,
+                                                dependency_free=bool(requirements.no_dependency_reason)))
         definitions = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
         symbols[file.path] = {node.name for node in tree.body if isinstance(node, definitions)}
+        if diagnostic_feedback:
+            for node in tree.body:
+                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                body = node.body[1:] if ast.get_docstring(node) is not None else node.body
+                if len(body) == 1 and isinstance(body[0], ast.Raise):
+                    exc = body[0].exc
+                    target = exc.func if isinstance(exc, ast.Call) else exc
+                    if isinstance(target, ast.Name) and target.id == "NotImplementedError":
+                        stubs.add((file.path, node.name))
 
     declared = {(item.id, item.category, item.expectation) for item in requirements.requirements}
     bound_ids = {item.id for item in approved_requirements}
@@ -129,12 +208,22 @@ def assess_objective_workspace(*, requirements: ObjectiveRequirements | None, ma
                 requirement.category in ("function", "algorithm") and files[path].kind != "source")):
             findings.append({"code": "required_workspace_file_missing", "id": requirement.id, "path": path})
         elif requirement.symbol is not None and requirement.symbol not in symbols.get(path, ()):
-            findings.append({"code": "declared_symbol_missing", "id": requirement.id, "path": path})
+            finding = {"code": "declared_symbol_missing", "id": requirement.id, "path": path}
+            if diagnostic_feedback:
+                finding.update({"symbol": requirement.symbol, "hint": "Define the required top-level symbol."})
+            findings.append(finding)
+        elif (path, requirement.symbol) in stubs:
+            findings.append({"code": "required_function_unimplemented", "id": requirement.id,
+                             "path": path, "symbol": requirement.symbol,
+                             "hint": "Replace the unconditional NotImplementedError with the required implementation."})
         if (requirement.category in _RESOURCE_CATEGORIES and requirement.id not in approved_resource_ids
                 and requirement.id not in bound_ids):
             missing.append({"id": requirement.id, "category": requirement.category,
                             "expectation": requirement.expectation})
 
+    # Keep feedback bounded even if a generated file contains thousands of imports.
+    if diagnostic_feedback and len(findings) > 12:
+        findings = [*findings[:12], {"code": "additional_findings", "count": len(findings) - 12}]
     return {
         "status": "blocked" if findings or missing else "ready_for_admission_review",
         "next_action": "revise_workspace" if findings else "request_resources" if missing else "review_admission",

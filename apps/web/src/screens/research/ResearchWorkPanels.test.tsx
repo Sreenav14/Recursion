@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, expect, it } from "vitest";
 import type { ResearchLane, ResearchRun } from "../../lib/research";
 import { ResearchAgentActivity, ResearchOutputs } from "./ResearchWorkPanels";
+import { ObjectiveOverview } from "./ObjectiveRunViews";
 
 const alpha = "a".repeat(64);
 const beta = "b".repeat(64);
@@ -15,6 +16,35 @@ const run: ResearchRun = {
 const path = "/w/w/p/p/research/plan";
 
 afterEach(cleanup);
+
+it("keeps supplied evaluator cases separate from missing or undelivered passages", () => {
+  const study = {
+    resource_matches: [{ status: "evaluator_input", required: true, resource: "Decision cases", reviewed_by: [] }],
+    hypotheses: [{ hypothesis: "Try a different rule." }],
+  };
+  render(<>
+    <AgentBrief study={study} run={run} path={path} />
+    <ResearchOutputs study={study} run={run} path={path} />
+    <ObjectiveOverview study={study} run={run} />
+  </>);
+  expect(screen.getByText(/Required · Supplied cases available only to the evaluator/)).toBeVisible();
+  expect(screen.getByRole("link", { name: /reserved for the evaluator/ })).toHaveAttribute("href", path + "?view=experiments");
+  expect(screen.queryByRole("region", { name: "Evidence to review" })).toBeNull();
+  expect(screen.queryByText(/No matching passage|required resource missing|Find a source|Add a reference/)).toBeNull();
+});
+
+it("still flags an ordinary missing resource alongside evaluator-only cases", () => {
+  const study = { resource_matches: [
+    { status: "evaluator_input", required: true, resource: "Decision cases", source_ids: [] },
+    { status: "no_match", required: true, resource: "Field data", source_ids: [] },
+  ] };
+  render(<><AgentBrief study={study} run={run} path={path} /><ResearchOutputs study={study} run={run} path={path} /></>);
+  expect(screen.getByText(/1 required resource missing/)).toBeVisible();
+  expect(screen.getByText(/Find a source for “Field data”/)).toBeVisible();
+  const review = within(screen.getByRole("region", { name: "Evidence to review" }));
+  expect(review.getByText("Field data")).toBeVisible();
+  expect(review.queryByText("Decision cases")).toBeNull();
+});
 
 it("directs an unresolved assignment to its exact record and keeps its brief expandable", () => {
   const study = { specialist_failures: [{ id: "a/b", role: "Data review", status: "rejected", question: "Which samples are missing?" }] };

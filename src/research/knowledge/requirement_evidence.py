@@ -134,7 +134,7 @@ def _valid(source):
             and sha256(text.encode()).hexdigest() == source.get("excerpt_sha256"))
 
 
-def acquire_evidence(plan, gather, collect_public, alive, *, adaptive=False):
+def acquire_evidence(plan, gather, collect_public, alive, *, adaptive=False, bound=()):
     """Only the worker can supply the scoped index and approved public reader."""
     review = plan.get("objective_understanding")
     needs = ReviewedObjective.model_validate(review).interpretation.needs if review else None
@@ -152,7 +152,7 @@ def acquire_evidence(plan, gather, collect_public, alive, *, adaptive=False):
     for index, need in sorted(enumerate(needs), key=lambda pair: not pair[1].required):
         if not alive():
             raise RuntimeError("The objective lease is no longer active.")
-        if any(_score(need, item, **scoring) for item in project.values()):
+        if index in bound or any(_score(need, item, **scoring) for item in project.values()):
             continue
         # Search text never becomes a network destination, repository or command.
         query = f"{need.resource} {need.purpose}"[:240]
@@ -166,7 +166,7 @@ def acquire_evidence(plan, gather, collect_public, alive, *, adaptive=False):
 
     if not alive():
         raise RuntimeError("The objective lease is no longer active.")
-    missing = [need for need in needs if not any(_score(need, item, **scoring) for item in project.values())]
+    missing = [need for index, need in enumerate(needs) if index not in bound and not any(_score(need, item, **scoring) for item in project.values())]
     public, issues = [], []
     requested = {url for url in plan.get("external_references", []) if url.startswith("https://")}
     read = bool(collect_public and (missing or requested))

@@ -211,7 +211,7 @@ function EvidenceReview({ study, path }: Pick<WorkPanelProps, "study" | "path">)
   const undelivered = new Set<string>();
   for (const match of records(study?.resource_matches)) {
     const resource = text(match.resource)?.trim();
-    if (!resource || match.required !== true) continue;
+    if (!resource || match.required !== true || match.status === "evaluator_input") continue;
     if (!Array.isArray(match.source_ids) || !match.source_ids.some(id => sourceIds.has(id))) missing.add(resource);
     else if (Array.isArray(match.reviewed_by) && !match.reviewed_by.length) undelivered.add(resource);
   }

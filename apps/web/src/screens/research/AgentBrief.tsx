@@ -21,7 +21,8 @@ export function AgentBrief({ study, run, path }: {
   const author = people.find(person => person.id === lead?.agent_id);
   const sources = objectiveSources(study);
   const ids = new Set(sources.map(source => source.id));
-  const missing = records(study?.resource_matches).filter(match => match.required === true &&
+  const matches = records(study?.resource_matches);
+  const missing = matches.filter(match => match.required === true && match.status !== "evaluator_input" &&
     (!Array.isArray(match.source_ids) || !match.source_ids.some(id => ids.has(id))));
   const claims = records(study?.citation_audit).flatMap(audit => records(audit.claims));
   const unverified = claims.filter(claim => claim.quote_matched !== true || !ids.has(claim.evidence_id));
@@ -37,11 +38,14 @@ export function AgentBrief({ study, run, path }: {
   }).sort((a, b) => a.priority - b.priority || a.index - b.index);
   const returned = assignments.filter(item => completed.has(item.status)).length;
   const offline = !study && !people.length && run.investigation.status === "succeeded" && !run.model_steps?.length;
-  const review = idea || sources.length || missing.length || claims.length;
+  const evaluatorOnly = !sources.length && !missing.length && !claims.length &&
+    matches.some(match => match.status === "evaluator_input");
+  const review = idea || sources.length || missing.length || claims.length || evaluatorOnly;
   const evidenceCheck = missingName ? `Find a source for “${missingName}”.`
     : unverified.length ? `Check ${unverified.length} unmatched ${unverified.length === 1 ? "quotation" : "quotations"} against the original text.`
     : claims.length ? `${claims.length === 1 ? "One quotation matched" : "All " + claims.length + " quotations matched"}. Check the claims in context.`
     : sources.length ? "Check which statements these sources support."
+    : evaluatorOnly ? "The supplied cases are reserved for the evaluator. Check Experiments for measured results."
     : "Add a reference before relying on this hypothesis.";
   return <section className="agent-brief surface-card" aria-label="Team overview">
     <div className="team-directory">
@@ -97,8 +101,9 @@ export function AgentBrief({ study, run, path }: {
         <span className="line-clamp-3">{idea}</span>
         {test && <span className="mt-1 line-clamp-2 text-xs text-muted"><b>Proposed test</b> · {test}</span>}</span>
         <ArrowUpRight size={16} aria-hidden /></Link>}
-      <Link className="brief-source" to={researchRecordPath(path, "resources", missingName ? undefined : text(source?.id))}><BookOpen aria-hidden size={20}/>
-        <span><strong>{sources.length} {sources.length === 1 ? "source" : "sources"} recorded
+      <Link className="brief-source" to={evaluatorOnly ? researchRecordPath(path, "experiments") :
+        researchRecordPath(path, "resources", missingName ? undefined : text(source?.id))}><BookOpen aria-hidden size={20}/>
+        <span><strong>{evaluatorOnly ? "Evaluator inputs supplied" : `${sources.length} ${sources.length === 1 ? "source" : "sources"} recorded`}
           {!!missing.length && ` · ${missing.length} required ${missing.length === 1 ? "resource" : "resources"} missing`}</strong>
           <span className="line-clamp-2">{evidenceCheck}</span></span>
         <ArrowUpRight size={16} aria-hidden /></Link>

@@ -15,7 +15,7 @@ def assign_needs(needs, matches, specs, admitted):
     routes = {i: [] for i in admitted}
     if not routes:
         return routes
-    order = sorted(range(len(needs)), key=lambda n: (not needs[n].required, bool(matches[n]["source_ids"])))
+    order = sorted((n for n in range(len(needs)) if matches[n]["status"] != "evaluator_input"), key=lambda n: (not needs[n].required, bool(matches[n]["source_ids"])))
     for n in order:
         subject = _words(needs[n].resource)
         purpose = _words(needs[n].purpose)
@@ -58,3 +58,24 @@ def prioritize_sources(indices, matches, internal, public):
     for key in pool:
         take(key)
     return list(selected.values())
+
+
+def evaluator_needs(needs, benchmark):
+    """Recognize explicitly supplied decision cohorts, never unrelated external datasets."""
+    if not benchmark or not needs:
+        return set()
+    bound = set()
+    for index, need in enumerate(needs):
+        words = set(re.findall(r"\w+", need.resource.casefold()))
+        if not words.intersection({"supplied", "provided", "attached"}):
+            continue
+        if not words.intersection({"cases", "cohorts", "examples", "benchmark"}):
+            continue
+        if words.intersection({"holdout", "validation", "test"}) and not benchmark.holdout_cases:
+            continue
+        # Unknown qualifiers may describe a different required input.
+        if words <= set(("the supplied provided attached synthetic decision development validation holdout "
+                         "test cases cohorts examples data with and or reference labels labeled labelled "
+                         "expected outcomes ground truth input benchmark for evaluation training").split()):
+            bound.add(index)
+    return bound

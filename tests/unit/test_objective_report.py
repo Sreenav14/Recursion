@@ -46,6 +46,8 @@ class ObjectiveReportTests(unittest.TestCase):
             ("rmse", "minimize", 0.5, "tied"),
         ]:
             score = {"metric": metric, "samples": 40, "baseline_score": 0.5, "candidate_score": value,
+                     "baseline_receipt_sha256": "b"*64, "candidate_receipt_sha256": "c"*64,
+                     "candidate_minus_baseline": value - 0.5,
                      "direction": direction, "labels": "private"}
             if metric == "recall_at_k":
                 score["k"] = 4
@@ -55,12 +57,15 @@ class ObjectiveReportTests(unittest.TestCase):
             self.assertEqual(summary["status"], status)
             self.assertIn(metric, summary["conclusion"])
             self.assertIn("40 development samples", summary["conclusion"])
+            self.assertEqual(summary["comparison"]["direction"], direction)
+            self.assertIn("development samples only", summary["limitations"][0])
             self.assertNotIn("private", str(summary))
             self.assertIn("holdout" if status == "improved" else "baseline", summary["next_step"])
 
     def test_newer_attempt_supersedes_earlier_development_score(self):
         first = {"iteration": 1, "candidate_version_sha256": "a"*64, "status": "completed",
-                 "result": {"baseline_correct": 1, "candidate_correct": 2, "cases": 2}}
+                 "result": {"baseline_correct": 1, "candidate_correct": 2, "cases": 2,
+                            "baseline_receipt_sha256": "b"*64, "candidate_receipt_sha256": "c"*64}}
         self.assertEqual(objective_summary({}, {"iterations": [first]})["status"], "improved")
         for status in ("failed", "scoring", "cancelled"):
             last = {"iteration": 2, "candidate_version_sha256": "b"*64, "status": status}
@@ -73,10 +78,46 @@ class ObjectiveReportTests(unittest.TestCase):
         score = {"status": "development_gain", "candidate_sha256": "a"*64,
                  "baseline_correct": 2, "candidate_correct": 4, "case_count": 5}
         selection = {"status": "confirmed_decision_improvement", "candidate_sha256": "a"*64,
-                     "validation": score, "holdout": dict(score)}
+                     "cohort_sha256": "b"*64, "validation": dict(score, cohort_sha256="c"*64),
+                     "holdout": dict(score, cohort_sha256="d"*64)}
         study = {"experiment_selection": selection}
         self.assertIn("4 of 5", objective_summary(study, None)["conclusion"])
+        for cohort in (None, "b"*64, "c"*64):
+            selection["holdout"]["cohort_sha256"] = cohort
+            self.assertEqual(objective_summary(study, None)["status"], "unverified")
+        selection["holdout"]["cohort_sha256"] = "d"*64
         selection["holdout"]["candidate_sha256"] = "b"*64
         self.assertEqual(objective_summary(study, None)["status"], "unverified")
         del selection["holdout"]
         self.assertEqual(objective_summary(study, None)["status"], "unverified")
+
+    def test_no_comparison_from_inconsistent_scores_and_receipts(self):
+        numeric = {"metric": "ndcg_at_k", "samples": 30, "k": 5, "direction": "maximize",
+                   "candidate_minus_baseline": 0.1, "baseline_score": 0.7, "candidate_score": 0.8,
+                   "baseline_receipt_sha256": "b"*64, "candidate_receipt_sha256": "c"*64}
+        row = {"iteration": 3, "candidate_version_sha256": "a"*64, "status": "completed"}
+        for change in ({"candidate_receipt_sha256": None}, {"candidate_receipt_sha256": "b"*64},
+                       {"direction": "minimize"}, {"samples": 0}, {"k": None},
+                       {"candidate_minus_baseline": -0.1}, {"candidate_score": float("nan")},
+                       {"candidate_score": 1.2, "candidate_minus_baseline": 0.5}):
+            with self.subTest(change=change):
+                summary = objective_summary({}, {"iterations": [dict(row, numeric_result=numeric | change)]})
+                self.assertEqual(summary["status"], "unverified")
+                self.assertNotIn("comparison", summary)
+                self.assertIn("receipts", summary["next_step"])
+        for invalid in (row, dict(row, numeric_result=numeric, result={}),
+                        dict(row, numeric_result=numeric, baseline_version_sha256="a"*64)):
+            self.assertEqual(objective_summary({}, {"iterations": [invalid]})["status"], "unverified")
+
+    def test_scored_result_keeps_research_gaps_and_recommendations(self):
+        study = {"resource_matches": [{"resource": "Target observations", "required": True, "source_ids": []}],
+                 "citation_audit": [{"claims": [{"quote_matched": False, "evidence_id": "missing"}]}]}
+        row = {"iteration": 1, "candidate_version_sha256": "a"*64, "status": "completed",
+               "result": {"baseline_correct": 2, "candidate_correct": 3, "cases": 3,
+                          "baseline_receipt_sha256": "b"*64, "candidate_receipt_sha256": "c"*64}}
+        summary = objective_summary(study, {"iterations": [row]})
+        self.assertEqual(summary["status"], "improved")
+        self.assertIn("Supply", summary["next_step"])
+        self.assertIn("holdout", summary["next_step"])
+        self.assertIn("unmatched quotations", summary["next_step"])
+        self.assertEqual(summary["missing_required_sources"], ["Target observations"])

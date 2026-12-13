@@ -289,8 +289,8 @@ export function ObjectiveAgents({ study, run, recordId, path }: {
         <details className="border-t border-line pt-3 text-xs text-muted">
           <summary className="cursor-pointer py-1 font-medium">Assignment details</summary>
           {text(person.creation_reason) && <p className="my-2 text-sm">{text(person.creation_reason)}</p>}
-          {text(person.profile) && <p>Profile � {text(person.profile)}</p>}
-          <p>Specialist ID � <code className="break-all">{text(person.id)}</code></p>
+          {text(person.profile) && <p>Profile · {text(person.profile)}</p>}
+          <p>Specialist ID · <code className="break-all">{text(person.id)}</code></p>
           {!evidence.length && <p>No evidence receipt for this assignment yet.</p>}
         </details>
       </div>
@@ -482,7 +482,8 @@ export function ObjectiveOverview({ run, study }: { run: ResearchRun; study: Rec
         const ids = Array.isArray(match.source_ids) ? match.source_ids : [];
         const names = references.filter(source => ids.includes(source.id)).map(source => text(source.name));
         return <p key={index} className="break-words"><strong>{text(match.resource)}</strong>
-          {match.required === true ? " · Required" : " · Optional"} · {names.length ? names.join(", ") : "No matching passage"}</p>;
+          {match.required === true ? " · Required" : " · Optional"} · {match.status === "evaluator_input"
+            ? "Supplied cases available only to the evaluator" : names.length ? names.join(", ") : "No matching passage"}</p>;
       })}
       <p className="text-xs text-muted">{study?.public_lookup === "attempted" ? "Public lookup attempted."
         : study?.public_lookup === "not_needed" ? "Public lookup skipped." : "Public lookup disabled."}

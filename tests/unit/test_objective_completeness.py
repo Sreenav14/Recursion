@@ -7,7 +7,11 @@ from uuid import uuid4
 
 from research.experiments.workspace import ExperimentalWorkspace
 from research.kernel.research_contracts import ObjectiveModelBudget
-from research.orchestration.objective_completeness import ObjectiveRequirements, assess_objective_workspace
+from research.orchestration.objective_completeness import (
+    ObjectiveRequirements,
+    approved_python_resource_requirements,
+    assess_objective_workspace,
+)
 from research.orchestration.objective_research import conduct_objective_study
 
 
@@ -73,6 +77,51 @@ class ObjectiveCompletenessTest(TestCase):
         self.assertEqual(self.assess("x = 1", expected_version="a" * 64)["findings"][0]["code"],
                          "manifest_not_pinned")
 
+    def test_diagnostics_report_locations_without_echoing_code_or_running_it(self):
+        result = self.assess("def convert(records):\n    return records\nreturn 'private content'",
+                             diagnostic_feedback=True)
+        issue = result["findings"][0]
+        self.assertEqual((issue["code"], issue["line"]), ("python_syntax_invalid", 3))
+        self.assertNotIn("private content", json.dumps(result))
+        result = self.assess("raise RuntimeError('must not execute')\ndef convert(records): return records",
+                             diagnostic_feedback=True)
+        self.assertEqual(result["structural_check"], "passed")
+        source = "def convert(records):\n    raise NotImplementedError('private content')"
+        issue = self.assess(source, diagnostic_feedback=True)["findings"][0]
+        self.assertEqual(issue["code"], "required_function_unimplemented")
+        self.assertEqual(issue["symbol"], "convert")
+        self.assertNotIn("private content", json.dumps(issue))
+        self.assertEqual(self.assess(source)["findings"], [])
+
+    def test_python_loader_diagnoses_environment_mismatch_without_installing_packages(self):
+        selector = {"dataset": "sample-registry", "reference_baseline": "existing-reference",
+                    "resource_profile": "authorized-develop", "metric": "mae", "k": None,
+                    "minimum_improvement": 0.06}
+        approved = approved_python_resource_requirements(selector)
+        files = workspace("import json\nfrom helpers import order\ndef convert(rows): return order(rows)")
+        files["files"].append({"path": "helpers.py", "kind": "source", "content": "def order(rows): return rows"})
+
+        def inspect():
+            manifest = ExperimentalWorkspace.model_validate(files).manifest()
+            return self.assess("pass", manifest=manifest, expected_version=manifest["version_sha256"],
+                               approved_requirements=approved, diagnostic_feedback=True)
+
+        self.assertEqual(inspect()["findings"], [])
+        files["files"][1]["kind"] = "test"
+        files["files"].append({"path": "requirements.txt", "kind": "dependencies", "content": "private-package"})
+        files["files"][0]["content"] += "\nfrom .other import foo\nimport package_outside_profile"
+        result = inspect()
+        self.assertEqual(result["next_action"], "revise_workspace")
+        self.assertEqual({finding["code"] for finding in result["findings"]}, {
+            "test_module_not_staged", "unsupported_python_workspace_file", "undeclared_python_dependency",
+            "relative_entrypoint_import",
+        })
+        self.assertNotIn("private-package", json.dumps(result))
+        files["files"][0]["content"] = "\n".join(f"import package_{i}" for i in range(100))
+        result = inspect()
+        self.assertEqual(result["findings"][-1]["code"], "additional_findings")
+        self.assertLess(len(json.dumps(result["findings"])), 4096)
+
     def test_objective_study_revises_missing_symbol_then_requests_resources(self):
         runtime = SimpleNamespace(plan_route_id="route", model_profiles={"reasoning": "reasoner"},
                                   specialist_route_by_logical_model={"reasoner": "route"})
@@ -128,7 +177,6 @@ class ObjectiveCompletenessTest(TestCase):
 
     def test_approved_selector_binds_only_exact_requirements_and_reaches_builder(self):
         from research.intelligence.gateway_errors import RejectedModelResponse
-        from research.orchestration.objective_completeness import approved_python_resource_requirements
         from research.orchestration.objective_research import ObjectivePythonDraftProposal
 
         runtime = SimpleNamespace(plan_route_id="route", model_profiles={"reasoning": "reasoner"},

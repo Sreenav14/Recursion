@@ -1,8 +1,45 @@
 """Derive a decision aid from the same scoped evidence as the objective export."""
+from math import ulp
+import re
+
+from ..kernel.research_contracts import ObjectExecutionScore, RestrictedExecutionResult
+
+
+def _digest(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def _measurement(row):
+    """Only export a comparison supported by two separate evaluator receipts."""
+    numeric = row.get("numeric_result")
+    result = row.get("result")
+    if (numeric is None) == (result is None):
+        return None
+    raw = numeric if numeric is not None else result
+    if not isinstance(raw, dict):
+        return None
+    contract = ObjectExecutionScore if numeric is not None else RestrictedExecutionResult
+    try:
+        score = contract.model_validate({key: raw[key] for key in contract.model_fields if key in raw})
+    except ValueError:
+        return None
+    if score.baseline_receipt_sha256 == score.candidate_receipt_sha256:
+        return None
+    if isinstance(score, RestrictedExecutionResult):
+        return "correct predictions", score.cases, score.baseline_correct, score.candidate_correct, "maximize"
+    ranking = score.metric in {"recall_at_k", "ndcg_at_k"}
+    baseline, candidate = score.baseline_score, score.candidate_score
+    if (ranking != (score.k is not None) or score.direction != ("maximize" if ranking else "minimize")
+            or min(baseline, candidate) < 0 or max(baseline, candidate) > (1 if ranking else 2e12)
+            or abs(score.candidate_minus_baseline - (candidate - baseline)) > 8 * ulp(1.0) * max(1, baseline, candidate)):
+        return None
+    return score.metric, score.samples, baseline, candidate, score.direction
 
 
 def _latest_result(row):
-    ref = {"iteration": row["iteration"], "candidate_version_sha256": row["candidate_version_sha256"]}
+    ref = {"iteration": row["iteration"]}
+    if _digest(row.get("candidate_version_sha256")):
+        ref["candidate_version_sha256"] = row["candidate_version_sha256"]
     if row["status"] != "completed":
         waiting = row["status"] in {"queued", "running", "scoring", "reconciling"}
         return {
@@ -11,22 +48,26 @@ def _latest_result(row):
             "next_step": ("Wait for independent scoring before comparing this candidate." if waiting else
                           "Review the latest stopping reason before authorizing a new attempt."),
         }
-    numeric = row.get("numeric_result")
-    if numeric:
-        metric = numeric["metric"]
-        if numeric.get("k") is not None:
-            metric = f"{metric} (k={numeric['k']})"
-        count = numeric["samples"]
-        baseline, candidate = numeric["baseline_score"], numeric["candidate_score"]
-        improved = candidate < baseline if numeric["direction"] == "minimize" else candidate > baseline
-    else:
-        score = row["result"]
-        metric, count = "correct predictions", score["cases"]
-        baseline, candidate = score["baseline_correct"], score["candidate_correct"]
-        improved = candidate > baseline
+    measurement = _measurement(row)
+    if (measurement is None or "candidate_version_sha256" not in ref
+            or row.get("baseline_version_sha256") == ref["candidate_version_sha256"]):
+        return {
+            **ref, "status": "unverified",
+            "conclusion": "The latest iteration lacks a consistent independent comparison.",
+            "next_step": "Check the candidate version, metric and separate baseline and candidate receipts before drawing conclusions.",
+        }
+    metric, count, baseline, candidate, direction = measurement
+    comparison = {"metric": metric, "direction": direction, "samples": count,
+                  "baseline": baseline, "candidate": candidate, "split": "development"}
+    if row.get("numeric_result") and row["numeric_result"].get("k") is not None:
+        comparison["k"] = row["numeric_result"]["k"]
+        metric = f"{metric} (k={comparison['k']})"
+    improved = candidate < baseline if direction == "minimize" else candidate > baseline
     outcome = "improved" if improved else "tied" if candidate == baseline else "regressed"
     return {
         **ref, "status": outcome,
+        "comparison": comparison,
+        "limitations": ["This comparison covers the development samples only. It does not demonstrate a gain on unseen data."],
         "conclusion": (f"The candidate {outcome} on {metric} across {count} development samples "
                        f"(baseline {baseline}, candidate {candidate})."),
         "next_step": ("Test this exact candidate on an independent holdout before adopting it." if improved else
@@ -34,7 +75,7 @@ def _latest_result(row):
     }
 
 
-def _decision(study, history, missing):
+def _decision(study, history):
     iterations = (history or {}).get("iterations", [])
     if iterations:
         # Keep failed or pending revisions visible even after an earlier gain.
@@ -43,16 +84,19 @@ def _decision(study, history, missing):
     if selection.get("status") == "confirmed_decision_improvement":
         candidate = selection.get("candidate_sha256")
         checks = [selection.get(stage) or {} for stage in ("validation", "holdout")]
-        if candidate and all(check.get("candidate_sha256") == candidate
+        cohorts = [selection.get("cohort_sha256"), *(check.get("cohort_sha256") for check in checks)]
+        if (_digest(candidate) and all(map(_digest, cohorts)) and len(set(cohorts)) == 3
+                and all(check.get("candidate_sha256") == candidate
                              and check.get("status") == "development_gain"
                              and type(check.get("case_count")) is int
                              and type(check.get("baseline_correct")) is int
                              and type(check.get("candidate_correct")) is int
                              and 0 <= check["baseline_correct"] < check["candidate_correct"] <= check["case_count"]
-                             for check in checks):
+                             for check in checks)):
             holdout = checks[-1]
             return {
                 "status": "confirmed_decision_improvement", "candidate_sha256": candidate,
+                "limitations": ["The result applies to the supplied validation and holdout cases. Other workloads remain untested."],
                 "conclusion": (f"The decision rule improved on the supplied validation and holdout cases. "
                                f"It got {holdout['candidate_correct']} of {holdout['case_count']} holdout cases "
                                f"correct compared with {holdout['baseline_correct']} for the baseline."),
@@ -61,14 +105,14 @@ def _decision(study, history, missing):
     if selection.get("status") == "no_qualifying_candidate":
         return {"status": "no_qualifying_candidate", "conclusion": "No decision rule qualified.",
                 "next_step": "Retain the baseline and review the failed benchmark stage before revising the rule."}
-    if selection.get("status") == "development_gain":
+    if (selection.get("status") == "development_gain" and _digest(selection.get("candidate_sha256"))
+            and _digest(selection.get("cohort_sha256"))):
         return {"status": "development_gain", "conclusion": "A development gain lacks complete confirmation.",
                 "next_step": "Complete validation and holdout checks on the same rule before adoption."}
     return {
         "status": "unverified",
         "conclusion": "The available evidence does not establish a measured improvement.",
-        "next_step": ("Supply the missing required resources or revise the project scope." if missing else
-                      "Review the proposed tests against the success criteria and collect independent evidence."),
+        "next_step": "Review the proposed tests against the success criteria and collect independent evidence.",
     }
 
 
@@ -79,21 +123,33 @@ def objective_summary(study, history):
         sources.extend(specialist.get("evidence", []))
     retained = {source["id"] for source in sources if source.get("id")}
     missing = [row["resource"] for row in study.get("resource_matches", [])
-               if row.get("required") and retained.isdisjoint(row.get("source_ids") or []) and row.get("resource")]
+               if row.get("required") and row.get("status") != "evaluator_input" and retained.isdisjoint(row.get("source_ids") or []) and row.get("resource")]
     claims = [claim for audit in study.get("citation_audit", []) for claim in audit.get("claims", [])]
     unchecked = [claim for claim in claims if claim.get("quote_matched") is not True
                  or claim.get("evidence_id") not in retained]
-    decision = _decision(study, history, missing)
+    decision = _decision(study, history)
+    limits = decision.setdefault("limitations", [])
+    if not limits:
+        limits.append("The available evidence does not support adopting a new candidate.")
+    if missing:
+        limits.append("Some required resources lack a retained source. Conclusions depending on them remain open.")
+        decision["next_step"] = "Supply the missing required resources or revise the scope. " + decision["next_step"]
+    if claims:
+        limits.append("A matching quotation establishes the wording of a passage. Its relevance and interpretation still require review.")
+    if unchecked:
+        decision["next_step"] += " Check unmatched quotations against the original sources."
     undelivered = [row["resource"] for row in study.get("resource_matches", [])
                    if row.get("required") and row.get("resource") and row.get("reviewed_by") == []
                    and not retained.isdisjoint(row.get("source_ids") or [])]
     if undelivered:
+        limits.append("Some required passages did not reach a specialist who completed the assignment.")
         decision["undelivered_required_sources"] = undelivered
         decision["next_step"] = (
             "Review the collected passages that did not reach a completed assignment. " + decision["next_step"])
     conflicts = (study.get("shared_memory") or {}).get("conflicts", [])
     pending = sum(issue.get("status") == "unresolved" for issue in conflicts)
     if pending:
+        limits.append("Specialists reported conflicting findings or changes to the source evidence.")
         decision["unresolved_disagreements"] = pending
         decision["next_step"] = "Review conflicting findings against the original evidence. " + decision["next_step"]
     return {

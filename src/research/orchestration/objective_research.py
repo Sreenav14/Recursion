@@ -26,7 +26,7 @@ from ..knowledge.project_evidence import ProjectEvidenceUnavailable
 from ..knowledge.requirement_evidence import acquire_evidence, match_resources
 from ..kernel.contracts import Contract
 from ..kernel.research_contracts import InvestigationNeed, ObjectiveModelBudget, PlannedScalarReference, ReviewedObjective
-from .resource_routing import assign_needs, prioritize_sources
+from .resource_routing import assign_needs, evaluator_needs, prioritize_sources
 from .study_memory import recall, snapshot, validate_resolutions
 from .objective_completeness import (
     ObjectiveRequirement, ObjectiveRequirements, approved_python_resource_requirements, assess_objective_workspace,
@@ -307,7 +307,12 @@ def checkpointed_objective_study(checkpointer, thread_id, *, collect_public=None
     def collect(_state):
         check_lease()
         lookup = gather if validate_project_evidence is not None else study.get("gather")
-        snapshot = acquire_evidence(study.get("plan", {}), lookup, collect_public, study["alive"],
+        plan = study.get("plan", {})
+        bound = set()
+        if study.get("evidence_revision") and plan.get("decision_benchmark") and plan.get("objective_understanding"):
+            needs = ReviewedObjective.model_validate(plan["objective_understanding"]).interpretation.needs
+            bound = evaluator_needs(needs, DecisionBenchmark.model_validate(plan["decision_benchmark"]))
+        snapshot = acquire_evidence(plan, lookup, collect_public, study["alive"], bound=bound,
                                     adaptive=study.get("share_findings") == 2)
         check_lease()
         return snapshot
@@ -475,14 +480,18 @@ def checkpointed_restricted_feedback(
 
 
 def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budget=None, collect_public=None,
-                            acquired=None, analysis_output_policy=None, share_findings=False, validate_memory_sources=None):
+                            acquired=None, analysis_output_policy=None, share_findings=False, validate_memory_sources=None,
+                            evidence_revision=False):
     saved_review = plan.get("objective_understanding")
     review = ReviewedObjective.model_validate(saved_review) if saved_review is not None else None
+    benchmark = DecisionBenchmark.model_validate(plan["decision_benchmark"]) if plan.get("decision_benchmark") else None
+    experiment_context = benchmark.proposal_context() if benchmark else None
+    bound = evaluator_needs(review.interpretation.needs, benchmark) if evidence_revision and review else set()
     review_context = {}
     if review is not None:
         review_context["objective_understanding"] = review.model_dump(mode="json")
         if acquired is None and review.interpretation.needs is not None:
-            acquired = acquire_evidence(plan, gather, collect_public, alive, adaptive=share_findings == 2)
+            acquired = acquire_evidence(plan, gather, collect_public, alive, adaptive=share_findings == 2, bound=bound)
         requested_method = plan.get("requested_domain")
         if requested_method and requested_method != "auto":
             review_context["requested_method"] = requested_method
@@ -535,8 +544,13 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
     assignments = {}
     handoffs = {}
     response_retries = {}
-    benchmark = DecisionBenchmark.model_validate(plan["decision_benchmark"]) if plan.get("decision_benchmark") else None
-    experiment_context = benchmark.proposal_context() if benchmark else None
+    if bound:
+        acquired = acquired | {"resource_matches": [
+            row | {"status": "evaluator_input", "source_ids": []} if i in bound else row
+            for i, row in enumerate(acquired["resource_matches"])]}
+        experiment_context["evaluation"] = (
+            "A separate scorer has the supplied cases. Return a candidate expression. "
+            "Do not invent scores, request labels or cite case data as an external source.")
     def ask(kind, route, operation, payload, contract, cap, *, assignment=None, record_sources=None):
         grant = grants.get(assignment["id"]) if assignment is not None else None
         call_cap = min(grant.model_calls, grant.model_tokens) if grant is not None else None
@@ -757,7 +771,8 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
         assignments[task_id] = {"id": task_id, "role": spec.role, "question": spec.question, "profile": spec.profile,
                                 "parent_id": parent_agent, "iteration": iteration,
                                 "creation_reason": reason or "The research plan assigned this investigation."}
-        internal = gather(str(index), spec.question)
+        evaluator_only = bound and len(bound) == len(review.interpretation.needs)
+        internal = [] if evaluator_only else gather(str(index), spec.question)
         if acquired is not None:
             unique = {}
             for row in [*internal[:1], *acquired["project_sources"], *internal[1:]]:
@@ -913,7 +928,7 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
             if strict_completeness:
                 completeness_checks[task_id] = assess_objective_workspace(
                     requirements=execution_requirements, manifest=manifest, expected_version=manifest["version_sha256"],
-                    approved_requirements=approved_requirements,
+                    approved_requirements=approved_requirements, diagnostic_feedback=evidence_revision,
                 )
             workspace_versions.append(manifest | {
                 "title": approach.title, "hypothesis": approach.hypothesis, "proposed_test": approach.proposed_test,
@@ -949,6 +964,13 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
                 if not item["matching_quotes"] or item["unverified_citations"]
                 or item.get("experiment", {}).get("status") in (
                     "no_development_gain", "invalid_feature", "invalid_expression", "missing_recipe")]
+        if evidence_revision and benchmark:
+            # Never use validation or holdout feedback to select a revision.
+            if any(check.get("experiment", {}).get("status") == "development_gain" for check in audits):
+                break
+            gaps = [(spec, item) for _, spec, _, _, checks in preceding_round for item in checks
+                    if item.get("experiment", {}).get("status") != "development_gain"]
+            gaps.sort(key=lambda pair: pair[1].get("experiment", {}).get("candidate_correct", -1), reverse=True)
         if memory and memory["conflicts"] and not gaps and index == 0:
             disputed_ids = {key for issue in memory["conflicts"] for key in issue["entry_ids"]}
             ordered_checks = ((spec, check) for _, spec, _, _, checks in preceding_round for check in checks)
@@ -995,6 +1017,13 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
             decisions[-1]["reason"] = "Revise the workspace to address concrete objective completeness findings."
         feedback = [{name: item[name] for name in ("approach", "matching_quotes", "unverified_citations", "experiment")
                      if name in item} for item in audits[-4:]]
+        if evidence_revision and benchmark:
+            chosen = gaps[0][1]
+            measurement = chosen["experiment"]
+            decisions[-1]["reason"] = "Revise the candidate using only its development result."
+            feedback = [{"approach": chosen["approach"], "development": {
+                key: measurement[key] for key in ("status", "case_count", "baseline_correct", "candidate_correct")
+                if key in measurement}}]
         if structural_gaps:
             check = completeness_checks[gaps[0][1]["specialist_id"]]
             feedback.append({"objective_completeness_findings": check["findings"]})
@@ -1074,6 +1103,9 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
                                   adaptive=share_findings == 2, objective=plan["objective"])
         if needs:
             for index, row in enumerate(matches):
+                if index in bound:
+                    row.update(status="evaluator_input", source_ids=[])
+                    continue
                 row["assigned_to"] = [task for task in focus_by_agent if task in assignments and index in focus_by_agent[task]]
                 row["reviewed_by"] = [item["id"] for item in summaries
                                       if any(s["id"] in row["source_ids"] for s in item["evidence"])]
@@ -1081,6 +1113,8 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
                        "collected_project_sources": acquired["project_sources"],
                        "public_lookup": acquired["public_lookup"]}
         for row in matches:
+            if row["status"] == "evaluator_input":
+                continue
             if needs and row["required"] and row["source_ids"] and not row["reviewed_by"]:
                 missing_required = True
                 gaps.append(f"Candidate evidence for {row['resource']} did not reach a completed specialist. "
@@ -1092,7 +1126,7 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
         gaps.append("The approved call limit excluded these specialist roles: " + ", ".join(omitted_roles))
     if unresolved:
         gaps.append(f"{len(unresolved)} public reference requests returned no usable passage.")
-    if not public_sources and not acquisition.get("collected_project_sources") and not any(item["evidence"] for item in summaries):
+    if not bound and not public_sources and not acquisition.get("collected_project_sources") and not any(item["evidence"] for item in summaries):
         gaps.append("No project excerpts or authorized public references were acquired for this run.")
     if not measured and (benchmark or generate_workspace or plan.get("experiment_required")):
         gaps.append("No experimental result was measured for this objective.")
@@ -1137,7 +1171,7 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
     limitations = []
     if any(item.get("matching_quotes") for item in audits):
         limitations.append("An exact citation match verifies the quotation, not the conclusion.")
-    elif runs:
+    elif runs and not bound:
         limitations.append("No quotations were verified. Treat the proposed approaches as hypotheses.")
     if benchmark:
         limitations.extend(["Confirmation covers only the supplied validation and holdout cases.",
