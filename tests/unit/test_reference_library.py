@@ -74,6 +74,21 @@ class ReferenceLibraryTests(TestCase):
         self.assertEqual(register(completed(item), *self.args)["status"], "ready")
         self.assertEqual(self.catalog.content.freeze.call_args.args[4], key)
 
+    def test_scholarly_and_pdf_provenance_is_retained_without_weakening_validation(self):
+        abstract = sample() | {"source_kind": "publisher_deposited_abstract",
+            "name": "A scientific paper", "doi": "10.1234/paper",
+            "url": "https://api.crossref.org/works/10.1234/paper"}
+        pdf = sample() | {"source_kind": "pdf_extracted_passage",
+            "document_sha256": "d"*64, "page_number": 2, "extracted_pages": 7}
+        register(completed(abstract, pdf), *self.args)
+        stored = [call.args[3] for call in self.catalog.content.upload.call_args_list]
+        self.assertTrue(any(b"Publisher-deposited abstract; DOI: 10.1234/paper" in content for content in stored))
+        self.assertTrue(any(b"PDF page 2 of 7" in content for content in stored))
+        for bad in (abstract | {"doi": "10.1234/other"}, pdf | {"page_number": 8},
+                    pdf | {"document_sha256": "invalid"}):
+            with self.assertRaises(Problem):
+                documents(completed(bad))
+
     def test_completion_triggers_registration_without_browser_and_empty_run_skips(self):
         self.assertEqual(register(completed(), *self.args), {"status": "empty"})
         pending = completed()
