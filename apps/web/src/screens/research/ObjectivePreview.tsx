@@ -1,6 +1,7 @@
-import { useState } from "react";
-import { Sparkles } from "lucide-react";
+import { useEffect, useState } from "react";
+import { LoaderCircle, Sparkles } from "lucide-react";
 import { useMutation } from "@tanstack/react-query";
+import { OBJECTIVE_PREVIEW_TIMEOUT_MS } from "../../api/client";
 import { useSession } from "../../api/session";
 import { Button } from "../../components/ui/Button";
 import { Dialog } from "../../components/ui/Dialog";
@@ -9,6 +10,24 @@ import { ProblemNotice } from "../../components/ui/Notice";
 import { useIdempotentAction } from "../../lib/idempotency";
 import type { ObjectiveClarificationAnswer, ObjectiveInterpretation, ObjectiveInterpretationInput } from "../../lib/research";
 import type { ProjectScope } from "../../lib/types";
+
+function PreviewProgress() {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const start = performance.now();
+    const timer = window.setInterval(() => setSeconds(Math.floor((performance.now() - start) / 1000)), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return <div className="grid gap-1 rounded-lg border border-line p-3">
+    <div className="flex items-center gap-2">
+      <LoaderCircle aria-hidden size={18} className="motion-safe:animate-spin" />
+      <strong role="status">Waiting for the planner</strong>
+      <span className="ml-auto text-sm tabular-nums">{seconds}s elapsed</span>
+    </div>
+    <p className="text-sm text-muted">Keep this page open. The preview waits up to {OBJECTIVE_PREVIEW_TIMEOUT_MS / 1000} seconds.
+      Research hasn’t started. No automatic retries.</p>
+  </div>;
+}
 
 export function ResourceNeeds({ needs }: Pick<ObjectiveInterpretation, "needs">) {
   if (needs == null) return null;
@@ -48,6 +67,8 @@ export function ObjectivePreview({ scope, input, available, checking, metered, d
   const preview = last?.key === draftKey ? last.value : undefined;
   const priorAnswers = last?.key === draftKey ? last.answers : [];
   const mutation = useMutation({
+    mutationKey: ["objective-preview", scope.workspaceId, scope.projectId],
+    networkMode: "always",
     retry: false,
     mutationFn: ({ body, paid }: { key: string; body: ObjectiveInterpretationInput; paid?: true }) => idempotency.run(
       `objective-interpretation:${scope.workspaceId}:${scope.projectId}:${JSON.stringify(body)}`,
@@ -74,16 +95,19 @@ export function ObjectivePreview({ scope, input, available, checking, metered, d
     requestInterpretation({ ...input, clarification_answers: [...priorAnswers, ...submitted] });
   };
 
-  return <div className="research-preview grid min-w-0 gap-2">
+  return <div id="objective-preview" tabIndex={-1} className="research-preview grid min-w-0 scroll-mt-24 gap-2" aria-busy={mutation.isPending}>
+    {mutation.isPending && <PreviewProgress />}
+    {!mutation.isPending && <>
     {!preview && <Button type="button" variant={available ? "primary" : "default"} className="w-fit" disabled={!canSend}
       onClick={() => requestInterpretation(input)}><Sparkles size={16} aria-hidden />Interpret objective</Button>}
     <p className="text-sm text-muted">{available
-      ? metered ? "Luna is metered. You can approve one interpretation before sending the objective."
+      ? metered ? "The configured planner is metered. You can approve one interpretation before sending the objective."
         : "Sends this draft, your answers, supplied references, and scoped attachment metadata to the no-cost planner. It does not send attachment contents or start research."
       : checking ? "Checking planner availability."
         : metered ? "Metered interpretation is unavailable here. A workspace owner can authorize it for an eligible project."
           : "A verified no-cost planner is not available for preview. You can save the objective as pending."}</p>
-    {paidRequest && <Dialog open title="Authorize one Luna interpretation" onClose={() => setPaidRequest(undefined)}
+    </>}
+    {paidRequest && <Dialog open title="Authorize one metered interpretation" onClose={() => setPaidRequest(undefined)}
       footer={<>
         <Button onClick={() => setPaidRequest(undefined)}>Cancel</Button>
         <Button variant="primary" disabled={!canSend} onClick={() => {
@@ -92,11 +116,10 @@ export function ObjectivePreview({ scope, input, available, checking, metered, d
           mutation.mutate({ key: draftKey, body: paidRequest, paid: true });
         }}>Authorize and interpret</Button>
       </>}>
-      <p className="mb-3 text-sm">Luna can charge for this single request. The price is unavailable. The response is capped at 2,000 output tokens.</p>
+      <p className="mb-3 text-sm">The configured provider can charge for this single request. The price is unavailable. The response is capped at 2,000 output tokens.</p>
       <p className="mb-3 text-sm">This sends the objective and any written constraints, references, or answers. It leaves plans and research runs untouched.</p>
       <p className="whitespace-pre-wrap break-words text-sm">{paidRequest.objective}</p>
     </Dialog>}
-    {mutation.isPending && mutation.variables?.key === draftKey && <p role="status">Interpreting objective.</p>}
     {mutation.variables?.key === draftKey && mutation.error && <ProblemNotice error={mutation.error} />}
     {preview && <section aria-label="Objective interpretation" className="grid gap-3 border border-line p-4">
       <h2 className="font-semibold">Objective interpretation</h2>
@@ -120,7 +143,7 @@ export function ObjectivePreview({ scope, input, available, checking, metered, d
         <h3 className="font-medium">Your clarification answers</h3>
         <dl>{priorAnswers.map(item => <div key={item.question}><dt>{item.question}</dt><dd>{item.answer}</dd></div>)}</dl>
       </div>}
-      {questions.length > 0 ? <div className="grid gap-3">
+      {questions.length > 0 ? <div id="objective-questions" tabIndex={-1} className="grid scroll-mt-24 gap-3">
         <h3 className="font-medium">Information needed to continue</h3>
         {questions.map(({ question, why_required }, index) => <Field key={question}
           label={question} htmlFor={`objective-clarification-${index}`} hint={why_required}>

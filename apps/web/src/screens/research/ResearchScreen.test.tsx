@@ -328,7 +328,10 @@ it("saves a verified memory-architecture interpretation with no experiment defau
     ],
     declared_constraints: [], unspecified_information: [], clarifying_questions: [],
   };
-  client.interpretObjective.mockResolvedValue({ ...interpretation, receipt: "a".repeat(64) });
+  let finish!: () => void;
+  client.interpretObjective.mockImplementationOnce(() => new Promise(resolve => {
+    finish = () => resolve({ ...interpretation, receipt: "a".repeat(64) });
+  }));
   client.createResearchPlan.mockResolvedValue({ id: "memory-plan" });
   render(<QueryClientProvider client={new QueryClient()}>
     <ResearchScreen scope={scope} initialObjective={objective} />
@@ -338,6 +341,12 @@ it("saves a verified memory-architecture interpretation with no experiment defau
   await waitFor(() => expect(interpret).toBeEnabled());
   expect(save).toBeDisabled();
   fireEvent.click(interpret);
+  expect(await screen.findByText("Waiting for the planner")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "View preview progress" }));
+  expect(document.getElementById("objective-preview")).toHaveFocus();
+  expect(screen.getByLabelText("Research objective")).toBeDisabled();
+  expect(save).toBeDisabled();
+  finish();
   expect(await screen.findByText(interpretation.intent)).toBeVisible();
   expect(screen.getByText("Compare durability guarantees.")).toBeVisible();
   expect(screen.getByText("Improve the cost estimate.")).toBeVisible();

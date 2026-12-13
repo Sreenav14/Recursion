@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { ArrowRight, BookOpen, ChevronDown, FlaskConical, FolderGit2, History, SlidersHorizontal } from "lucide-react";
 import { ResearchIntro } from "./ResearchIntro";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useArtifacts, useDatasets, useMe, useProject } from "../../api/queries";
 import { useSession } from "../../api/session";
 import { Button } from "../../components/ui/Button";
@@ -87,7 +87,8 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
       navigate(researchPath(scope, plan.id));
     },
   });
-  const busy = pending || save.isPending;
+  const interpreting = useIsMutating({ mutationKey: ["objective-preview", scope.workspaceId, scope.projectId] }) > 0;
+  const busy = pending || save.isPending || interpreting;
 
   const plan = planId ? query.data : undefined;
   const fixtures = capabilities.data?.fixtures ?? [];
@@ -367,9 +368,22 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
               </div>
             </details>
             <div className="research-submit">
+            <div className="grid gap-1">
             {interpretationNeeded && <p role="status" className="text-sm text-muted">
-              {!capabilities.isPending && "Interpret the current objective and answer any essential questions."}
+              {interpreting ? "Plan review unlocks after the planner replies and any questions are answered."
+                : capabilities.isPending ? "Checking planner access…"
+                : currentReview ? "Answer the questions above, then select Update interpretation."
+                : invalidReferences ? "Fix the references above before interpreting your objective."
+                : "Select Interpret objective above to unlock plan review."}
             </p>}
+            {objective.trim() && !capabilities.isPending && previewAvailable && <button type="button"
+              className="w-fit text-sm font-medium underline underline-offset-4" onClick={() => {
+                const target = document.getElementById("objective-questions") ?? document.getElementById("objective-preview");
+                target?.focus({ preventScroll: true });
+                target?.scrollIntoView?.({ block: "start" });
+              }}>{interpreting ? "View preview progress" : currentReview && interpretationNeeded ? "Go to questions"
+                : currentReview ? "View interpretation" : interpretationUnavailable === previewKey ? "View preview error" : "Go to interpretation"}</button>}
+            </div>
             <div><Button type="submit" variant="primary" disabled={!objective.trim() || busy || invalidReferences || interpretationNeeded || restrictedContractUnavailable || pythonUnavailable || referenceUnavailable ||
               Boolean(!independentMode && (domain === "repository" || domain === "auto") && archive && !snapshot)}>
               {save.isPending ? "Saving…" : interpretationNeeded || currentReview ? "Review research plan" : "Save objective as pending"}
@@ -433,6 +447,7 @@ function PendingObjective({ scope, plan, available, checking, metered, writeable
       navigate(researchPath(scope, revised.id));
     },
   });
+  const interpreting = useIsMutating({ mutationKey: ["objective-preview", scope.workspaceId, scope.projectId] }) > 0;
   const editable = writeable && !plan.superseded_by_id;
   return <div className="research-setup mx-auto grid w-full min-w-0 max-w-4xl gap-5">
     <ResearchIntro title="Objective interpretation pending" stage={current && !current.value.interpretation.clarifying_questions.length ? 2 : 1} />
@@ -442,7 +457,7 @@ function PendingObjective({ scope, plan, available, checking, metered, writeable
     {plan.superseded_by_id ? <a href={researchPath(scope, plan.superseded_by_id)}>Open revised plan</a>
       : editable && <>
         <Field label="Research objective" htmlFor="pending-research-objective">
-          <Textarea id="pending-research-objective" value={objective} rows={4} maxLength={1000} disabled={save.isPending}
+          <Textarea id="pending-research-objective" value={objective} rows={4} maxLength={1000} disabled={save.isPending || interpreting}
             onChange={event => { setObjective(event.target.value); setReview(undefined); }} />
         </Field>
         <ObjectivePreview key={inputKey} scope={scope} input={input} available={available} checking={checking}
@@ -451,7 +466,7 @@ function PendingObjective({ scope, plan, available, checking, metered, writeable
             if (receipt) setReview({ key, receipt, value: { interpretation, clarification_answers } });
           }} />
         <Button type="button" className="w-fit" variant="primary"
-          disabled={!input.objective || save.isPending || (current
+          disabled={!input.objective || save.isPending || interpreting || (current
             ? Boolean(current.value.interpretation.clarifying_questions.length) : input.objective === plan.objective)}
           onClick={() => save.mutate()}>
           {current ? "Save interpretation" : "Save pending revision"}

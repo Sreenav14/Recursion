@@ -44,7 +44,7 @@ export type CampaignCommand = "freeze" | "start" | "pause" | "resume" | "cancel"
 
 const REQUEST_TIMEOUT_MS = 30_000;
 // Give the planner its 60-second provider deadline plus room for API processing.
-const OBJECTIVE_PREVIEW_TIMEOUT_MS = 75_000;
+export const OBJECTIVE_PREVIEW_TIMEOUT_MS = 75_000;
 
 interface DurableProtocolChoice {
   id: string;
@@ -101,6 +101,9 @@ export class ApiClient {
           : deadline,
       });
     } catch {
+      if (deadline.aborted && opts.timeoutMs === OBJECTIVE_PREVIEW_TIMEOUT_MS) {
+        throw new ApiError({ ...networkProblem(`No interpretation arrived within ${OBJECTIVE_PREVIEW_TIMEOUT_MS / 1000} seconds. The provider may still charge for this request. No automatic retry was made.`).problem, code: "OBJECTIVE_PREVIEW_TIMEOUT", title: "Preview timed out" });
+      }
       throw networkProblem("Could not reach the API server. Check that it is running, then retry.");
     }
     const parsed: unknown = await response.json().catch(() => null);
@@ -133,7 +136,7 @@ export class ApiClient {
             detail: "Open New objective and review the current bundled experiment. Use its original workload without model or external access." };
         } else if (response.status === 422 && parsed.code === "LAB_BUDGET_REQUIRED") {
           labProblem = { title: "Check the research budget",
-            detail: "Use local Luna, up to 24,000 tokens, and at most one follow-up. Turn off external references. A call cap is optional for investigation." };
+            detail: "Use the configured local model route, up to 24,000 tokens, and at most one follow-up. Turn off external references. A call cap is optional for investigation." };
         }
         if (labProblem && typeof parsed.code === "string") {
           throw new ApiError({ ...labProblem, type: "about:blank", status: response.status, code: parsed.code,
