@@ -155,6 +155,21 @@ class NumericRegistrationTests(TestCase):
             name="Forecast", prepared=self.prepared, **self.versions, verify_features=feature, verify_cases=cases), pins)
         self.assertFalse(any("INSERT INTO" in c.args[0] for c in cursor.execute.call_args_list))
 
+    def test_movie_coverage_is_persisted_as_provenance(self):
+        from research.evaluation.movie_ranking import synthetic_bundle
+
+        content = synthetic_bundle()
+        prepared = prepare_development_inputs(content, source_sha256=sha256(content).hexdigest())
+        connection = MagicMock()
+        cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.fetchone.side_effect = [(False,), ("active",), None, None, (1,), (True,)]
+        register_development_dataset(connection, self.scope, dataset_id=self.dataset, version_id=self.version,
+            name="Movie Ranking", prepared=prepared, **self.versions, verify_features=Mock(), verify_cases=Mock())
+        source = next(call.args[1][-1] for call in cursor.execute.call_args_list
+                      if "INSERT INTO ar.dataset_versions" in call.args[0])
+        self.assertEqual(json.loads(source), json.loads(content)["source"])
+        self.assertNotIn(b"coverage", prepared.features)
+
 
     def test_publisher_uses_separate_scoped_stores_and_stages_exact_versions(self):
         from research.development.scoped_lab_python import storage_request_allowed

@@ -18,10 +18,14 @@ class SupervisorStateGuardTests(TestCase):
             patch.object(commands, "is_port_listening", return_value=True),
             patch.object(commands, "compose_ps_status", return_value={}),
             patch.object(commands, "probe_http_status", return_value=200),
-            patch.object(commands, "probe_http_json", return_value=(200, {})),
+            patch.object(commands, "probe_http_json", side_effect=[(200, {}), (200, {"openapi": "3.1.0"})]),
             patch("research.development.primary_profile.selected", return_value=False),
             patch.object(commands, "check_alembic_schema", return_value=("head", "head", None)),
         ):
-            self.assertEqual(commands.cmd_status(None), 0)
+            with patch("builtins.print") as output:
+                self.assertEqual(commands.cmd_status(None), 0)
+                output.assert_any_call(
+                    "API contract: live OpenAPI differs from the checkout. Check which version the server is running."
+                )
             self.assertEqual(commands.cmd_up(SimpleNamespace(no_infra=False)), 1)
             save.assert_not_called()

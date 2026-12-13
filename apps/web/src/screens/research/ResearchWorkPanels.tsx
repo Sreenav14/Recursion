@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { ArrowRight, Bot, ClipboardCheck, Code2, FileText, FlaskConical, Workflow } from "lucide-react";
+import { ArrowRight, Bot, Box, ClipboardCheck, Code2, FileText, FlaskConical, Workflow } from "lucide-react";
 import { AgentFace } from "../../components/ui/AgentFace";
 import type { ResearchExperimentIteration, ResearchRun } from "../../lib/research";
 import { Link } from "../../lib/router";
@@ -7,6 +7,7 @@ import "./research.css";
 import {
   ExperimentalCode, hasIndependentExperimentResult, ObjectiveAgents, objectiveAgents, objectiveSources, record, records, text,
 } from "./ObjectiveRunViews";
+import { studyApproaches } from "./ResearchExperimentStudio";
 
 type Study = Record<string, unknown> | null;
 type WorkPanelProps = { study: Study; run?: ResearchRun | null; recordId?: string; path?: string };
@@ -237,6 +238,73 @@ function EvidenceReview({ study, path }: Pick<WorkPanelProps, "study" | "path">)
   </section>;
 }
 
+function independentlyScoredVersions(run?: ResearchRun | null) {
+  const execution = run?.restricted_execution;
+  const measured = new Set<string>();
+  for (const iteration of run?.experiment_history?.iterations ?? []) {
+    if (hash(iteration.candidate_version_sha256) && independentlyMeasured(iteration))
+      measured.add(iteration.candidate_version_sha256);
+  }
+  if (hash(execution?.workspace_version_sha256) && hasIndependentExperimentResult(execution))
+    measured.add(execution.workspace_version_sha256);
+  return measured;
+}
+
+export function ExperimentActivitySummary({ study, run }: WorkPanelProps) {
+  const proposals = studyApproaches(study).length;
+  const attempts = run?.sandbox_attempts ?? [];
+  const receipts = attempts.filter(attempt => attempt.receipt).length;
+  const measured = independentlyScoredVersions(run).size;
+
+  return <section className="studio-panel studio-content work-summary" aria-label="Experiment activity summary">
+    <h2 className="studio-heading">What ran</h2>
+    <WorkLedger label="Experiment activity" stages={[
+      { title: "Proposed approaches", icon: FileText, state: String(proposals),
+        detail: "Ideas and their suggested tests." },
+      { title: "Sandbox fixture attempts", icon: Box, state: String(attempts.length),
+        detail: `${receipts} with an execution receipt.` },
+      { title: "Independently scored candidate versions", icon: FlaskConical, state: String(measured),
+        detail: "Verified comparisons with a baseline.", tone: measured ? "ready" : "quiet" },
+    ]} />
+  </section>;
+}
+
+const criterionVerdict = { met: "Met", unmet: "Unmet", uncertain: "Uncertain" } as const;
+
+export function ResearchSynthesis({ study }: Pick<WorkPanelProps, "study">) {
+  const synthesis = record(study?.synthesis);
+  const answer = text(synthesis?.answer);
+  if (!answer?.trim() || synthesis?.assessment !== "model_self_check") return null;
+  const reasoning = textsFromReceipt(synthesis.reasoning);
+  const limitations = textsFromReceipt(synthesis.limitations);
+  const criteria = records(synthesis.criterion_verdicts);
+
+  return <section className="studio-panel studio-content grid min-w-0 gap-3" aria-label="Research answer">
+    <h2 className="studio-heading">Research answer</h2>
+    <p className="max-w-prose whitespace-pre-line break-words">{answer}</p>
+    {reasoning.length > 0 && <div className="grid gap-1">
+      <h3 className="font-semibold">Reasoning</h3>
+      <ul className="ml-4 grid list-disc gap-1 break-words text-sm">{reasoning.map((item, index) => <li key={index}>{item}</li>)}</ul>
+    </div>}
+    {limitations.length > 0 && <div className="grid gap-1">
+      <h3 className="font-semibold">Limitations</h3>
+      <ul className="ml-4 grid list-disc gap-1 break-words text-sm text-muted">{limitations.map((item, index) => <li key={index}>{item}</li>)}</ul>
+    </div>}
+    {criteria.length > 0 && <details className="study-disclosure border-t border-line pt-2 text-sm">
+      <summary>Success criteria · Model self-check</summary>
+      <ul className="grid gap-2 break-words pt-2">{criteria.map((item, index) => {
+        const verdict = item.verdict === "met" || item.verdict === "unmet" ? item.verdict : "uncertain";
+        return <li key={index}><strong>{criterionVerdict[verdict]} · {text(item.criterion)}</strong>
+          <p className="text-muted">{text(item.reason)}</p></li>;
+      })}</ul>
+    </details>}
+  </section>;
+}
+
+function textsFromReceipt(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.trim() !== "") : [];
+}
+
 export function ResearchOutputs({ study, run, recordId, path, children, reportAvailable = false }: WorkPanelProps & {
   reportAvailable?: boolean;
   children?: ReactNode;
@@ -247,13 +315,7 @@ export function ResearchOutputs({ study, run, recordId, path, children, reportAv
       retained.set(workspace.version_sha256, text(workspace.title) || "Untitled workspace");
   }
   const execution = run?.restricted_execution;
-  const measured = new Set<string>();
-  for (const iteration of run?.experiment_history?.iterations ?? []) {
-    if (hash(iteration.candidate_version_sha256) && independentlyMeasured(iteration))
-      measured.add(iteration.candidate_version_sha256);
-  }
-  if (hash(execution?.workspace_version_sha256) && hasIndependentExperimentResult(execution))
-    measured.add(execution.workspace_version_sha256);
+  const measured = independentlyScoredVersions(run);
   const rounds = run?.experiment_history?.iterations ?? [];
   const latest = rounds.reduce<ResearchExperimentIteration | undefined>((max, item) =>
     !max || item.iteration > max.iteration ? item : max, undefined);

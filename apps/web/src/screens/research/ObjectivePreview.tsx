@@ -150,7 +150,7 @@ export function ObjectivePreview({ scope, input, available, checking, metered, m
         }}>Authorize and interpret</Button>
       </>}>
       <p className="mb-3 text-sm">The configured provider can charge for this single request. The price is unavailable. {allowanceText}</p>
-      <p className="mb-3 text-sm">This sends the objective and any written constraints, references, or answers. It leaves plans and research runs untouched.</p>
+      <p className="mb-3 text-sm">This sends the objective, constraints, references, answers, and selected method and experiment preferences for interpretation.</p>
       <p className="whitespace-pre-wrap break-words text-sm">{paidRequest.objective}</p>
     </Dialog>}
     {mutation.variables?.key === draftKey && mutation.error && <ProblemNotice error={mutation.error} />}

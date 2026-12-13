@@ -112,7 +112,7 @@ services:
       RECURSION_OPENSEARCH_BENCHMARK_PASSWORD: ${RECURSION_OPENSEARCH_BENCHMARK_PASSWORD:-}
     volumes:
       - type: bind
-        source: ./.local/opensearch-ca.pem
+        source: ${RECURSION_BENCHMARK_CA_PATH:-./.local/opensearch-ca.pem}
         target: /run/recursion/opensearch-ca.pem
         read_only: true
         bind:

@@ -1013,6 +1013,20 @@ def cmd_status(_args) -> int:
     if ready_code and ready_code != 200 and ready_body:
         print(f"      detail: {ready_body.get('detail')}")
     print(f"  - web (127.0.0.1:{settings.web_port}): http={web_code or 'down'}")
+    if live_code == 200:
+        snapshot = root / "docs" / "api" / "openapi.json"
+        try:
+            expected_contract = json.loads(snapshot.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            print("API contract: checkout snapshot unavailable")
+        else:
+            code, served_contract = probe_http_json(f"http://127.0.0.1:{settings.api_port}/openapi.json")
+            if code != 200 or not isinstance(served_contract, dict) or "openapi" not in served_contract:
+                print("API contract: live OpenAPI unavailable")
+            elif served_contract != expected_contract:
+                print("API contract: live OpenAPI differs from the checkout. Check which version the server is running.")
+            else:
+                print("API contract: live OpenAPI matches the checkout")
 
     from . import primary_profile
     try:

@@ -117,7 +117,11 @@ def accepts_excerpt(need):
 
 
 def _score(need, source, *, adaptive=False, objective=""):
-    if not accepts_excerpt(need) or (getattr(need, "kind", None) == "project_knowledge" and not source.get("version_id")):
+    kind = getattr(need, "kind", None)
+    if not accepts_excerpt(need) or (kind == "project_knowledge" and not source.get("version_id")):
+        return 0
+    url = source.get("url")
+    if kind == "public_reference" and not (source.get("retrieved_at") and isinstance(url, str) and url.startswith("https://")):
         return 0
     words = _terms(source["excerpt"])
     specific = _terms(need.resource)
@@ -159,7 +163,8 @@ def acquire_evidence(plan, gather, collect_public, alive, *, adaptive=False, bou
     for index, need in sorted(enumerate(needs), key=lambda pair: not pair[1].required):
         if not alive():
             raise RuntimeError("The objective lease is no longer active.")
-        if index in bound or not accepts_excerpt(need) or any(_score(need, item, **scoring) for item in project.values()):
+        if (index in bound or not accepts_excerpt(need) or need.kind == "public_reference"
+                or any(_score(need, item, **scoring) for item in project.values())):
             continue
         # Search text never becomes a network destination, repository or command.
         query = f"{need.resource} {need.purpose}"[:240]

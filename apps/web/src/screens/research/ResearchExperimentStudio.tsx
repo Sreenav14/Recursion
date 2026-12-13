@@ -105,7 +105,7 @@ export function ExperimentLaboratory({ study, execution, path, recordId, selecte
   const [comparing, setComparing] = useState(false);
   const [page, setPage] = useState(0);
   const selection = record(study?.experiment_selection);
-  const measuredCount = all.filter(item => item.measurement || item.independentlyScored).length;
+  const developmentCount = all.filter(item => item.measurement).length;
   const visible = all.filter(item => {
     const measured = Boolean(item.measurement) || item.independentlyScored;
     return item.title.toLowerCase().includes(query.trim().toLowerCase()) &&
@@ -135,7 +135,7 @@ export function ExperimentLaboratory({ study, execution, path, recordId, selecte
         {all.length > 0 && <p className="text-sm text-muted">{all.length === 1 ? "Open the approach to inspect the evidence." :
           "Open an approach to see its evidence, or select two to four to compare."}</p>}
       </div>
-      {all.length > 0 && <Chip tone={measuredCount ? "positive" : "neutral"}>{measuredCount} of {all.length} measured</Chip>}
+      {developmentCount > 0 && <Chip tone="neutral">{developmentCount} development {developmentCount === 1 ? "comparison" : "comparisons"}</Chip>}
     </header>
     {investigationBlocked && <section className="studio-panel studio-content" aria-label="Execution status">
       <h3 className="flex items-center gap-2 font-semibold"><CircleAlert className="text-warning" size={18} aria-hidden />Experiment execution blocked</h3>

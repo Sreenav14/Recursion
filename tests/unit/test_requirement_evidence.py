@@ -27,6 +27,18 @@ def passage(text):
 
 
 class AcquisitionTests(unittest.TestCase):
+    def test_public_reference_needs_retrieval_provenance(self):
+        study = plan(("Crash recovery", True)) | {"objective": "Compare recovery protocols"}
+        study["objective_understanding"]["interpretation"]["needs"][0]["kind"] = "public_reference"
+        internal = passage("Crash recovery depends on ordered writes.")
+        public = internal | {"id": "public", "url": "https://docs.example/recovery", "retrieved_at": "2026-12-13"}
+        gather = Mock(return_value=[internal])
+        reader = Mock(return_value=([public], []))
+        result = acquire_evidence(study, gather, reader, lambda: True)
+        gather.assert_not_called()
+        reader.assert_called_once()
+        self.assertEqual(result["resource_matches"][0]["source_ids"], ["public"])
+
     def test_non_document_inputs_are_not_fulfilled_by_descriptive_passages(self):
         study = plan(("Training observations", True), ("Final observations", True), ("Prior results", True))
         for need, kind in zip(study["objective_understanding"]["interpretation"]["needs"],

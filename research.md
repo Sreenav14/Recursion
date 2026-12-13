@@ -143,3 +143,15 @@ Use the existing ranking envelope for changing records. Confirmations update fac
 ## 2026-12-12 · Evaluation design proposal
 
 The three requested fields support proposing Recall@3 for this study. Verify retained values after compression separately. Compare token cost under quality constraints. Profile time and peak memory on equivalent isolated runs. Review the development set for a trivial latest-confirmed lookup and keep confirmation sessions independent.
+
+## 2026-12-12 · Production readiness plan
+
+The readiness review separates evidence requirements, durable execution and objective satisfaction. The plan links the primary sources behind these decisions and identifies assumptions that require local measurement. See the [production readiness plan](docs/architecture/Recursion_Production_Readiness_Plan.md).
+
+## 2026-12-12 · Clean-start findings
+
+A fresh Compose database exposed a missing runtime approver role in the administrative bootstrap. Revision 0090 expects the role and the migrator deliberately lacks CREATEROLE. Bootstrap now creates and validates the NOLOGIN role. Milestone checks now verify actual raw-artifact denial and deny research outbox payload rewrites while permitting finding publication.
+
+## 2026-12-13 · Service contract signal
+
+HTTP readiness and database revision alone cannot detect an older API process. Compare the live OpenAPI document with the existing verified snapshot and display mismatch or unavailability in the status command. The comparison diagnoses the API contract only.

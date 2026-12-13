@@ -21,6 +21,25 @@ vi.mock("./RepositoryAttachment", () => ({
 
 afterEach(() => { cleanup(); vi.clearAllMocks(); currentRole.value = "developer"; });
 
+it("keeps an over-limit objective intact and counts Unicode characters like the API", async () => {
+  const scope = { workspaceId: "workspace", projectId: "project" };
+  client.researchCapabilities.mockResolvedValue({ objective_review: true });
+  client.createResearchPlan.mockResolvedValue({ id: "plan" });
+  render(<QueryClientProvider client={new QueryClient()}><ResearchScreen scope={scope} /></QueryClientProvider>);
+  const field = await screen.findByLabelText("Research objective");
+  const save = await screen.findByRole("button", { name: "Save objective as pending" });
+  const allowed = "🔍".repeat(1000);
+  fireEvent.change(field, { target: { value: allowed + "!" } });
+  expect(field).toHaveValue(allowed + "!");
+  expect(screen.getByText(/Your full text is still here/)).toBeInTheDocument();
+  expect(save).toBeDisabled();
+  fireEvent.change(field, { target: { value: allowed } });
+  fireEvent.click(save);
+  await waitFor(() => expect(client.createResearchPlan).toHaveBeenCalledWith(scope, expect.objectContaining({
+    objective: allowed,
+  }), expect.any(String)));
+});
+
 it("keeps the source list bounded and preserves the supplied order without duplicates", async () => {
   const scope = { workspaceId: "workspace", projectId: "project" };
   client.researchCapabilities.mockResolvedValue({ objective_review: true });

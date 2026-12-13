@@ -59,12 +59,13 @@ DO $$ BEGIN
     IF NOT has_table_privilege(current_user, 'ar.research_findings', 'INSERT')
        OR NOT has_column_privilege(current_user, 'ar.research_findings', 'status', 'UPDATE')
        OR NOT has_table_privilege(current_user, 'ar.finding_sources', 'INSERT')
-       OR NOT has_table_privilege(current_user, 'ar.search_builds', 'SELECT') THEN
+       OR NOT has_table_privilege(current_user, 'ar.search_builds', 'SELECT')
+       OR NOT has_table_privilege(current_user, 'ar.outbox_events', 'INSERT') THEN
         RAISE EXCEPTION 'research role cannot record and cite its findings';
     END IF;
     IF has_column_privilege(current_user, 'ar.research_findings', 'kind', 'UPDATE')
        OR has_table_privilege(current_user, 'ar.search_builds', 'INSERT')
-       OR has_table_privilege(current_user, 'ar.outbox_events', 'INSERT')
+       OR has_column_privilege(current_user, 'ar.outbox_events', 'payload', 'UPDATE')
        OR has_table_privilege(current_user, 'ar.evaluations', 'INSERT') THEN
         RAISE EXCEPTION 'research role has authority outside the knowledge lifecycle';
     END IF;

@@ -448,13 +448,13 @@ class InvocationTests(unittest.TestCase):
             gateway.invoke(route.route_id, PLAN, scope=SCOPE, operation_key="op-1")
         self.assertEqual(adapter.calls, 0)  # contradiction refused before dispatch
 
-    def test_interpretation_allowance_allows_uncapped_only_for_objective_interpretation(self):
+    def test_interpretation_allowance_requires_an_explicit_positive_cap(self):
         from research.kernel.research_contracts import ObjectiveInterpretation
         from research.orchestration.objective_research import ObjectiveProposal, SpecialistResult
 
-        uncapped = GatewayRequest(kind="plan", structured_input='{"objective":"Check"}',
-                                  structured_contract=ObjectiveInterpretation, max_output_tokens=None)
-        self.assertEqual(uncapped.output_allowance, 0)
+        with self.assertRaises(ValueError):
+            GatewayRequest(kind="plan", structured_input='{"objective":"Check"}',
+                           structured_contract=ObjectiveInterpretation, max_output_tokens=None)
         bounded = GatewayRequest(kind="plan", structured_input='{"objective":"Check"}',
                                  structured_contract=ObjectiveInterpretation, max_output_tokens=4096)
         self.assertEqual(bounded.output_allowance, 4096)

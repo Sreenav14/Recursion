@@ -3,7 +3,8 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
-from research.orchestration.dataset_setup import continue_setup
+from research.kernel import Problem
+from research.orchestration.dataset_setup import continue_setup, resume_attached_review
 
 
 class DatasetSetupTest(IsolatedAsyncioTestCase):
@@ -14,13 +15,16 @@ class DatasetSetupTest(IsolatedAsyncioTestCase):
                                     python_evaluation_draft=True, objective_review_pending=False)
         self.imported = SimpleNamespace(id=uuid4(), dataset_id=uuid4(), status="ready")
         self.catalog.content.dataset_imports.return_value = [self.imported]
-        self.version = SimpleNamespace(id=uuid4(), dataset_id=self.imported.dataset_id,
+        self.version = SimpleNamespace(id=self.imported.id, dataset_id=self.imported.dataset_id,
                                        verification_status="development_only", corpus_version_id=None)
         self.catalog.content.datasets.return_value = [self.version]
-        self.catalog.research.read.return_value = self.plan
-        self.catalog.research.revise.return_value = SimpleNamespace(
+        self.revision = SimpleNamespace(
             id=uuid4(), supersedes_plan_id=self.plan.id, revision=2, plan_sha256="b"*64,
-            development_dataset=SimpleNamespace(version_id=self.version.id))
+            superseded_by_id=None,
+            development_dataset=SimpleNamespace(dataset_id=self.imported.dataset_id, version_id=self.version.id))
+        self.catalog.research.read.side_effect = lambda scope, actor, plan_id: (
+            self.plan if plan_id == self.plan.id else self.revision)
+        self.catalog.research.revise.return_value = self.revision
         self.review = SimpleNamespace(status="pending", automatic_start="authorized")
         self.catalog.python_plan_reviews.read.return_value = self.review
         self.args = self.catalog, Mock(), Mock(), self.plan, self.imported
@@ -37,7 +41,7 @@ class DatasetSetupTest(IsolatedAsyncioTestCase):
         self.catalog.python_plan_reviews.request.assert_called_once()
         self.catalog.research_runs.approve.assert_not_called()
 
-    async def test_never_attach_on_expired_revoked_or_superseded_review(self):
+    async def test_expired_revoked_or_unrelated_review_cannot_attach(self):
         with self.assertLogs(level="WARNING"):
             for state in ("expired", "revoked"):
                 self.review.automatic_start = state
@@ -45,7 +49,9 @@ class DatasetSetupTest(IsolatedAsyncioTestCase):
             self.review.automatic_start = "authorized"
             self.plan.superseded_by_id = uuid4()
             await continue_setup(*self.args)
-        self.catalog.research.revise.assert_not_called()
+        # Only the superseded request tries the exact attachment key. A
+        # mismatched successor is rejected even if replay returned a revision.
+        self.catalog.research.revise.assert_called_once()
         self.catalog.python_plan_reviews.request.assert_not_called()
 
     async def test_rejects_failed_or_mismatched_or_ambiguous_datasets(self):
@@ -59,3 +65,35 @@ class DatasetSetupTest(IsolatedAsyncioTestCase):
         await continue_setup(*self.args)
         self.catalog.research.revise.assert_not_called()
         self.catalog.python_plan_reviews.request.assert_not_called()
+
+    async def test_review_failure_replays_same_attachment_with_no_start_authorization(self):
+        def save_attachment(*args):
+            self.plan.superseded_by_id = self.revision.id
+            return self.revision
+
+        self.catalog.research.revise.side_effect = save_attachment
+        self.catalog.python_plan_reviews.request.side_effect = [OSError("review request interrupted"), None]
+        with self.assertLogs(level="WARNING"):
+            await continue_setup(*self.args)
+        result = resume_attached_review(*self.args[:-1], self.plan.plan_sha256)
+        self.assertEqual(result, self.imported)
+        first, retry = self.catalog.research.revise.call_args_list
+        self.assertEqual(first, retry)
+        self.assertEqual(retry.args[-1], f"attach-{self.plan.id}-{self.version.id}")
+        requests = self.catalog.python_plan_reviews.request.call_args_list
+        self.assertEqual(requests[0], requests[1])
+        self.assertEqual(requests[1].args[2], self.revision.id)
+        self.assertIsNone(requests[1].args[3].model_budget)
+        self.catalog.content.discover_development_inputs.assert_not_called()
+        self.catalog.research_runs.approve.assert_not_called()
+
+    async def test_recovery_does_not_review_an_unrelated_successor_with_same_dataset(self):
+        self.plan.superseded_by_id = self.revision.id
+        self.catalog.research.revise.side_effect = Problem(
+            409, "RESEARCH_PLAN_SUPERSEDED", "Conflict", "No original attachment receipt.")
+        with self.assertRaises(Problem) as rejected:
+            resume_attached_review(*self.args[:-1], self.plan.plan_sha256)
+        self.assertEqual(rejected.exception.code, "RESEARCH_PLAN_SUPERSEDED")
+        self.catalog.research.revise.assert_called_once()
+        self.catalog.python_plan_reviews.request.assert_not_called()
+        self.catalog.content.discover_development_inputs.assert_not_called()

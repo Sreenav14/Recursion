@@ -115,7 +115,7 @@ class ExecutionImageBoundaryTests(unittest.TestCase):
         self.assertIsNotNone(mounts, "Review changed benchmark volume structure in base Compose")
         self.assertEqual(mounts.group(1).splitlines(), [
             "      - type: bind",
-            "        source: ./.local/opensearch-ca.pem",
+            "        source: ${RECURSION_BENCHMARK_CA_PATH:-./.local/opensearch-ca.pem}",
             "        target: /run/recursion/opensearch-ca.pem",
             "        read_only: true",
             "        bind:",

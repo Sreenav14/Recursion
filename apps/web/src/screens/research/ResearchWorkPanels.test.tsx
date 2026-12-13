@@ -2,7 +2,7 @@ import { AgentBrief } from "./AgentBrief";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 import type { ResearchLane, ResearchRun } from "../../lib/research";
-import { ResearchAgentActivity, ResearchOutputs } from "./ResearchWorkPanels";
+import { ExperimentActivitySummary, ResearchAgentActivity, ResearchOutputs, ResearchSynthesis } from "./ResearchWorkPanels";
 import { ObjectiveOverview } from "./ObjectiveRunViews";
 
 const alpha = "a".repeat(64);
@@ -16,6 +16,47 @@ const run: ResearchRun = {
 const path = "/w/w/p/p/research/plan";
 
 afterEach(cleanup);
+
+it("shows the answer with its limitations and labels criterion verdicts as model self-checks", () => {
+  const { rerender } = render(<ResearchSynthesis study={null} />);
+  expect(screen.queryByRole("region", { name: "Research answer" })).toBeNull();
+  rerender(<ResearchSynthesis study={{ synthesis: {
+    answer: "Use an event log with periodic checkpoints.",
+    reasoning: ["Replay restores the committed state."],
+    limitations: ["Writing more events adds storage overhead."],
+    criterion_verdicts: [{ criterion_index: 0, criterion: "Explain recovery", verdict: "met", reason: "Replay is described." }],
+    assessment: "model_self_check",
+  } }} />);
+  const answer = within(screen.getByRole("region", { name: "Research answer" }));
+  expect(answer.getByText("Use an event log with periodic checkpoints.")).toBeVisible();
+  expect(answer.getByText("Writing more events adds storage overhead.")).toBeVisible();
+  const disclosure = answer.getByText("Success criteria · Model self-check").closest("details")!;
+  expect(disclosure).not.toHaveAttribute("open");
+  expect(within(disclosure).getByText("Met · Explain recovery")).toBeInTheDocument();
+});
+
+it("counts proposed approaches, fixture attempts and scored versions independently", () => {
+  const study = { specialists: [{ id: "s1", approaches: [{ title: "Shared notebook" }, { title: "Event log" }] }] };
+  const outcome = { cases: 3, baseline_correct: 2, candidate_correct: 2,
+    baseline_receipt_sha256: beta, candidate_receipt_sha256: gamma };
+  const { rerender } = render(<ExperimentActivitySummary study={study} run={run} />);
+  const entry = (label: string) => within(screen.getByText(label).closest("div")!);
+  expect(entry("Proposed approaches").getByText("2")).toBeVisible();
+  expect(entry("Sandbox fixture attempts").getByText("0")).toBeVisible();
+  expect(entry("Independently scored candidate versions").getByText("0")).toBeVisible();
+
+  rerender(<ExperimentActivitySummary study={study} run={{ ...run,
+    sandbox_attempts: [{ id: "pending", status: "queued", created_at: "", updated_at: "", error_code: null, receipt: null }],
+    restricted_execution: { status: "completed", workspace_version_sha256: alpha, result: outcome },
+    experiment_history: { iterations: [
+      { iteration: 1, candidate_version_sha256: alpha, status: "completed", result: outcome },
+      { iteration: 2, candidate_version_sha256: beta, status: "completed", result: null },
+    ] },
+  }} />);
+  expect(entry("Sandbox fixture attempts").getByText("1")).toBeVisible();
+  expect(entry("Sandbox fixture attempts").getByText("0 with an execution receipt.")).toBeVisible();
+  expect(entry("Independently scored candidate versions").getByText("1")).toBeVisible();
+});
 
 it("keeps supplied evaluator cases separate from missing or undelivered passages", () => {
   const study = {

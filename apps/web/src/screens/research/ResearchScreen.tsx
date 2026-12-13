@@ -89,6 +89,8 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
   });
   const interpreting = useIsMutating({ mutationKey: ["objective-preview", scope.workspaceId, scope.projectId] }) > 0;
   const busy = pending || save.isPending || interpreting;
+  const objectiveLength = Array.from(objective.trim()).length;
+  const objectiveTooLong = objectiveLength > 1000;
 
   const plan = planId ? query.data : undefined;
   const fixtures = capabilities.data?.fixtures ?? [];
@@ -182,7 +184,7 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
         ) : (
           <form className="grid gap-4" onSubmit={event => {
             event.preventDefault();
-            if (!objective.trim() || busy || invalidReferences || interpretationNeeded || restrictedContractUnavailable || pythonUnavailable || referenceUnavailable ||
+            if (!objective.trim() || objectiveTooLong || busy || invalidReferences || interpretationNeeded || restrictedContractUnavailable || pythonUnavailable || referenceUnavailable ||
                 (!independentMode && (domain === "auto" || domain === "repository") && archive && !snapshot)) return;
             let benchmark: unknown;
             if (!independentMode && benchmarkText.trim()) {
@@ -218,13 +220,14 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
                 ? { ...effectiveLimits, max_stages: Math.min(effectiveLimits.max_stages, 3) } : effectiveLimits });
           }}>
             <div className="objective-editor">
-            <Field label="Research objective" htmlFor="research-objective">
+            <Field label="Research objective" htmlFor="research-objective"
+              error={objectiveTooLong ? "Shorten the objective to 1,000 characters to continue. Your full text is still here." : undefined}>
               <Textarea id="research-objective" placeholder="What do you want to investigate or build? Include how you’ll measure success." rows={4}
-                maxLength={1000} required value={objective} disabled={busy} onChange={event => setObjective(event.target.value)} />
+                required value={objective} disabled={busy} onChange={event => setObjective(event.target.value)} />
             </Field>
-            <span className="tnum text-xs text-muted">{objective.length} / 1,000</span>
+            <span className="tnum text-xs text-muted">{objectiveLength} / 1,000</span>
             </div>
-            <ObjectivePreview key={previewKey} scope={scope} input={previewInput} disabled={busy || invalidReferences}
+            <ObjectivePreview key={previewKey} scope={scope} input={previewInput} disabled={busy || invalidReferences || objectiveTooLong}
               onUnavailable={setInterpretationUnavailable}
               available={previewAvailable} answerLimit={answerLimit} checking={capabilities.isPending}
               metered={capabilities.data?.local_objective_models === true}
@@ -411,7 +414,7 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
               }}>{interpreting ? "View preview progress" : currentReview && interpretationNeeded ? "Go to questions"
                 : currentReview ? "View interpretation" : interpretationUnavailable === previewKey ? "View preview error" : "Go to interpretation"}</button>}
             </div>
-            <div><Button type="submit" variant={interpretationNeeded ? "default" : "primary"} disabled={!objective.trim() || busy || invalidReferences || interpretationNeeded || restrictedContractUnavailable || pythonUnavailable || referenceUnavailable ||
+            <div><Button type="submit" variant={interpretationNeeded ? "default" : "primary"} disabled={!objective.trim() || objectiveTooLong || busy || invalidReferences || interpretationNeeded || restrictedContractUnavailable || pythonUnavailable || referenceUnavailable ||
               Boolean(!independentMode && (domain === "repository" || domain === "auto") && archive && !snapshot)}>
               {save.isPending ? "Saving…" : interpretationNeeded || currentReview ? "Review research plan" : "Save objective as pending"}
               <ArrowRight size={16} aria-hidden />
@@ -478,6 +481,7 @@ function PendingObjective({ scope, plan, available, checking, metered, maxOutput
   });
   const interpreting = useIsMutating({ mutationKey: ["objective-preview", scope.workspaceId, scope.projectId] }) > 0;
   const editable = writeable && !plan.superseded_by_id;
+  const objectiveTooLong = Array.from(input.objective).length > 1000;
   return <div className="research-setup mx-auto grid w-full min-w-0 max-w-4xl gap-5">
     <ResearchIntro title="Objective interpretation pending" stage={current && !current.value.interpretation.clarifying_questions.length ? 2 : 1} />
     <section className="surface-card research-hero grid gap-4 p-5 sm:p-7">
@@ -485,17 +489,18 @@ function PendingObjective({ scope, plan, available, checking, metered, maxOutput
     {plan.constraints?.length ? <ul className="list-disc pl-5">{plan.constraints.map(value => <li key={value}>{value}</li>)}</ul> : null}
     {plan.superseded_by_id ? <a href={researchPath(scope, plan.superseded_by_id)}>Open revised plan</a>
       : editable && <>
-        <Field label="Research objective" htmlFor="pending-research-objective">
-          <Textarea id="pending-research-objective" value={objective} rows={4} maxLength={1000} disabled={save.isPending || interpreting}
+        <Field label="Research objective" htmlFor="pending-research-objective"
+          error={objectiveTooLong ? "Shorten the objective to 1,000 characters to continue. Your full text is still here." : undefined}>
+          <Textarea id="pending-research-objective" value={objective} rows={4} disabled={save.isPending || interpreting}
             onChange={event => { setObjective(event.target.value); setReview(undefined); }} />
         </Field>
         <ObjectivePreview key={inputKey} scope={scope} input={input} available={available} answerLimit={answerLimit} checking={checking}
-          metered={metered} maxOutputTokens={maxOutputTokens} disabled={save.isPending} onReviewed={(key, result, clarification_answers) => {
+          metered={metered} maxOutputTokens={maxOutputTokens} disabled={save.isPending || objectiveTooLong} onReviewed={(key, result, clarification_answers) => {
             const { receipt, ...interpretation } = result;
             if (receipt) setReview({ key, receipt, value: { interpretation, clarification_answers } });
           }} />
         <Button type="button" className="w-fit" variant="primary"
-          disabled={!input.objective || save.isPending || interpreting || (current
+          disabled={!input.objective || objectiveTooLong || save.isPending || interpreting || (current
             ? Boolean(current.value.interpretation.clarifying_questions.length) : input.objective === plan.objective)}
           onClick={() => save.mutate()}>
           {current ? "Save interpretation" : "Save pending revision"}

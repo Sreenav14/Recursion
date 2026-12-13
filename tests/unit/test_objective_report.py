@@ -3,7 +3,26 @@ import unittest
 from research.api.objective_report import objective_summary
 
 
+def _conceptual_study(verdict):
+    return {"synthesis": {"answer": "Prefer an append-only log when replay matters.",
+                          "reasoning": ["The log records changes in order."], "limitations": [],
+                          "assessment": "model_self_check", "criterion_verdicts": [
+                              {"criterion_index": 0, "criterion": "Explain recovery", "verdict": verdict,
+                               "reason": "The answer describes ordered changes."}]}}
+
+
 class ObjectiveReportTests(unittest.TestCase):
+    def test_report_leads_with_conceptual_answer_and_identifies_self_check(self):
+        for verdict, status in (("met", "answer_produced"), ("uncertain", "answer_needs_review")):
+            with self.subTest(verdict=verdict):
+                study = _conceptual_study(verdict)
+                summary = objective_summary(study, None)
+                self.assertEqual(summary["status"], status)
+                self.assertEqual(summary["conclusion"], study["synthesis"]["answer"])
+                self.assertEqual(summary["reasoning"], study["synthesis"]["reasoning"])
+                self.assertEqual(summary["assessment"], "model_self_check")
+                self.assertNotIn("comparison", summary)
+
     def test_distinguish_unsent_passage_from_missing_and_delivered(self):
         summary = objective_summary({
             "collected_project_sources": [{"id": "a"}, {"id": "b"}],

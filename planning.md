@@ -98,3 +98,15 @@ For explicit simulated history requests, derive retrieval scenarios from the obj
 ## 2026-12-12 · Experiment readiness roadmap
 
 Follow the [experiment readiness plan](docs/architecture/Research_Experiment_Readiness_Plan.md) for parallel work on scoring, data and baselines, project runtime and the review UI. Integrate through independent review and a durable launch. M1 and M2 require live acceptance evidence. M3 remains partial.
+
+## 2026-12-12 · Production readiness plan
+
+Sequence the answer and experimental workflows in parallel after agreement on the shared contract. Keep M1 and M2 live gates open while M3 remains partial. See the [production readiness plan](docs/architecture/Recursion_Production_Readiness_Plan.md).
+
+## 2026-12-12 · Phase 0 implementation
+
+Keep production readiness work in phase order. Establish fresh Compose and CI evidence first. Preview accounting remains Phase 1. The current app answers health checks but has an older OpenAPI contract. Treat local test results and the serving version as separate evidence.
+
+## 2026-12-13 · Phase 0 gate update
+
+Project-scoped S3 publication and restart checks passed. Confirm the normal runtime startup and served contract when the active project can be started, and verify the amended workflow on a remote commit. Keep subsequent phase changes separate.

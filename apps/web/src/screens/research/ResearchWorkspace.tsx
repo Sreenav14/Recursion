@@ -21,7 +21,7 @@ import { ResearchRunHeader } from "./ResearchRunHeader";
 import { PublicDatasetSetup } from "./PublicDatasetSetup";
 import { pendingSetupChecks, SetupReadiness } from "./SetupReadiness";
 import { RunJourney } from "./RunJourney";
-import { ResearchAgentActivity, ResearchOutputs } from "./ResearchWorkPanels";
+import { ExperimentActivitySummary, ResearchAgentActivity, ResearchOutputs, ResearchSynthesis } from "./ResearchWorkPanels";
 import { ExperimentHistory, NumericExecutionResult } from "./ExperimentHistory";
 import { awaitingAutomaticExperiment, awaitingRegisteredRevision, decisionConfirmed, experimentExecutionLabel, ExperimentalCode, pythonEvaluationProposal, hasIndependentExperimentResult, modelLimitMessages, ObjectiveEvidence, ObjectiveOverview, ObjectiveResourceReadiness, objectiveAgents, objectiveSources, objectiveOutcome, record, records, text } from "./ObjectiveRunViews";
 import { researchHistoryKey } from "./ResearchHistory";
@@ -1200,6 +1200,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
     </ResearchRunHeader>
     <Tabs tabs={currentTabs} active={view} label="Research workspace" appearance="studio" manualActivation
       onChange={next => navigate(researchRecordPath(planPath, next))}>
+      {view === "activity" && objectiveReview && <ResearchSynthesis study={study} />}
       {view === "activity" && objectiveReview && run.data !== undefined && !plan.superseded_by_id &&
         <RunJourney run={run.data} review={pythonReview.data} setupDetail={setupDetail} path={planPath} modelBlocked={pythonEvaluation && !automaticConsentAvailable && automaticPythonModelAvailable === false}
           experimentRequested={needsExperimentConsent || pythonEvaluation || Boolean(execution || run.data?.experiment_history || plan.restricted_contract)} />}
@@ -1304,6 +1305,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
       </section> : (!pythonEvaluation || pythonReview.data === null) && <section className={`${panel} grid gap-3`}>
         <h2 className="text-lg font-semibold">Next step</h2><p className="text-sm text-muted">{plan.next_action}</p>
       </section>)}
+      {view === "experiments" && objectiveReview && run.data && <ExperimentActivitySummary study={study} run={run.data} />}
       {view === "experiments" && objectiveReview && run.data?.experiment_history &&
         <ExperimentHistory history={run.data.experiment_history} />}
       {view === "experiments" && (objectiveReview ? <ExperimentLaboratory study={study} execution={execution} path={planPath} recordId={recordId}
@@ -1404,6 +1406,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
         {currentRun?.experiment.status === "succeeded" && <Link className="text-sm text-brand underline"
           to={`${researchPath(scope, plan.id)}?view=experiments`}>Open dependency evidence</Link>}
       </section>}
+      {view === "findings" && objectiveReview && <ResearchSynthesis study={study} />}
       {view === "findings" && objectiveReview && <section className={`${panel} grid gap-3`}>
         <header className="grid min-w-0 gap-1">
           <p className="studio-kicker">Research notebook · Findings</p>

@@ -160,6 +160,12 @@ class PythonEvaluationPackageDiscovery(Contract):
     development_dataset: Literal["not_selected", "not_ready", "ready"] = "not_selected"
     requirements: "PythonObjectiveEvaluationRequirements | None" = None
     feature_receipt: Literal["not_applicable", "unavailable", "missing", "ready"] = "not_applicable"
+    runtime_catalog: Literal["unchecked", "needs_review", "missing", "available"] = Field(
+        default="unchecked", exclude=True,
+    )
+    baseline_catalog: Literal["unchecked", "unavailable", "missing", "available"] = Field(
+        default="unchecked", exclude=True,
+    )
     automatic_setup_blocker: Literal[
         "select_development_dataset", "development_dataset_not_ready", "feature_receipt_unavailable",
         "feature_receipt_missing", "confirm_independent_scoring_rule", "approved_runtime_required",
@@ -201,12 +207,20 @@ class PythonEvaluationPackageDiscovery(Contract):
                     cutoff = f"@{spec.k}" if spec.k is not None else ""
                     name = spec.metric.removesuffix("_at_k").upper()
                     checks["metric"] = ("ready", f"The proposed scoring rule is {name}{cutoff}.")
-            if self.automatic_setup_blocker == "runtime_catalog_needs_review":
+            if (self.runtime_catalog == "needs_review"
+                    or self.automatic_setup_blocker == "runtime_catalog_needs_review"):
                 checks["runtime"] = ("blocked", "The runtime catalog needs review.")
-            elif self.automatic_setup_blocker == "approved_runtime_required":
+            elif (self.runtime_catalog == "missing"
+                    or self.automatic_setup_blocker == "approved_runtime_required"):
                 checks["runtime"] = ("blocked", "The project needs an approved Python runtime.")
-            elif self.automatic_setup_blocker == "approved_baseline_required":
+            elif self.runtime_catalog == "available":
+                checks["runtime"] = ("waiting", "An approved Python runtime exists. Exact compatibility is pending.")
+            if self.baseline_catalog == "missing" or self.automatic_setup_blocker == "approved_baseline_required":
                 checks["baseline"] = ("blocked", "The project needs an approved baseline for this evaluation.")
+            elif self.baseline_catalog == "unavailable":
+                checks["baseline"] = ("waiting", "The baseline catalog is unavailable.")
+            elif self.baseline_catalog == "available":
+                checks["baseline"] = ("waiting", "An approved baseline exists. An exact match is pending.")
         return [{"key": key, "state": state, "detail": detail} for key, (state, detail) in checks.items()]
 
 
@@ -279,8 +293,16 @@ def _metric_requirements(metric):
                                                  cutoff=metric.k, direction=metric.direction)
 
 
-def _automatic_setup_blocker(cursor, scope, dataset, feature, requirements, has_profile):
-    """Explain what still needs approval; never choose a runtime or a comparator here."""
+def _runtime_catalog_status(cursor, scope):
+    """Check scoped catalog presence without selecting or approving an image."""
+    try:
+        return "available" if RuntimeCatalog.python_images(cursor, scope) else "missing"
+    except (PermissionError, ValueError):
+        return "needs_review"
+
+
+def _automatic_setup_blocker(dataset, feature, requirements, runtime_catalog, baseline_catalog):
+    """Keep the primary blocker for clients that display one next action."""
     if dataset == "not_selected":
         return "select_development_dataset"
     if dataset != "ready":
@@ -291,13 +313,11 @@ def _automatic_setup_blocker(cursor, scope, dataset, feature, requirements, has_
         return "feature_receipt_missing"
     if requirements.score_design != "inferred":
         return "confirm_independent_scoring_rule"
-    try:
-        runtime_images = RuntimeCatalog.python_images(cursor, scope)
-    except (PermissionError, ValueError):
+    if runtime_catalog == "needs_review":
         return "runtime_catalog_needs_review"
-    if not runtime_images:
+    if runtime_catalog == "missing":
         return "approved_runtime_required"
-    if not has_profile:
+    if baseline_catalog == "missing":
         return "approved_baseline_required"
     # Registry presence is not an exact domain/metric/baseline match. Only
     # the evaluator's immutable package reuse/approval can settle this.
@@ -541,24 +561,27 @@ class PythonEvaluationPackages:
                                                         development_dataset=dataset_state,
                                                         feature_receipt=feature_state)
             cursor.execute("SELECT to_regprocedure('ar.python_project_has_review_profile(uuid,uuid)') IS NOT NULL")
-            has_profile = False
+            baseline_catalog = "unavailable"
             if cursor.fetchone() == (True,):
                 cursor.execute("SELECT ar.python_project_has_review_profile(%s,%s)", identity[:2])
-                has_profile = cursor.fetchone() == (True,)
+                baseline_catalog = "available" if cursor.fetchone() == (True,) else "missing"
+            runtime_catalog = _runtime_catalog_status(cursor, scope)
             metric, verified_scalar = infer_plan_development_metric(
                 cursor, scope, plan[0], selected if feature_state == "ready" else None,
                 clarification_answers=plan[2] if len(plan) > 2 else None)
             requirements = _metric_requirements(metric)
             return PythonEvaluationPackageDiscovery(
-                status="existing_profile_needs_package" if has_profile else "missing_assets",
+                status="existing_profile_needs_package" if baseline_catalog == "available" else "missing_assets",
                 suggested_metric=requirements.metric,
                 suggested_k=requirements.cutoff,
                 suggested_metric_reason="verified_scalar_typical_error" if verified_scalar else None,
                 development_dataset=dataset_state,
                 requirements=requirements,
                 feature_receipt=feature_state,
+                runtime_catalog=runtime_catalog,
+                baseline_catalog=baseline_catalog,
                 automatic_setup_blocker=_automatic_setup_blocker(
-                    cursor, scope, dataset_state, feature_state, requirements, has_profile),
+                    dataset_state, feature_state, requirements, runtime_catalog, baseline_catalog),
             )
 
     def propose(self, scope, who, plan_id, request):

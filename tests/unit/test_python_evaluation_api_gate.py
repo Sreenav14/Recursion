@@ -107,13 +107,23 @@ class PythonEvaluationEntryPointTest(TestCase):
         self.catalog.python_plan_reviews.read.return_value = PythonPlanReviewView(
             status="pending", reason=None, requested_at=self.now, decided_at=None, automatic_start="authorized")
         self.catalog.python_evaluation_packages.discover.return_value = PythonEvaluationPackageDiscovery(
-            status="missing_assets", automatic_setup_blocker="select_development_dataset")
+            status="missing_assets", automatic_setup_blocker="select_development_dataset",
+            requirements={"score_design": "needs_review"},
+            runtime_catalog="missing", baseline_catalog="missing")
         imported = SimpleNamespace(id=uuid4(), dataset_id=uuid4(), name="Samples", status="ready")
-        version = SimpleNamespace(id=uuid4(), dataset_id=imported.dataset_id, corpus_version_id=None,
+        version = SimpleNamespace(id=imported.id, dataset_id=imported.dataset_id, corpus_version_id=None,
                                   verification_status="development_only")
         revised = SimpleNamespace(id=uuid4(), revision=2, supersedes_plan_id=self.plan, plan_sha256="b" * 64,
-                                  development_dataset=SimpleNamespace(version_id=version.id))
-        self.catalog.research.revise.return_value = revised
+                                  superseded_by_id=None, development_dataset=SimpleNamespace(
+                                      dataset_id=imported.dataset_id, version_id=version.id))
+
+        def save_attachment(*args):
+            plan.superseded_by_id = revised.id
+            return revised
+
+        self.catalog.research.read.side_effect = lambda scope, actor, plan_id: plan if plan_id == plan.id else revised
+        self.catalog.research.revise.side_effect = save_attachment
+        self.catalog.python_plan_reviews.request.side_effect = [OSError("review request interrupted"), None]
         self.catalog.content = Mock()
         self.catalog.content.named_development_import.return_value = imported
         self.catalog.content.datasets.return_value = [version]
@@ -124,19 +134,27 @@ class PythonEvaluationEntryPointTest(TestCase):
         with patch.dict("os.environ", {"RECURSION_ENABLE_NUMERIC_IMPORT": "1"}):
             view = self.client.get(self.path, headers=_headers()).json()
             checks = {item["key"]: item["state"] for item in view["setup_checks"]}
-            self.assertEqual(len(checks), 6)
-            self.assertEqual((checks["dataset"], checks["dataset_source"]), ("blocked", "ready"))
+            self.assertEqual(checks, {
+                "dataset": "blocked", "feature": "waiting", "metric": "blocked",
+                "runtime": "blocked", "baseline": "blocked", "dataset_source": "ready",
+            })
+            self.assertEqual(view["automatic_setup_blocker"], "select_development_dataset")
             self.catalog.research.revise.assert_not_called()
             stale = self.client.post(path, data=form | {"review_plan_sha256": "f"*64}, headers=headers)
             self.assertEqual(stale.status_code, 409)
             self.catalog.research.revise.assert_not_called()
             result = self.client.post(path, data=form, headers=headers)
             self.assertEqual(result.status_code, 202, result.text)
+            resumed = self.client.post(path, data=form, headers=headers)
+            self.assertEqual(resumed.status_code, 202, resumed.text)
+            self.assertEqual(resumed.json(), result.json())
         self.assertEqual(self.catalog.research.revise.call_args.args[3].dataset_version_id, version.id)
         request = self.catalog.python_plan_reviews.request.call_args.args
         self.assertEqual((request[2], request[3].revision, request[3].plan_sha256), (revised.id, 2, "b"*64))
         self.assertIsNone(request[3].model_budget)
         self.assertFalse(request[3].accept_metered_usage)
+        self.assertEqual(self.catalog.research.revise.call_count, 2)
+        self.assertEqual(self.catalog.python_plan_reviews.request.call_count, 2)
         self.catalog.content.discover_development_inputs.assert_not_called()
         self.catalog.research_runs.approve.assert_not_called()
 

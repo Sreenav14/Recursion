@@ -16,7 +16,7 @@ SELECT 'CREATE ROLE ar_ingestion NOLOGIN' WHERE NOT EXISTS (
 ) \gexec
 SELECT format('CREATE ROLE %I NOLOGIN', requested.name)
 FROM (VALUES ('ar_benchmark_importer'), ('ar_execution'), ('ar_evaluator'), ('ar_research'),
-             ('ar_identity')) AS requested(name)
+             ('ar_identity'), ('ar_runtime_approver')) AS requested(name)
 WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = requested.name) \gexec
 SELECT format('CREATE ROLE recursion_migrator LOGIN PASSWORD %L', :'migration_password') WHERE NOT EXISTS (
     SELECT FROM pg_roles WHERE rolname = 'recursion_migrator'
@@ -26,7 +26,7 @@ DO $$ BEGIN
         SELECT FROM pg_roles
         WHERE rolname IN ('recursion_migrator', 'ar_control', 'ar_ingestion',
                           'ar_benchmark_importer', 'ar_execution', 'ar_evaluator', 'ar_research',
-                          'ar_identity')
+                          'ar_identity', 'ar_runtime_approver')
           AND (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls
                OR rolcanlogin <> (rolname = 'recursion_migrator'))
     ) THEN

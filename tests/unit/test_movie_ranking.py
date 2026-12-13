@@ -1,9 +1,11 @@
 import json
+from hashlib import sha256
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
 from research.evaluation import movie_ranking
+from research.evaluation.development_inputs import prepare_development_inputs
 from research.evaluation.research_metrics import MAX_PUBLIC_INPUT_BYTES, MAX_SAMPLES
 from research.evaluation.dataset_discovery import SyntheticMovies, project_dataset_name, public_development_source
 
@@ -64,6 +66,7 @@ class MovieRankingTests(TestCase):
         self.assertLessEqual(len(json.dumps(features, separators=(",", ":")).encode()), MAX_PUBLIC_INPUT_BYTES)
         self.assertLessEqual(len(data["development_cases"]), MAX_SAMPLES)
         self.assertNotIn("target", json.dumps(features))
+        self.assertNotIn("coverage", json.dumps(features))
         self.assertEqual(len(features["training"]), 4000)
         seen = {(user, movie) for user, movie, _ in features["training"]}
         for row, case in zip(features["development"], data["development_cases"], strict=True):
@@ -71,6 +74,53 @@ class MovieRankingTests(TestCase):
             self.assertEqual(row["candidate_ids"], case["candidate_ids"])
             self.assertTrue(set(case["target"]) <= set(row["candidate_ids"]))
             self.assertTrue(all((row["user"], int(movie)) not in seen for movie in row["candidate_ids"]))
+
+    def test_coverage_explains_sampling_and_stays_outside_candidate_features(self):
+        with patch.object(movie_ranking, "MAX_SAMPLES", 5):
+            content = SyntheticMovies.fetch_bundle()
+            with patch.object(movie_ranking, "MAX_BUNDLE_BYTES", len(content) - 1):
+                budget_trimmed = SyntheticMovies.fetch_bundle()
+        for raw in (content, budget_trimmed):
+            with self.subTest(budget_trimmed=raw is budget_trimmed):
+                bundle = json.loads(raw)
+                cases = bundle["development_cases"]
+                coverage = bundle["source"]["coverage"]
+                self.assertEqual(
+                    [coverage[key] for key in ("source_rows", "source_users", "source_items", "pre_cutoff_rows",
+                                               "training_rows", "training_users", "training_items", "cutoff")],
+                    [5000, 100, 120, 4000, 4000, 100, 120, 41],
+                )
+                self.assertEqual(coverage["source_users"], sum(coverage[key] for key in (
+                    "no_training_users", "small_pool_users", "no_positive_users", "missed_positive_users",
+                    "case_limit_exclusions", "byte_limit_exclusions", "included_users",
+                )))
+                self.assertGreater(coverage["case_limit_exclusions"], 0)
+                self.assertEqual(coverage["byte_limit_exclusions"] > 0, raw is budget_trimmed)
+                self.assertEqual(coverage["included_users"], len(cases))
+                self.assertEqual(coverage["included_pool_positives"], sum(len(case["target"]) for case in cases))
+                self.assertLessEqual(coverage["included_pool_positives"], coverage["included_future_positives"])
+                self.assertLessEqual(coverage["included_future_positives"], coverage["future_positive_rows"])
+                prepared = prepare_development_inputs(raw, source_sha256=sha256(raw).hexdigest())
+                self.assertEqual(json.loads(prepared.source_declaration)["coverage"], coverage)
+                self.assertNotIn(b"coverage", prepared.features)
+                self.assertNotIn(b"target", prepared.features)
+
+    def test_older_source_declaration_remains_valid_and_detailed_labels_are_rejected(self):
+        bundle = json.loads(SyntheticMovies.fetch_bundle())
+        source = bundle["source"]
+        source.pop("coverage")
+
+        def prepare():
+            raw = json.dumps(bundle, separators=(",", ":")).encode()
+            return prepare_development_inputs(raw, source_sha256=sha256(raw).hexdigest())
+
+        self.assertEqual(json.loads(prepare().source_declaration), source)
+        for coverage in ({"sample": {"item": 1}}, {"sample": True}, {"sample": -1},
+                         {"sample-id": 1}, {f"sample_{i}": 1 for i in range(25)}):
+            with self.subTest(coverage=coverage):
+                source["coverage"] = coverage
+                with self.assertRaisesRegex(ValueError, "aggregate-only"):
+                    prepare()
 
     def test_tampered_release_and_duplicate_interactions_fail_closed(self):
         with patch("research.evaluation.movie_ranking._approved_connection") as connect:

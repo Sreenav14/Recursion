@@ -109,6 +109,21 @@ def _decision(study, history):
             and _digest(selection.get("cohort_sha256"))):
         return {"status": "development_gain", "conclusion": "A development gain lacks complete confirmation.",
                 "next_step": "Complete validation and holdout checks on the same rule before adoption."}
+    synthesis = study.get("synthesis")
+    if isinstance(synthesis, dict) and synthesis.get("assessment") == "model_self_check":
+        verdicts = synthesis["criterion_verdicts"]
+        review_needed = (study.get("research_status") == "partial"
+                         or any(row["verdict"] != "met" for row in verdicts))
+        return {
+            "status": "answer_needs_review" if review_needed else "answer_produced",
+            "conclusion": synthesis["answer"],
+            "reasoning": list(synthesis["reasoning"]),
+            "limitations": list(synthesis["limitations"]),
+            "criterion_verdicts": verdicts,
+            "assessment": "model_self_check",
+            "next_step": ("Review the unresolved criteria before relying on the answer." if review_needed else
+                          "Review the reasoning and assumptions before applying the answer."),
+        }
     return {
         "status": "unverified",
         "conclusion": "The available evidence does not establish a measured improvement.",
@@ -129,7 +144,7 @@ def objective_summary(study, history):
                  or claim.get("evidence_id") not in retained]
     decision = _decision(study, history)
     limits = decision.setdefault("limitations", [])
-    if not limits:
+    if not limits and decision.get("assessment") != "model_self_check":
         limits.append("The available evidence does not support adopting a new candidate.")
     if missing:
         limits.append("Some required resources lack a retained source. Conclusions depending on them remain open.")

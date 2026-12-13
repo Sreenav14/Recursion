@@ -295,7 +295,7 @@ class ObjectivePreviewAPI(TestCase):
             client = new_client(directory)
             cap = client.get(capabilities, headers=self.headers).json()
             self.assertTrue(cap["objective_preview_available"])
-            self.assertIsNone(cap["objective_preview_max_output_tokens"])
+            self.assertEqual(cap["objective_preview_max_output_tokens"], 2400)
             denied = client.post(self.path, json=self.body, headers=self.headers)
             self.assertEqual(denied.json()["code"], "OBJECTIVE_PREVIEW_CONSENT_REQUIRED")
             with self.subTest(role="developer"):
@@ -320,7 +320,8 @@ class ObjectivePreviewAPI(TestCase):
             self.assertEqual(len(list(directory.glob("objective-preview-consumed-ui-*.json"))), 1)
         self.assertEqual(len(self.transport_input), 1)
         self.assertEqual(self.transport_input[0]["input"],
-                         {key: self.body[key] for key in ("objective", "constraints")})
+                         {key: self.body[key] for key in ("objective", "constraints", "requested_method",
+                                                         "draft_code", "require_experiment")})
         self.assertEqual(self.transport_input[0]["project_context"], {})
         self.catalog.research.verify_free_objective_preview.assert_not_called()
         self.catalog.research.create.assert_not_called()
@@ -419,7 +420,7 @@ class ObjectivePreviewAPI(TestCase):
             cases = response.json()["cases"]
             self.assertEqual([item["objective"] for item in cases], objectives)
             self.assertEqual([item["status"] for item in cases], ["completed", "truncated"] + ["completed"] * 4)
-            self.assertTrue(all("max_tokens" not in call and call["num_retries"] == 0 for call in calls))
+            self.assertTrue(all(call["max_tokens"] == 2400 and call["num_retries"] == 0 for call in calls))
             self.assertTrue(all(item["dispatch_admitted"] for item in cases))
             self.assertTrue(all(item["usage"][0]["token_source"] == "provider" for item in cases))
             self.assertEqual(client.post(endpoint, headers=self.headers).status_code, 409)
@@ -522,18 +523,19 @@ class ObjectivePreviewAPI(TestCase):
                 build_local_objective_runtime(base_env | {"RECURSION_OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS": bad},
                                               completion_fn=completion)
 
-        uncapped_runtime = build_local_objective_runtime(base_env, completion_fn=completion)
-        uncapped_client = self.client_for(uncapped_runtime)
+        default_runtime = build_local_objective_runtime(base_env, completion_fn=completion)
+        default_client = self.client_for(default_runtime)
         capabilities = self.path.replace("objective-interpretation", "capabilities")
         with TemporaryDirectory() as folder:
             directory = Path(folder) / ".local" / "qa"
             directory.mkdir(parents=True)
-            uncapped_client.app.state.consume_local_objective_preview = partial(consume_ui_preview, directory)
-            self.assertIsNone(uncapped_client.get(capabilities, headers=self.headers).json()["objective_preview_max_output_tokens"])
-            result = uncapped_client.post(self.path, json=self.body | {"accept_metered_usage": True}, headers=self.headers)
+            default_client.app.state.consume_local_objective_preview = partial(consume_ui_preview, directory)
+            cap = default_client.get(capabilities, headers=self.headers).json()
+            self.assertEqual(cap["objective_preview_max_output_tokens"], 2400)
+            result = default_client.post(self.path, json=self.body | {"accept_metered_usage": True}, headers=self.headers)
             self.assertEqual(result.status_code, 200, result.text)
         self.assertEqual(len(calls), 1)
-        self.assertNotIn("max_tokens", calls[0])
+        self.assertEqual(calls[0]["max_tokens"], 2400)
         self.assertEqual(calls[0]["num_retries"], 0)
         calls.clear()
 

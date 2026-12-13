@@ -282,3 +282,29 @@ The updated API in a separate process generated a retrieval bundle for sjjj plan
 ## 2026-12-12 · Read-only planning check
 
 Revision 2 now reports automatic start authorized, scoring rule pending, review profile absent, Python capability false and zero runs. The objective ends mid-word at 1,000 characters. Recorded the implementation sequence and live acceptance criteria in [the experiment readiness plan](docs/architecture/Research_Experiment_Readiness_Plan.md).
+
+## 2026-12-12 · Production readiness plan
+
+Planning only. Verified the 30 audit mappings, 24 live scenarios and relative document links. No new live acceptance result or change to service state. See the [production readiness plan](docs/architecture/Recursion_Production_Readiness_Plan.md).
+
+## 2026-12-12 · Phase 0 validation
+
+The backend workflow now fetches history and checks that the pinned historical fixture commit exists. Local historical fixture checks and all 1,313 offline tests passed. Two bootstrap runs and migration to head succeeded on a fresh isolated PostgreSQL volume. M1 through M6 SQL checks and the durable V1 checks passed after cycling that database. Live API and web health returned HTTP 200, but the API still omitted three schema fields present in the checkout. The active app was not restarted. Remote CI and full M1/M2 acceptance remain open.
+
+The public BM25 benchmark ran against isolated Compose services with a temporary CA. A separate evaluator scored a baseline with b=0 and a candidate with b=0.75. Both scored Recall@10 and MRR@10 of 1.0 over three questions. Rankings differed, the outcome was no_observed_gain, and the full report matched after OpenSearch restarted. The benchmark is development-only. Fresh scoped MinIO publication and remote CI still require verification.
+
+## 2026-12-13 · Phase 0 storage and service status
+
+The isolated MinIO startup initialized all six versioned buckets and provisioned the API identity. The existing project ranking policy allowed conditional publication and exact-version reading of a synthetic artifact. After restart, the policy and digest held. Cross-project reads and writes, protected benchmark reads and conditional overwrite were denied. The test object store was stopped after validation.
+
+The development status command compares the served OpenAPI document with the checked-in snapshot. The mismatch regression and snapshot tests passed. The configured local API, web and host workers were stopped at the live check. MinIO and OpenSearch were healthy and the selected database was at 0108_research_schema_usage. Live contract comparison requires the app to be serving. No push was made and the GitHub push-event query returned no workflow runs for the current base commit. The local workflow fix still needs a remote run on a commit containing the change.
+
+## 2026-12-13 · Parallel implementation
+
+- Phase 0. Started the current API in isolated demo mode. Readiness passed and the served OpenAPI matched the checkout. The production frontend build passed. Remote CI and the active durable profile still need verification.
+- Phase 1. Preview uses a configurable transport and accounting cap, defaulting to the existing 2,400-token plan allowance. Metered prompts retain method and experiment preferences. The editor preserves pasted objectives and blocks only over-limit submissions. Passed 78 focused backend checks and 19 editor checks.
+
+- Phase 2. Self-contained objectives skip implicit source searches and citation-only retries. An approved-budget synthesis produces the answer and criterion self-check in the workspace and export.
+- Phase 5. Movie ranking imports record sample coverage and exclusions so scores can be interpreted against the retained population. Candidate inputs exclude protected coverage metadata.
+- Phase 6. Setup shows known data, metric, runtime and baseline blockers together. Approval checks still apply to the exact package.
+- Phase 8. Experiments distinguishes proposals, sandbox attempts and scored candidates. Overview and Findings lead with the answer. All 237 frontend tests and the production build passed.

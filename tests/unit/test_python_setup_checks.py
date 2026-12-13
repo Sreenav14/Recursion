@@ -47,3 +47,9 @@ class PythonSetupChecksTests(TestCase):
         checks = self.checks(status="package_requested", development_dataset="ready", feature_receipt="ready")
         for key in ("metric", "runtime", "baseline"):
             self.assertEqual(checks[key]["state"], "waiting")
+
+    def test_catalog_presence_leaves_exact_compatibility_pending(self):
+        checks = self.checks(runtime_catalog="available", baseline_catalog="available")
+        for key in ("runtime", "baseline"):
+            self.assertEqual(checks[key]["state"], "waiting")
+            self.assertIn("approved", checks[key]["detail"])

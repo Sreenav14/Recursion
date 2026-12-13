@@ -141,28 +141,107 @@ class ObjectiveResearchTests(unittest.TestCase):
                 self.assertEqual(captured[1][2]["criteria"], criteria)
                 self.assertGreater(result["hypotheses"][0]["criterion_overlap"], 0)
 
-        from research.orchestration.objective_research import InvestigationMethod
+        from research.orchestration.objective_research import InvestigationMethod, ObjectiveSynthesis
         for needs in ([], [need.model_dump() for need in proposal.needs]):
             review["interpretation"]["needs"] = needs
             prompts = []
 
             def reuse(route, operation, request):
                 prompts.append(json.loads(request.structured_input))
+                if operation == "synthesis":
+                    self.assertEqual(route, "planner")
+                    self.assertIs(request.structured_contract, ObjectiveSynthesis)
+                    return {"answer": "Choose the shared store for this workspace.",
+                            "reasoning": ["Existing database access satisfies the stated constraint."],
+                            "limitations": ["Operational latency is unmeasured."],
+                            "criterion_verdicts": [{"criterion_index": i, "verdict": "met", "reason": "Covered."}
+                                                   for i in reversed(range(len(criteria)))]}
                 if route == "planner":
                     self.assertIs(request.structured_contract, InvestigationMethod)
                     return InvestigationMethod.model_validate(proposal.model_dump(exclude={"needs"}))
                 return finding
 
+            gather = Mock(return_value=[])
+            collect_public = Mock(return_value=([], []))
             receipt = conduct_objective_study(plan_id=uuid4(), plan=plan, runtime=runtime, call=reuse,
-                                    gather=lambda *_: [], alive=lambda: True,
-                                    budget=SimpleNamespace(max_calls=2, max_iterations=0))
+                                    gather=gather, collect_public=collect_public, alive=lambda: True,
+                                    budget=SimpleNamespace(max_calls=4, max_iterations=0 if needs else 1))
             if needs:
                 self.assertEqual(receipt["resource_matches"][0]["status"], "no_match")
                 self.assertEqual(receipt["research_status"], "partial")
-            self.assertEqual(len(prompts), 2)
+                gather.assert_called()
+                collect_public.assert_called_once()
+            else:
+                gather.assert_not_called()
+                collect_public.assert_not_called()
+                self.assertIn("Answer the assigned question", prompts[1]["task"])
+                self.assertEqual(receipt["iteration_history"], [])
+                self.assertEqual(receipt["limitations"], [])
+                synthesis = receipt["synthesis"]
+                self.assertEqual(synthesis["answer"], "Choose the shared store for this workspace.")
+                self.assertEqual(synthesis["assessment"], "model_self_check")
+                self.assertEqual([row["criterion"] for row in synthesis["criterion_verdicts"]], criteria)
+            self.assertEqual(len(prompts), 2 if needs else 3)
             for prompt in prompts:
                 self.assertEqual(prompt["objective_understanding"]["interpretation"]["needs"], needs)
                 self.assertNotIn("needs", prompt)
+
+        review["interpretation"]["needs"] = []
+        prompts.clear()
+        receipt = conduct_objective_study(
+            plan_id=uuid4(), plan=plan, runtime=runtime, call=reuse, gather=Mock(), alive=lambda: True,
+            budget=SimpleNamespace(max_calls=2, max_iterations=1))
+        self.assertEqual(len(prompts), 2)
+        self.assertNotIn("synthesis", receipt)
+        self.assertEqual(receipt["research_status"], "partial")
+        self.assertIn({"stage": "synthesis", "reason": "model_budget_reached"}, receipt["model_limits"])
+        self.assertTrue(receipt["hypotheses"])
+
+        def three_call_study(route, operation, request):
+            result = reuse(route, operation, request)
+            if operation == "plan":
+                result = result.model_copy(update={"specialists": [*result.specialists,
+                    result.specialists[0].model_copy(update={"role": "Second architecture reviewer"})]})
+            return result
+
+        prompts.clear()
+        receipt = conduct_objective_study(
+            plan_id=uuid4(), plan=plan, runtime=runtime, call=three_call_study, gather=Mock(), alive=lambda: True,
+            budget=SimpleNamespace(max_calls=3, max_iterations=1))
+        self.assertEqual(len(prompts), 3)
+        self.assertIn("synthesis", receipt)
+        self.assertEqual(len(receipt["specialists"]), 1)
+        self.assertTrue(any("Second architecture reviewer" in gap for gap in receipt["resource_gaps"]))
+
+        def mismatched_criteria(route, operation, request):
+            result = reuse(route, operation, request)
+            if operation == "synthesis":
+                result["criterion_verdicts"][0]["criterion_index"] = len(criteria)
+            return result
+
+        receipt = conduct_objective_study(
+            plan_id=uuid4(), plan=plan, runtime=runtime, call=mismatched_criteria, gather=Mock(), alive=lambda: True,
+            budget=SimpleNamespace(max_calls=3, max_iterations=0))
+        self.assertNotIn("synthesis", receipt)
+        self.assertIn({"stage": "synthesis", "reason": "synthesis_criterion_mismatch"}, receipt["model_limits"])
+        self.assertTrue(receipt["hypotheses"])
+
+        from research.intelligence.gateway_errors import ObjectiveModelBudgetExceeded
+
+        def denied_synthesis(route, operation, request):
+            if operation == "synthesis":
+                raise ObjectiveModelBudgetExceeded("The durable ledger declined the final call.")
+            return reuse(route, operation, request)
+
+        receipt = conduct_objective_study(
+            plan_id=uuid4(), plan=plan, runtime=runtime, call=denied_synthesis, gather=Mock(), alive=lambda: True,
+            budget=SimpleNamespace(max_calls=3, max_iterations=0))
+        self.assertNotIn("synthesis", receipt)
+        self.assertEqual(receipt["research_status"], "partial")
+        self.assertIn({"stage": "synthesis", "reason": "model_budget_reached"}, receipt["model_limits"])
+        self.assertTrue(receipt["hypotheses"])
+
+        review["interpretation"]["needs"] = [need.model_dump() for need in proposal.needs]
 
         excerpt = "Design notes about durability."
         source = {"id": "chunk", "name": "Design", "version_id": "version", "excerpt": excerpt,
@@ -174,6 +253,23 @@ class ObjectiveResearchTests(unittest.TestCase):
             budget=SimpleNamespace(max_calls=2, max_iterations=0))
         self.assertEqual(prompts[1]["evidence"], [source])
         self.assertEqual(receipt["resource_matches"][0]["source_ids"], ["chunk"])
+
+        review["interpretation"]["needs"] = []
+        url = "https://example.org/design"
+        public_source = {**source, "id": "public", "url": url, "retrieved_at": "2026-12-01T00:00:00Z"}
+        public_source.pop("version_id")
+        collect_public = Mock(return_value=([public_source], []))
+        gather = Mock(return_value=[])
+        prompts.clear()
+        receipt = conduct_objective_study(
+            plan_id=uuid4(), plan=plan | {"external_references": [url]}, runtime=runtime, call=reuse,
+            gather=gather, collect_public=collect_public, alive=lambda: True,
+            budget=SimpleNamespace(max_calls=2, max_iterations=0))
+        gather.assert_not_called()
+        collect_public.assert_called_once()
+        self.assertEqual(prompts[1]["evidence"], [{k: v for k, v in public_source.items() if k != "retrieved_at"}])
+        self.assertEqual(receipt["collected_public_sources"], [public_source])
+        self.assertEqual(receipt["public_lookup"], "attempted")
 
     def test_shorter_retry_can_recover_or_skip_without_losing_another_specialist(self):
         runtime = SimpleNamespace(plan_route_id="planner", model_profiles={"research": "research"},

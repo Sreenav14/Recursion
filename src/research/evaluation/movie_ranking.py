@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 from hashlib import sha256
+from itertools import islice
 import json
 import re
 import ssl
@@ -21,7 +22,7 @@ SYNTHETIC_NAME = "Synthetic movie ranking · simulated interactions only"
 
 ORIGIN = "public_web"
 WORKSPACE_SETTING = "RECURSION_MOVIELENS_RESEARCH_WORKSPACE"
-REVISION = f"ranking-v2:{DIGEST}"
+REVISION = f"ranking-v3:{DIGEST}"
 
 
 def matches_target(text):
@@ -81,11 +82,15 @@ def synthetic_bundle():
 
 def prepare_ranking(rows, digest, *, synthetic=False):
     pairs = set()
+    source_users = set()
+    source_items = set()
     for user, movie, rating, stamp in rows:
         if (user < 1 or movie < 1 or rating not in range(1, 6)
                 or stamp <= 0 or (user, movie) in pairs):
             raise ValueError("Invalid user, item, rating, timestamp or duplicate interaction.")
         pairs.add((user, movie))
+        source_users.add(user)
+        source_items.add(movie)
     if not rows:
         raise ValueError("No ratings.")
     # One global time boundary. Equal timestamps never straddle the split.
@@ -116,17 +121,31 @@ def prepare_ranking(rows, digest, *, synthetic=False):
     users = Counter(user for user, _, _ in training)
     popular = sorted(counts, key=lambda movie: (-counts[movie], movie))
     development, cases = [], []
+    case_limit = min(MAX_SAMPLES, MAX_DEVELOPMENT_CASES)
+    excluded = Counter()
+    eligible = 0
+    included_positive_counts = []
     for user in sorted(users):
-        pool = [movie for movie in popular if movie not in histories[user]][:MAX_K]
-        grades = {str(movie): positives[user][movie] for movie in pool if movie in positives[user]}
-        if len(pool) < 2 or not grades:
+        pool = list(islice((movie for movie in popular if movie not in histories[user]), MAX_K))
+        if len(pool) < 2:
+            excluded["small_pool_users"] += 1
+            continue
+        future = positives.get(user)
+        if not future:
+            excluded["no_positive_users"] += 1
+            continue
+        grades = {str(movie): future[movie] for movie in pool if movie in future}
+        if not grades:
+            excluded["missed_positive_users"] += 1
+            continue
+        eligible += 1
+        if len(cases) == case_limit:
             continue
         ids = list(map(str, sorted(pool)))
         query = {"sample_id": f"user-{user}", "candidate_ids": ids}
         development.append({**query, "user": user})
         cases.append({**query, "target": grades})
-        if len(cases) == min(MAX_SAMPLES, MAX_DEVELOPMENT_CASES):
-            break
+        included_positive_counts.append(len(future))
     if not cases:
         raise ValueError("No eligible future positive ratings.")
     source = {"origin": "synthetic" if synthetic else "public_web",
@@ -136,9 +155,26 @@ def prepare_ranking(rows, digest, *, synthetic=False):
               "cutoff": cutoff, "relevance": "rating 4 = 1, rating 5 = 2, unobserved or lower = 0"}
     features = {"schema": schema, "training": training, "development": development,
                 "origin": source["origin"]}
+    coverage = {
+        "source_rows": len(rows), "source_users": len(source_users), "source_items": len(source_items),
+        "cutoff": cutoff, "pre_cutoff_rows": len(past),
+        "training_rows": len(training), "training_users": len(users), "training_items": len(counts),
+        "future_positive_rows": sum(map(len, positives.values())),
+        "no_training_users": len(source_users) - len(users),
+        "small_pool_users": excluded["small_pool_users"], "no_positive_users": excluded["no_positive_users"],
+        "missed_positive_users": excluded["missed_positive_users"], "eligible_users": eligible,
+        "case_limit_exclusions": eligible - len(cases), "pool_limit": MAX_K,
+    }
 
     def encode(count):
         features["development"] = development[:count]
+        # Source metadata is retained on the dataset version. Keep all
+        # future-label statistics outside the candidate feature object.
+        source["coverage"] = coverage | {
+            "byte_limit_exclusions": len(cases) - count, "included_users": count,
+            "included_future_positives": sum(included_positive_counts[:count]),
+            "included_pool_positives": sum(len(case["target"]) for case in cases[:count]),
+        }
         return json.dumps({"source": source, "feature_schema": schema, "features": features,
                           "development_cases": cases[:count]}, separators=(",", ":"), sort_keys=True).encode()
     low, high = 0, len(cases)
@@ -160,7 +196,7 @@ class SyntheticMovies:
     SOURCE = SYNTHETIC
     NAME = SYNTHETIC_NAME
     ORIGIN = "synthetic"
-    REVISION = "ranking-v2"
+    REVISION = "ranking-v3"
     fetch_bundle = staticmethod(synthetic_bundle)
     matches_target = staticmethod(matches_target)
     matches_resource = staticmethod(matches_resource)

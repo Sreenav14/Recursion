@@ -45,13 +45,18 @@ class ClarifiedMetricTests(TestCase):
     def test_saved_clarification_informs_discovery_without_granting_execution(self):
         cursor = Mock()
         service = PythonEvaluationPackages(lambda *args: nullcontext((cursor, uuid4())))
-        cursor.fetchone.side_effect = [(True,), None, ("Predict a numeric value", None, [answer("RMSE")]), (False,)]
+        cursor.fetchone.side_effect = [
+            (True,), None, ("Predict a numeric value", None, [answer("RMSE")]),
+            (False,),  # Baseline catalog is unavailable.
+            (False,),  # Runtime catalog is unavailable.
+        ]
         result = service.discover(Scope.parse(uuid4(), uuid4()), object(), uuid4())
         self.assertIn("objective_understanding,clarification_answers", cursor.execute.call_args_list[2].args[0])
         self.assertEqual(result.suggested_metric, "rmse")
         self.assertEqual(result.automatic_setup_blocker, "select_development_dataset")
         self.assertTrue(result.requirements.requires_exact_approved_baseline)
         self.assertTrue(result.requirements.requires_exact_approved_runtime)
+        self.assertEqual(result.runtime_catalog, "missing")
 
     def test_scalar_reference_uses_same_answer_and_rejects_ranking(self):
         from research.development import python_baseline_setup as setup

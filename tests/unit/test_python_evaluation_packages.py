@@ -9,7 +9,8 @@ from uuid import uuid4
 from research.api.object_storage import ObjectStorageError
 from research.kernel import Problem, Scope, fingerprint
 from research.persistence.python_evaluation_packages import (
-    PythonEvaluationPackages, _automatic_setup_blocker, _case_descriptor, _read_pending, infer_development_metric, public_approved_selector,
+    PythonEvaluationPackages, _automatic_setup_blocker, _case_descriptor, _read_pending, _runtime_catalog_status,
+    infer_development_metric, public_approved_selector,
     objective_evaluation_requirements, reviewable_package_storage_ready, work_python_evaluation_package,
 )
 
@@ -97,7 +98,10 @@ class PythonEvaluationPackageTests(TestCase):
         service = PythonEvaluationPackages(lambda *a, **k: nullcontext((cursor, uuid4())))
         # migration, no draft, saved objective, existing registry helper present, no active profile.
         cursor.fetchone.side_effect = [(True,), None, ("Predict a continuous numeric value", None), (True,), (False,)]
-        result = service.discover(self.scope, object(), self.plan)
+        with patch("research.persistence.python_evaluation_packages.RuntimeCatalog.python_images",
+                   return_value=()) as images:
+            result = service.discover(self.scope, object(), self.plan)
+        images.assert_called_once_with(cursor, self.scope)
         self.assertEqual(result.status, "missing_assets")
         self.assertEqual(result.suggested_metric, "mae")
         self.assertIsNone(result.package)
@@ -106,6 +110,11 @@ class PythonEvaluationPackageTests(TestCase):
         self.assertEqual(result.requirements.direction, "minimize")
         self.assertTrue(result.requirements.requires_exact_approved_baseline)
         self.assertTrue(result.requirements.requires_exact_approved_runtime)
+        self.assertEqual(
+            {check["key"]: check["state"] for check in result.setup_checks()},
+            {"dataset": "blocked", "feature": "waiting", "metric": "ready",
+             "runtime": "blocked", "baseline": "blocked"},
+        )
 
     def test_objective_requirements_do_not_invent_a_score_or_a_baseline(self):
         needs_review = objective_evaluation_requirements("Choose between MAE and RMSE")
@@ -126,7 +135,9 @@ class PythonEvaluationPackageTests(TestCase):
                 receipt = [(True,), (False,)] if state == "ready" else []
                 cursor.fetchone.side_effect = [(True,), None, ("Use explicit RMSE", selection), *receipt, (True,), (False,)]
                 cursor.fetchall.return_value = rows
-                result = service.discover(self.scope, object(), self.plan)
+                with patch("research.persistence.python_evaluation_packages.RuntimeCatalog.python_images",
+                           return_value=("approved",)):
+                    result = service.discover(self.scope, object(), self.plan)
                 self.assertEqual(result.development_dataset, state)
                 self.assertEqual(result.suggested_metric, "rmse")
                 self.assertEqual(result.status, "missing_assets")
@@ -146,21 +157,24 @@ class PythonEvaluationPackageTests(TestCase):
         objective = objective_evaluation_requirements("Measure NDCG@10")
         unclear = objective_evaluation_requirements("Choose MAE or RMSE")
         with patch("research.persistence.python_evaluation_packages.RuntimeCatalog.python_images") as images:
-            self.assertEqual(_automatic_setup_blocker(cursor, self.scope, "ready", "unavailable", objective, True),
+            self.assertEqual(_automatic_setup_blocker("ready", "unavailable", objective, "missing", "missing"),
                              "feature_receipt_unavailable")
-            self.assertEqual(_automatic_setup_blocker(cursor, self.scope, "ready", "ready", unclear, True),
+            self.assertEqual(_automatic_setup_blocker("ready", "ready", unclear, "missing", "missing"),
                              "confirm_independent_scoring_rule")
-            images.assert_not_called()
             images.return_value = ()
-            self.assertEqual(_automatic_setup_blocker(cursor, self.scope, "ready", "ready", objective, True),
+            runtime = _runtime_catalog_status(cursor, self.scope)
+            self.assertEqual(_automatic_setup_blocker("ready", "ready", objective, runtime, "missing"),
                              "approved_runtime_required")
             images.return_value = ("approved", "another-approved")
-            self.assertEqual(_automatic_setup_blocker(cursor, self.scope, "ready", "ready", objective, False),
+            runtime = _runtime_catalog_status(cursor, self.scope)
+            self.assertEqual(_automatic_setup_blocker("ready", "ready", objective, runtime, "missing"),
                              "approved_baseline_required")
-            self.assertEqual(_automatic_setup_blocker(cursor, self.scope, "ready", "ready", objective, True),
-                             "exact_profile_compatibility_unverified")
+            for baseline in ("available", "unavailable"):
+                self.assertEqual(_automatic_setup_blocker("ready", "ready", objective, runtime, baseline),
+                                 "exact_profile_compatibility_unverified")
             images.side_effect = PermissionError
-            self.assertEqual(_automatic_setup_blocker(cursor, self.scope, "ready", "ready", objective, True),
+            runtime = _runtime_catalog_status(cursor, self.scope)
+            self.assertEqual(_automatic_setup_blocker("ready", "ready", objective, runtime, "available"),
                              "runtime_catalog_needs_review")
             images.assert_called_with(cursor, self.scope)
         cursor.execute.assert_not_called()

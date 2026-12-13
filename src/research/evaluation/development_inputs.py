@@ -96,7 +96,8 @@ def prepare_development_inputs(content, *, source_sha256):
     if type(data) is not dict or not fields <= data.keys() <= fields | {"feature_media_type"}:
         raise ValueError("Provide source, feature_schema, features and development_cases.")
     source = data["source"]
-    if type(source) is not dict or set(source) != {"origin", "reference", "license", "source_sha256"}:
+    source_fields = {"origin", "reference", "license", "source_sha256"}
+    if type(source) is not dict or not source_fields <= source.keys() <= source_fields | {"coverage"}:
         raise ValueError("Provide a source declaration and checksum.")
     if (source["origin"] not in ("upload", "public_web", "existing", "synthetic")
             or type(source["reference"]) is not str or not 1 <= len(source["reference"].strip()) <= 500
@@ -106,6 +107,16 @@ def prepare_development_inputs(content, *, source_sha256):
             or type(source["source_sha256"]) is not str
             or re.fullmatch(r"[0-9a-f]{64}", source["source_sha256"]) is None):
         raise ValueError("Invalid dataset origin, licensing declaration or checksum.")
+    if "coverage" in source:
+        coverage = source["coverage"]
+        # Counts are declarative provenance. They never establish eligibility
+        # or substitute for verification of the separated evaluator cases.
+        if (type(coverage) is not dict or not 1 <= len(coverage) <= 24
+                or any(re.fullmatch(r"[a-z][a-z0-9_]{0,31}", key) is None
+                       or type(count) is not int or not 0 <= count <= 2**31 - 1
+                       for key, count in coverage.items())
+                or len(json.dumps(source, ensure_ascii=False).encode("utf-8")) > 1100):
+            raise ValueError("Provide bounded, aggregate-only source coverage counts.")
     if source["origin"] == "public_web":
         parsed = urlsplit(source["reference"])
         if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.fragment:

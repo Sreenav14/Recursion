@@ -875,7 +875,8 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                             runtime_sha256=runtime_sha256, request_sha256=request_sha256)
                 except FileExistsError:
                     raise Problem(409, "OBJECTIVE_PREVIEW_ALREADY_DISPATCHED", "Approval already used",
-                                  "This approval already dispatched an interpretation. Approve a new request to try again.") from None
+                                  "This approval was already used. The earlier request may have completed or incurred a charge. "
+                                  "A new approval would authorize a separate call.") from None
                 except OSError:
                     raise PolicyDeniedError("The dispatch approval could not be recorded.") from None
         else:
@@ -1024,6 +1025,7 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         discovery = packages.discover(scope, who, plan_id)
         from ..persistence.python_plan_review import SetupCheck
         checks = discovery.setup_checks() if hasattr(type(discovery), "setup_checks") else []
+        candidate = None
         if discovery.automatic_setup_blocker == "select_development_dataset":
             if not development_inputs_available(proj, who):
                 state, detail = "blocked", "Dataset imports are unavailable for this project."
@@ -1031,21 +1033,22 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                 candidate = research_catalog(proj).read(scope, who, plan_id)
                 state, detail = dataset_source_status(candidate, scope, who)
             checks.append({"key": "dataset_source", "state": state, "detail": detail})
-        elif discovery.automatic_setup_blocker == "approved_baseline_required":
+        baseline = next((check for check in checks
+                         if check["key"] == "baseline" and check["state"] == "blocked"), None)
+        if baseline is not None:
             from ..evaluation.baseline_intent import requires_selected_reference
 
-            candidate = research_catalog(proj).read(scope, who, plan_id)
+            if candidate is None:
+                candidate = research_catalog(proj).read(scope, who, plan_id)
             if isinstance(candidate, ResearchPlan) and candidate.python_reference_baseline is None:
                 understanding = candidate.objective_understanding
                 if requires_selected_reference(candidate.objective,
                                                understanding.clarification_answers if understanding else None,
                                                candidate.constraints):
-                    for check in checks:
-                        if check["key"] == "baseline":
-                            check["detail"] = (
-                                "This plan specifies a comparison. A default constant prediction may not match it. "
-                                "Revise the plan and select the requested reference workspace for review."
-                            )
+                    baseline["detail"] = (
+                        "This plan specifies a comparison. A default constant prediction may not match it. "
+                        "Revise the plan and select the requested reference workspace for review."
+                    )
         return review.model_copy(update={"setup_checks": [SetupCheck(**item) for item in checks],
                                         "evaluation_package_status": discovery.status,
                                         "suggested_evaluation_metric": discovery.suggested_metric,
@@ -1621,12 +1624,16 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         if review_plan_sha256 and plan_id is None:
             raise Problem(422, "DATASET_PLAN_REQUIRED", "Plan required", "Select a plan for independent review.")
         if plan_id is not None:
-            from ..orchestration.dataset_setup import check_setup, continue_setup
+            from ..orchestration.dataset_setup import check_setup, continue_setup, resume_attached_review
 
             scope = content_scope(proj)
             plan = await run_in_threadpool(research_catalog(proj).read, scope, who, plan_id)
-            if file is not None or plan is None or not plan.python_evaluation_draft or plan.development_dataset or plan.superseded_by_id:
+            if file is not None or plan is None or not plan.python_evaluation_draft or plan.development_dataset:
                 raise Problem(409, "DATASET_PLAN_CHANGED", "Conflict", "Select a current plan that needs a dataset.")
+            if plan.superseded_by_id:
+                if not review_plan_sha256:
+                    raise Problem(409, "DATASET_PLAN_CHANGED", "Conflict", "Select a current plan that needs a dataset.")
+                return await run_in_threadpool(resume_attached_review, report_catalog, scope, who, plan, review_plan_sha256)
             if review_plan_sha256:
                 await run_in_threadpool(check_setup, report_catalog, scope, who, plan, review_plan_sha256)
             existing = await run_in_threadpool(project_input, plan, scope, who)

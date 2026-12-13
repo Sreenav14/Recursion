@@ -1192,7 +1192,11 @@ it("delegates attachment to the server only for the selected plan and shows the 
   client.getResearchRun.mockResolvedValueOnce(null);
   client.getPythonPlanReview.mockResolvedValueOnce({
     status: "pending", automatic_setup_blocker: "select_development_dataset",
-    setup_checks: [{ key: "dataset_source", state: "ready", detail: "Matching observations" }],
+    setup_checks: [
+      { key: "dataset_source", state: "ready", detail: "Matching observations" },
+      { key: "dataset", state: "blocked", detail: "Select a development dataset." },
+      { key: "runtime", state: "blocked", detail: "An operator must provision an approved runtime." },
+    ],
   });
   client.developmentInputsAvailable.mockResolvedValue(true);
   client.importDevelopmentInputs.mockResolvedValueOnce({ id: "import", status: "queued", dataset_id: "dataset" });
@@ -1201,6 +1205,9 @@ it("delegates attachment to the server only for the selected plan and shows the 
   render(<QueryClientProvider client={new QueryClient()}><ResearchWorkspace scope={scope} plan={plan}
     canApprove canAuthorizeBudget automaticPythonModelAvailable={false} /></QueryClientProvider>);
   const button = await screen.findByRole("button", { name: "Prepare dataset and request review" });
+  const readiness = within(screen.getByRole("region", { name: "Experiment readiness" }));
+  expect(readiness.getByText("Select a development dataset.")).toBeVisible();
+  expect(readiness.getByText("An operator must provision an approved runtime.")).toBeVisible();
   expect(client.importDevelopmentInputs).toHaveBeenCalledTimes(prior);
   fireEvent.click(button);
   expect(await screen.findByRole("link", { name: /Open the revised plan and check/ })).toHaveAttribute("href", "/w/w/p/p/research/prepared");

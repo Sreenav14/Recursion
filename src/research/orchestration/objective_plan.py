@@ -121,13 +121,15 @@ def _verbatim_constraint(quote, sources):
 OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS_ENV = "RECURSION_OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS"
 
 
-def objective_interpretation_output_tokens(runtime=None, *, environ: Mapping[str, str] | None = None) -> int | None:
-    """Return the configured interpretation output allowance, or None when uncapped."""
+def objective_interpretation_output_tokens(runtime=None, *, environ: Mapping[str, str] | None = None) -> int:
+    """Return the configured preview cap or the standard plan allowance."""
+    from ..intelligence.gateway import PLAN_MAX_OUTPUT_TOKENS
+
     raw_env = environ if environ is not None else getattr(runtime, "_environ", None)
     raw = raw_env.get(OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS_ENV, "") if isinstance(raw_env, Mapping) else ""
     cleaned = raw.strip() if isinstance(raw, str) else ""
     if not cleaned:
-        return None
+        return PLAN_MAX_OUTPUT_TOKENS
     if not cleaned.isascii() or not cleaned.isdecimal():
         raise ValueError(
             f"{OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS_ENV} must be a positive integer."
@@ -160,8 +162,7 @@ def interpret_objective(runtime, route, body, *, scope, operation_key, admit_ope
     spans = _constraint_spans(body)
     excluded = {"snapshot_id"}
     if route.charge_class == "metered":
-        excluded.update({"requested_method", "draft_code", "require_experiment", "python_evaluation_draft",
-                         "restricted_contract_id"})
+        excluded.add("restricted_contract_id")
     output_allowance = objective_interpretation_output_tokens(runtime)
     request = GatewayRequest(kind="plan", max_output_tokens=output_allowance, structured_contract=ObjectiveInterpretation,
         structured_input=json.dumps({

@@ -334,10 +334,7 @@ class GatewayRequest:
     def __post_init__(self) -> None:
         if self.structured_input is not None or self.structured_contract is not None:
             if self.kind == "plan" and self.structured_contract is ObjectiveInterpretation:
-                valid_allowance = (
-                    self.max_output_tokens is None
-                    or (type(self.max_output_tokens) is int and self.max_output_tokens >= 1)
-                )
+                valid_allowance = type(self.max_output_tokens) is int and self.max_output_tokens >= 1
             else:
                 maximum = STRUCTURED_SPECIALIST_MAX_OUTPUT_TOKENS if self.kind == "specialist" else PLAN_MAX_OUTPUT_TOKENS
                 valid_allowance = type(self.max_output_tokens) is int and 1 <= self.max_output_tokens <= maximum
@@ -364,8 +361,6 @@ class GatewayRequest:
     def output_allowance(self) -> int:
         if self.max_output_tokens is not None:
             return self.max_output_tokens
-        if self.structured_contract is ObjectiveInterpretation:
-            return 0
         if self.kind == "specialist":
             return self.task.spec.max_output_tokens
         return PLAN_MAX_OUTPUT_TOKENS
