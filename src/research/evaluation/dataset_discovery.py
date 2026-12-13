@@ -42,13 +42,14 @@ class ConfiguredTabularDataset(ConfiguredDevelopmentBundle):
     feature_columns: tuple[str, ...]
     target_column: str
     partition_column: str
+    format: str = "csv"
 
     @property
     def REVISION(self):
         from ..kernel import fingerprint
         return "public-tabular-v1:" + fingerprint([
             self.digest, self.license, self.delimiter, self.feature_columns,
-            self.target_column, self.partition_column])
+            self.target_column, self.partition_column, *([] if self.format == "csv" else [self.format])])
 
     def fetch_bundle(self):
         from hashlib import sha256
@@ -62,9 +63,11 @@ class ConfiguredTabularDataset(ConfiguredDevelopmentBundle):
             raise ValueError("Public table digest changed.")
         source = {"origin": "public_web", "reference": self.SOURCE,
                   "license": self.license, "source_sha256": self.digest}
+        text = raw.decode("utf-8")
+        encoding = ({"csv": text, "delimiter": self.delimiter} if self.format == "csv"
+                    else {"records": text, "format": self.format})
         data = _tabular_upload({"source": source | {"origin": "upload"}, "tabular": {
-            "csv": raw.decode("utf-8"), "delimiter": self.delimiter,
-            "feature_columns": list(self.feature_columns), "target_column": self.target_column,
+            **encoding, "feature_columns": list(self.feature_columns), "target_column": self.target_column,
             "partition_column": self.partition_column}})
         data["source"] = source
         content = _json(data)
@@ -104,22 +107,27 @@ def configured_sources():
                 sources.append(ConfiguredDevelopmentBundle(row["url"], row["name"].strip(), row["sha256"]))
                 continue
             table = row["tabular"]
-            if (type(table) is not dict or set(table) != {"license", "delimiter", "feature_columns",
-                    "target_column", "partition_column"}
+            required = {"license", "feature_columns", "target_column", "partition_column"}
+            if (type(table) is not dict or not required <= table.keys() <= required | {"format", "delimiter"}
                     or any(type(table[key]) is not str or not table[key].strip()
                            or len(table[key]) > 120 for key in ("license", "target_column", "partition_column"))
-                    or table["delimiter"] not in (",", "\t", ";", " ")
                     or type(table["feature_columns"]) is not list
                     or not 1 <= len(table["feature_columns"]) <= 64
                     or any(type(name) is not str or not name.strip() or len(name) > 120
                            for name in table["feature_columns"])):
                 return ()
+            encoding = table.get("format", "csv")
+            delimiter = table.get("delimiter", "")
+            if (encoding not in ("csv", "json", "ndjson")
+                    or (encoding == "csv" and delimiter not in (",", "\t", ";", " "))
+                    or (encoding != "csv" and "delimiter" in table)):
+                return ()
             columns = [*table["feature_columns"], table["target_column"], table["partition_column"]]
             if len(set(columns)) != len(columns):
                 return ()
             sources.append(ConfiguredTabularDataset(row["url"], row["name"].strip(), row["sha256"],
-                table["license"], table["delimiter"], tuple(table["feature_columns"]),
-                table["target_column"], table["partition_column"]))
+                table["license"], delimiter, tuple(table["feature_columns"]),
+                table["target_column"], table["partition_column"], encoding))
         if (len({source.SOURCE for source in sources}) != len(sources)
                 or len({source.NAME.casefold() for source in sources}) != len(sources)
                 or {source.SOURCE for source in sources} & {source.SOURCE for source in SOURCES}):
