@@ -77,6 +77,34 @@ class ConfiguredDatasetTests(TestCase):
         with self.config([row | {"tabular": row["tabular"] | {"feature_columns": ["response"]}}]):
             self.assertIsNone(registered_source(self.url))
 
+    def test_public_json_and_jsonl_use_same_partition_contract(self):
+        from hashlib import sha256
+        from research.evaluation.development_inputs import prepare_development_inputs
+
+        records = [
+            {"temperature": 10, "response": 11, "partition": "training"},
+            {"temperature": 20, "response": 22, "partition": "training"},
+            {"temperature": 30, "response": 33, "partition": "development"},
+        ]
+        for encoding in ("json", "ndjson"):
+            raw = (json.dumps(records) if encoding == "json" else
+                   "\n".join(json.dumps(record) for record in records)).encode()
+            row = {"url": self.url, "name": self.name, "sha256": sha256(raw).hexdigest(),
+                   "tabular": {"license": "CC BY 4.0", "format": encoding,
+                               "feature_columns": ["temperature"], "target_column": "response",
+                               "partition_column": "partition"}}
+            with self.subTest(encoding=encoding), self.config([row]):
+                source = registered_source(self.url)
+                self.assertEqual(source.format, encoding)
+                with patch("research.knowledge.public_references.fetch_public_tabular_source", return_value=raw):
+                    bundle = source.fetch_bundle()
+                result = prepare_development_inputs(bundle, source_sha256=sha256(bundle).hexdigest())
+                self.assertEqual(json.loads(result.features)["development"],
+                                 [{"sample_id": "row-2", "features": [30.0]}])
+                self.assertEqual(json.loads(result.development_cases),
+                                 [{"sample_id": "row-2", "target": 33.0}])
+                self.assertEqual(json.loads(result.source_declaration)["source_sha256"], row["sha256"])
+
     def test_invalid_and_ambiguous_configuration_fails_closed(self):
         base = {"url": self.url, "name": self.name, "sha256": self.digest}
         for rows in ([base, base], [base | {"sha256": "unknown"}],
