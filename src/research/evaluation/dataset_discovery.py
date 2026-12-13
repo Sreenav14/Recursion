@@ -6,12 +6,15 @@ from unicodedata import normalize
 from ..knowledge.requirement_evidence import public_lookup_restricted
 from . import movie_ranking, noaa_monthly_co, noaa_monthly_co2
 from .movie_ranking import SyntheticMovies as SyntheticMovies
+from .synthetic_retrieval import RetrievalSource, retrieval_source
 
 # Only installed adapters can supply a destination, authorization rule and parser.
 SOURCES = (noaa_monthly_co, noaa_monthly_co2, movie_ranking, SyntheticMovies)
 
 
 def registered_source(reference):
+    if re.fullmatch(r"recursion:temporal-retrieval-v1:[0-9a-f]{64}", reference):
+        return RetrievalSource
     return next(source for source in SOURCES if source.SOURCE == reference)
 
 
@@ -19,6 +22,8 @@ def source_allowed(source, scope):
     import os
     from urllib.parse import urlsplit
 
+    if type(source) is RetrievalSource:
+        return True
     if source not in SOURCES:
         return False
     if source.ORIGIN == "synthetic":
@@ -33,7 +38,10 @@ def eligible(plan):
             or plan.superseded_by_id or getattr(plan, "objective_review_pending", False)):
         return False
     review = getattr(plan, "objective_understanding", None)
-    return not review or review.interpretation.needs != []
+    if review and review.interpretation.needs == []:
+        objective, _, limits = _instructions(plan)
+        return retrieval_source(objective, limits) is not None
+    return True
 
 
 def requested_project_names(plan):
@@ -95,6 +103,14 @@ def public_development_source(plan):
     objective, constraints, limits = _instructions(plan)
     if re.search(r"\b(?:project dataset|no datasets?|private data|proprietary)\b", limits):
         return None
+    needs = required_resources(plan)
+    descriptions = [_text(n.resource, n.purpose) for n in needs]
+    retrieval = retrieval_source(objective, limits)
+    if retrieval:
+        if any(re.search(r"\b(?:private|existing|local|real|uploaded|provided|production|proprietary)\b", text)
+               for text in descriptions):
+            return None
+        return retrieval
     generated = bool(re.search(r"\bsynthetic\b", limits))
     if generated:
         if (not re.search(r"\b(?:use|generate|create|with|using|on)\s+(?:a\s+)?synthetic\b", limits)
@@ -107,10 +123,8 @@ def public_development_source(plan):
                    r"uploaded (?:data|datasets?)|(?:local|project) (?:data|datasets?) only)\b", limits):
         return None
 
-    needs = required_resources(plan)
     if review and review.interpretation.needs is not None and not needs:
         return None
-    descriptions = [_text(n.resource, n.purpose) for n in needs]
     # A reviewed local or generated requirement can veto a public fallback.
     # A planner-proposed synthetic resource alone cannot authorize generation.
     if not generated and any(re.search(
@@ -144,8 +158,6 @@ def source_diagnosis(plan, scope) -> tuple[str, str]:
     if getattr(plan, "objective_review_pending", False):
         return "DATASET_REVIEW_PENDING", "Finish reviewing the objective before choosing a development dataset."
     review = getattr(plan, "objective_understanding", None)
-    if review and review.interpretation.needs is not None and not required_resources(plan):
-        return "DATASET_REQUIREMENTS_MISSING", "The review identified no required development dataset. Specify the data needed or select a prepared dataset."
     if requested_project_names(plan):
         if not project_dataset_name(plan):
             return "DATASET_NAME_AMBIGUOUS", "Choose one unambiguous dataset name from this project."
@@ -155,10 +167,14 @@ def source_diagnosis(plan, scope) -> tuple[str, str]:
     if source is not None:
         if not source_allowed(source, scope):
             return "DATASET_SOURCE_DISABLED", "The matching source is disabled for this workspace or deployment. Select an authorized project dataset."
+        if isinstance(source, RetrievalSource):
+            return "DATASET_SOURCE_AVAILABLE", "Generate simulated record histories and retrieval queries for development. Scoring targets are stored separately."
         return "DATASET_SOURCE_AVAILABLE", f"A registered source matches this plan ({source.NAME}). Import readiness is checked separately."
 
     objective, constraints, limits = _instructions(plan)
     needs = required_resources(plan)
+    if review and review.interpretation.needs is not None and not needs:
+        return "DATASET_REQUIREMENTS_MISSING", "The review identified no required development dataset. Specify the data needed or select a prepared dataset."
     if re.search(r"\bsynthetic\b", limits) or any(
         re.search(r"\bsynthetic\b", _text(need.resource, need.purpose)) for need in needs
     ):

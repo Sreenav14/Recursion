@@ -135,3 +135,7 @@ Automatic plans previously dropped the resource list even when the signed interp
 ## 2026-12-12 · Approval conflict recovery
 
 A repeated approval can conflict on mode, budget, public read or storage permissions, automatic execution or model configuration. No audit event identified the specific changed field in the reported request. Name changed settings in future responses without revealing route fingerprints.
+
+## 2026-12-12 · Synthetic retrieval development data
+
+Use the existing ranking envelope for changing records. Confirmations update facts, decisions and constraints. Repeated and contradictory proposals are distractors. The normalized instructions seed reproducible sessions. The scenarios support development retrieval checks only. Compression quality, resource use and representative independent evaluation require additional measurement.

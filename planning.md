@@ -90,3 +90,7 @@ Use the existing interpretation contract to categorize resources and keep purpos
 ## 2026-12-12 · Approval conflict recovery
 
 Preserve immutable execution permissions. On MODEL_EXECUTION_CHANGED refresh only the current plan run without retrying approval. M1 and M2 live gates open, M3 partial.
+
+## 2026-12-12 · Synthetic retrieval development data
+
+For explicit simulated history requests, derive retrieval scenarios from the objective and clarification answers even when the reviewed needs list is empty. Retain scoped imports and separate review on revision. M1 and M2 live gates remain open, M3 partial.

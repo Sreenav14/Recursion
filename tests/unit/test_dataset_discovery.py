@@ -29,6 +29,24 @@ def observations(missing=()):
 
 
 class DatasetDiscoveryTests(TestCase):
+    def test_explicit_scenario_generation_with_empty_planner_needs(self):
+        objective = "Create datasets and test scenarios for memory retrieval across multi-agent sessions with contradictory decisions."
+        source = public_development_source(plan(objective, []))
+        bundle = json.loads(source.fetch_bundle())
+        self.assertEqual(bundle["source"]["origin"], "synthetic")
+        self.assertEqual(source.fetch_bundle(), public_development_source(plan(objective, [])).fetch_bundle())
+        features = bundle["features"]
+        for query, case in zip(features["development"], bundle["development_cases"], strict=True):
+            self.assertNotIn("target", query)
+            latest = {}
+            for ident, _, _, subject, field, _, action in features["sessions"][query["session"]]:
+                if subject == query["subject"] and action == "confirm":
+                    latest[field] = ident
+            self.assertEqual(set(case["target"]), set(latest.values()))
+        for blocked in ("Do not generate datasets.", "Only use real records.", "Avoid synthetic examples."):
+            self.assertIsNone(public_development_source(plan(objective, [], constraints=[blocked])))
+        self.assertIsNone(public_development_source(plan("Compare agent memory retrieval algorithms.", [])))
+
     def test_project_reference_from_clarification_has_priority_and_cannot_fall_back(self):
         draft = plan("Forecast NOAA Mauna Loa monthly CO2")
         review = draft.objective_understanding
