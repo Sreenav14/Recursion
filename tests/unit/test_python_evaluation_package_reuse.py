@@ -29,7 +29,9 @@ class ReusablePythonPackageTests(TestCase):
 
     def test_only_one_exact_same_scope_package_can_reuse(self):
         cursor = Mock()
-        cursor.fetchone.return_value = (True,)
+        # Each lookup starts with the reuse function probe. An ordinary plan
+        # then has a present generated-reference function but no reference pin.
+        cursor.fetchone.side_effect = [(True,), (True,), (True,), (True,), (True,), (True,), (None,), (True,)]
         with (patch.object(packages, "_restore_request", return_value=self.request),
               patch.object(packages, "_packet", return_value=(self.env, self.draft)),
               patch.object(packages, "read_numeric_development_feature", return_value=None),
@@ -94,7 +96,7 @@ class ReusablePythonPackageTests(TestCase):
         cursor = Mock()
         cursor.fetchone.side_effect = [(True,), (
             self.plan, self.plan_sha, self.profile.profile, self.profile.revision,
-            self.profile_sha, self.draft, self.cohort)]
+            self.profile_sha, self.draft, self.cohort), (True,), (None,)]
         self.request.proposal = SimpleNamespace(runtime_request=None, dataset="source", reference_baseline="naive",
                                                resource_profile="bounded", metric="mae", k=None,
                                                minimum_improvement=0.0)
