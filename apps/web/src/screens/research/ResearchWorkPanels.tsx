@@ -4,6 +4,7 @@ import { AgentFace } from "../../components/ui/AgentFace";
 import type { ResearchExperimentIteration, ResearchRun } from "../../lib/research";
 import { Link } from "../../lib/router";
 import "./research.css";
+import { ResearchDocument } from "./ResearchDocument";
 import {
   ExperimentalCode, hasIndependentExperimentResult, ObjectiveAgents, objectiveAgents, objectiveSources, record, records, text,
 } from "./ObjectiveRunViews";
@@ -281,7 +282,7 @@ export function ResearchSynthesis({ study }: Pick<WorkPanelProps, "study">) {
 
   return <section className="studio-panel studio-content grid min-w-0 gap-3" aria-label="Research answer">
     <h2 className="studio-heading">Research answer</h2>
-    <p className="max-w-prose whitespace-pre-line break-words">{answer}</p>
+    <ResearchDocument content={answer} />
     {reasoning.length > 0 && <div className="grid gap-1">
       <h3 className="font-semibold">Reasoning</h3>
       <ul className="ml-4 grid list-disc gap-1 break-words text-sm">{reasoning.map((item, index) => <li key={index}>{item}</li>)}</ul>
