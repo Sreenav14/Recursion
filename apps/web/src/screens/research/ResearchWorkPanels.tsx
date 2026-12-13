@@ -279,6 +279,10 @@ export function ResearchSynthesis({ study }: Pick<WorkPanelProps, "study">) {
   const reasoning = textsFromReceipt(synthesis.reasoning);
   const limitations = textsFromReceipt(synthesis.limitations);
   const criteria = records(synthesis.criterion_verdicts);
+  const symbolic = records(study?.citation_audit).flatMap(audit => {
+    const check = record(audit.symbolic_identity);
+    return check ? [check] : [];
+  });
 
   return <section className="studio-panel studio-content grid min-w-0 gap-3" aria-label="Research answer">
     <h2 className="studio-heading">Research answer</h2>
@@ -291,6 +295,15 @@ export function ResearchSynthesis({ study }: Pick<WorkPanelProps, "study">) {
       <h3 className="font-semibold">Limitations</h3>
       <ul className="ml-4 grid list-disc gap-1 break-words text-sm text-muted">{limitations.map((item, index) => <li key={index}>{item}</li>)}</ul>
     </div>}
+    {symbolic.length > 0 && <section className="grid gap-2 text-sm" aria-label="Symbolic verification">
+      <h3 className="font-semibold">Deterministic symbolic checks</h3>
+      <p className="text-muted">Each result applies only to the submitted rational polynomial identity, not the whole proof.</p>
+      {symbolic.map((check, index) => <div className="studio-inset grid gap-1" key={index}>
+        <strong>{check.status === "verified_identity" ? "Verified identity" :
+          check.status === "nonidentity" ? "Not an identity" : "Unsupported expression"}</strong>
+        <code className="break-all">{text(check.left)} = {text(check.right)}</code>
+      </div>)}
+    </section>}
     {criteria.length > 0 && <details className="study-disclosure border-t border-line pt-2 text-sm">
       <summary>Success criteria · Model self-check</summary>
       <ul className="grid gap-2 break-words pt-2">{criteria.map((item, index) => {
