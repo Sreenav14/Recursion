@@ -4,12 +4,16 @@ import re
 from dataclasses import dataclass, field
 from uuid import UUID
 
+from pydantic import TypeAdapter
+
 from ..api.object_storage import ObjectRef, baseline_source_metadata_eligible
 from ..evaluation.python_contract_proposal import PythonEvaluationProposal
 from ..evaluation.scalar_reference_proposal import scalar_reference_manifest_from_pins
+from ..evaluation.reference_manifests import reference_manifest_from_pins
+from ..evaluation.research_metrics import ResearchMetricSpec
 from ..experiments.research_environment import RESOURCE_PROFILE
 from ..kernel import Scope
-from ..kernel.research_contracts import PlannedScalarReference
+from ..kernel.research_contracts import PlannedGeneratedReference, PlannedScalarReference
 from ..kernel.research_resources import ResearchResourceBudget
 from ..persistence.object_result_transport import ObjectResultTransport
 from ..persistence.python_baseline_publication import read_python_baseline_source
@@ -29,7 +33,7 @@ class PendingReference:
     proposal: PythonEvaluationProposal
     resources: ResearchResourceBudget
     source: ObjectRef | None = field(repr=False)
-    recipe: PlannedScalarReference | None = field(default=None, repr=False)
+    recipe: PlannedScalarReference | PlannedGeneratedReference | None = field(default=None, repr=False)
 
 
 def pending_python_reference(control_connect, scope):
@@ -44,7 +48,8 @@ def pending_python_reference(control_connect, scope):
             return None
         cursor.execute("""
             SELECT i.id,i.plan_sha256,i.plan->>'objective',i.plan->'development_dataset',
-                   i.plan->'python_execution_resources',i.plan->'python_scalar_reference',
+                   i.plan->'python_execution_resources',coalesce(i.plan->'python_scalar_reference',
+                       i.plan->'python_generated_reference'),
                    i.plan#>'{objective_understanding,clarification_answers}',
                    a.bucket,a.object_key,a.object_version,a.sha256,a.size_bytes,a.media_type,i.plan->'constraints'
             FROM ar.research_intakes i
@@ -58,14 +63,18 @@ def pending_python_reference(control_connect, scope):
               AND jsonb_typeof(i.plan->'python_execution_resources')='object'
               AND jsonb_typeof(i.plan->'development_dataset')='object'
               AND v.status='pending'
-              AND ((i.plan->'python_scalar_reference' IS NULL
+              AND ((i.plan->'python_scalar_reference' IS NULL AND i.plan->'python_generated_reference' IS NULL
                     AND a.status='ready' AND a.bucket='ar-artifacts' AND a.kind='manual_evidence' AND a.media_type='application/json'
                     AND a.object_version=i.plan#>>'{python_reference_baseline,object_version}'
                     AND a.sha256=i.plan#>>'{python_reference_baseline,artifact_sha256}'
                     AND to_jsonb(a.size_bytes)=i.plan#>'{python_reference_baseline,size_bytes}'
                     AND (a.retention_until IS NULL OR a.retention_until>clock_timestamp()))
                    OR (a.id IS NULL AND i.plan->'python_reference_baseline' IS NULL
-                       AND jsonb_typeof(i.plan->'python_scalar_reference')='object'))
+                       AND i.plan->'python_generated_reference' IS NULL
+                       AND jsonb_typeof(i.plan->'python_scalar_reference')='object')
+                   OR (a.id IS NULL AND i.plan->'python_reference_baseline' IS NULL
+                       AND i.plan->'python_scalar_reference' IS NULL
+                       AND jsonb_typeof(i.plan->'python_generated_reference')='object'))
               AND NOT EXISTS (SELECT FROM ar.research_intakes next
                               WHERE (next.workspace_id,next.project_id,next.supersedes_plan_id)=(i.workspace_id,i.project_id,i.id))
               AND NOT EXISTS (SELECT FROM ar.research_runs r
@@ -80,20 +89,23 @@ def pending_python_reference(control_connect, scope):
     plan, plan_sha, objective, dataset, resources, planned_recipe, answers, *stored = row
     from ..evaluation.baseline_intent import requires_selected_reference
     constraints = stored.pop() if len(stored) == 7 else None
-    if planned_recipe and requires_selected_reference(objective, answers, constraints):
-        return None
     ref = ObjectRef(*stored[:-1]) if stored[0] is not None else None
     if ref is not None and not baseline_source_metadata_eligible(*ids, ref, stored[-1]):
         return None
-    metric = infer_development_metric(objective, verified_scalar=planned_recipe is not None,
-                                      clarification_answers=answers)
-    if metric is None or metric.k is not None:
-        return None  # No implicit ranking/output schema or unsupported score.
     try:
+        recipe = (TypeAdapter(PlannedScalarReference | PlannedGeneratedReference).validate_python(planned_recipe)
+                  if planned_recipe is not None else None)
+        if isinstance(recipe, PlannedScalarReference) and requires_selected_reference(objective, answers, constraints):
+            return None
+        metric = infer_development_metric(objective, verified_scalar=recipe is not None and
+                                          getattr(recipe, "k", None) is None, clarification_answers=answers)
+        if metric is None or (metric.k is not None and not isinstance(recipe, PlannedGeneratedReference)):
+            return None  # No implicit ranking/output schema or unsupported score.
         version = UUID(dataset["version_id"])
         limits = ResearchResourceBudget(**resources)
-        recipe = PlannedScalarReference.model_validate(planned_recipe) if planned_recipe is not None else None
-        if (ref is None) == (recipe is None) or (recipe is not None and recipe.metric != metric.metric):
+        if ((ref is None) == (recipe is None)
+                or (recipe is not None and (recipe.metric, getattr(recipe, "k", None)) != (metric.metric, metric.k))
+                or (metric.k is not None and metric.k > limits.max_candidates_per_sample)):
             return None
         if (not version.int or not plan.int or not re.fullmatch(r"[0-9a-f]{64}", plan_sha)
                 or limits.max_artifacts > 1):
@@ -132,13 +144,18 @@ def prepare_owner_python_reference(control_connect, evaluator_connect, scope, *,
                                                              source_store=source_store)
             reference_sha = request.source.sha256
         else:
-            from ..evaluation.research_metrics import ResearchMetricSpec
-
             recipe = request.recipe
-            built = scalar_reference_manifest_from_pins(
-                feature_sha256=recipe.feature_sha256, training_sha256=recipe.training_sha256,
-                metric=ResearchMetricSpec(recipe.metric, None),
-            )
+            if isinstance(recipe, PlannedGeneratedReference):
+                built = reference_manifest_from_pins(
+                    method=recipe.method, feature_sha256=recipe.feature_sha256,
+                    training_sha256=recipe.training_sha256,
+                    metric=ResearchMetricSpec(recipe.metric, recipe.k), period=recipe.period,
+                )
+            else:
+                built = scalar_reference_manifest_from_pins(
+                    feature_sha256=recipe.feature_sha256, training_sha256=recipe.training_sha256,
+                    metric=ResearchMetricSpec(recipe.metric, None),
+                )
             if (built.method, built.workspace_version_sha256, built.manifest_sha256) != (
                     recipe.method, recipe.workspace_version_sha256, recipe.manifest_sha256):
                 return None
