@@ -32,6 +32,13 @@ class RoutingTests(TestCase):
         def invoke(route, operation, request):
             data = json.loads(request.structured_input)
             requests[operation] = data
+            if operation == "synthesis":
+                return {"answer": "Recovery is possible, subject to review of the supplied evidence.",
+                        "reasoning": ["The specialists reviewed the available passages."],
+                        "limitations": ["No independent recovery test was run."],
+                        "criterion_verdicts": [
+                            {"criterion_index": index, "verdict": "uncertain", "reason": "Requires evidence review."}
+                            for index, _ in enumerate(data["criteria"])]}
             if route == "planner":
                 return InvestigationMethod.model_validate({
                     "title": "Recovery", "interpretation": "Compare designs", "methodology": "Audit results",
@@ -49,7 +56,9 @@ class RoutingTests(TestCase):
                       call=invoke, gather=lambda *_: sources, alive=lambda: True,
                       budget=ObjectiveModelBudget(max_iterations=0), validate_project_evidence=lambda _: True)
         first = checkpointed_objective_study(saver, "routing", **params)
-        self.assertEqual(len(requests), 4)
+        self.assertEqual(len(requests), 5)
+        self.assertEqual(first["synthesis"]["assessment"], "model_self_check")
+        self.assertEqual({row["id"] for row in requests["synthesis"]["evidence"]}, set(names))
         for row in first["specialists"]:
             prompt = requests[row["id"]]
             assignment = {k: v for k, v in row.items() if k not in {"evidence", "approaches", "open_questions"}}
