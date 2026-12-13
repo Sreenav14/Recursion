@@ -3469,6 +3469,94 @@
         "title": "PlannedDevelopmentDataset",
         "type": "object"
       },
+      "PlannedGeneratedReference": {
+        "additionalProperties": false,
+        "description": "Importer-verified feature and reproducible comparator pins for review.",
+        "properties": {
+          "feature_sha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Feature Sha256",
+            "type": "string"
+          },
+          "k": {
+            "anyOf": [
+              {
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "K"
+          },
+          "manifest_sha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Manifest Sha256",
+            "type": "string"
+          },
+          "method": {
+            "enum": [
+              "seasonal-lag-v1",
+              "last-training-observation-v1",
+              "training-item-popularity-v1"
+            ],
+            "title": "Method",
+            "type": "string"
+          },
+          "metric": {
+            "enum": [
+              "mae",
+              "rmse",
+              "recall_at_k",
+              "ndcg_at_k"
+            ],
+            "title": "Metric",
+            "type": "string"
+          },
+          "period": {
+            "anyOf": [
+              {
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Period"
+          },
+          "schema_sha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Schema Sha256",
+            "type": "string"
+          },
+          "training_sha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Training Sha256",
+            "type": "string"
+          },
+          "workspace_version_sha256": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Workspace Version Sha256",
+            "type": "string"
+          }
+        },
+        "required": [
+          "method",
+          "metric",
+          "k",
+          "period",
+          "feature_sha256",
+          "training_sha256",
+          "schema_sha256",
+          "workspace_version_sha256",
+          "manifest_sha256"
+        ],
+        "title": "PlannedGeneratedReference",
+        "type": "object"
+      },
       "PlannedPythonReferenceBaseline": {
         "additionalProperties": false,
         "description": "Exact immutable comparator source; not an evaluation or launch approval.",
@@ -6347,6 +6435,16 @@
             "default": false,
             "title": "Python Plan Review Required",
             "type": "boolean"
+          },
+          "python_generated_reference": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PlannedGeneratedReference"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "python_reference_baseline": {
             "anyOf": [
