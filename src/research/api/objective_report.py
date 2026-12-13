@@ -1,5 +1,5 @@
 """Derive a decision aid from the same scoped evidence as the objective export."""
-from math import ulp
+from math import isfinite, ulp
 import re
 
 from ..kernel.research_contracts import ObjectExecutionScore, RestrictedExecutionResult
@@ -62,12 +62,19 @@ def _latest_result(row):
     if row.get("numeric_result") and row["numeric_result"].get("k") is not None:
         comparison["k"] = row["numeric_result"]["k"]
         metric = f"{metric} (k={comparison['k']})"
-    improved = candidate < baseline if direction == "minimize" else candidate > baseline
+    gain = baseline - candidate if direction == "minimize" else candidate - baseline
+    comparison["absolute_improvement"] = gain
+    if baseline > 0:
+        relative = gain / baseline
+        if isfinite(relative):
+            comparison["relative_improvement"] = relative
+    improved = gain > 0
     outcome = "improved" if improved else "tied" if candidate == baseline else "regressed"
     return {
         **ref, "status": outcome,
         "comparison": comparison,
-        "limitations": ["This comparison covers the development samples only. It does not demonstrate a gain on unseen data."],
+        "limitations": ["This comparison covers the development samples only. It does not demonstrate a gain on unseen data.",
+                        "A measured improvement alone does not establish that all objective criteria were met."],
         "conclusion": (f"The candidate {outcome} on {metric} across {count} development samples "
                        f"(baseline {baseline}, candidate {candidate})."),
         "next_step": ("Test this exact candidate on an independent holdout before adopting it." if improved else
@@ -126,8 +133,9 @@ def _decision(study, history):
         }
     return {
         "status": "unverified",
-        "conclusion": "The available evidence does not establish a measured improvement.",
-        "next_step": "Review the proposed tests against the success criteria and collect independent evidence.",
+        "conclusion": ("The research has no verified experimental result." if study.get("execution_status") == "blocked"
+                       else "The available findings have not been consolidated into a supported final answer."),
+        "next_step": "Review the available findings, unresolved requirements and requested success criteria.",
     }
 
 
@@ -173,7 +181,7 @@ def objective_summary(study, history):
     decision = _decision(study, history)
     limits = decision.setdefault("limitations", [])
     if not limits and decision.get("assessment") != "model_self_check":
-        limits.append("The available evidence does not support adopting a new candidate.")
+        limits.append("The available evidence is insufficient for a verified conclusion.")
     if missing:
         limits.append("Some required resources lack a retained source. Conclusions depending on them remain open.")
         decision["next_step"] = "Supply the missing required resources or revise the scope. " + decision["next_step"]
@@ -195,6 +203,8 @@ def objective_summary(study, history):
         limits.append("Specialists reported conflicting findings or changes to the source evidence.")
         decision["unresolved_disagreements"] = pending
         decision["next_step"] = "Review conflicting findings against the original evidence. " + decision["next_step"]
+    if decision.get("assessment") == "model_self_check" and (missing or unchecked or undelivered or pending):
+        decision["status"] = "answer_needs_review"
     return {
         **decision,
         "missing_required_sources": missing,
