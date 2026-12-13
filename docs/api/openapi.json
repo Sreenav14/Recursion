@@ -4881,6 +4881,16 @@
       "ResearchAgentActivity": {
         "additionalProperties": false,
         "properties": {
+          "assigned_resources": {
+            "items": {
+              "maxLength": 240,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 6,
+            "title": "Assigned Resources",
+            "type": "array"
+          },
           "creation_reason": {
             "title": "Creation Reason",
             "type": "string"

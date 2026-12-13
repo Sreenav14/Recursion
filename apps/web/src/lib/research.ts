@@ -356,7 +356,7 @@ export interface ResearchRun {
     accounted_micros?: number | null; charged_micros?: number | null; estimated_cost_micros?: number | null;
     usage_source?: string | null }[];
   model_budget?: ObjectiveModelBudget | null;
-  agent_activity?: { id: string; role: string; question: string; profile: string; parent_id?: string | null;
+  agent_activity?: { id: string; assigned_resources?: string[]; role: string; question: string; profile: string; parent_id?: string | null;
     iteration: number; creation_reason: string; status: string; failure_reason?: string | null }[];
 }
 

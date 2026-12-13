@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from langgraph.checkpoint.memory import InMemorySaver
 
-from research.kernel.research_contracts import ObjectiveModelBudget
+from research.kernel.research_contracts import ObjectiveModelBudget, ResearchAgentActivity
 from research.orchestration.objective_research import (
     InvestigationMethod,
     SpecialistResult,
@@ -52,6 +52,9 @@ class RoutingTests(TestCase):
         self.assertEqual(len(requests), 4)
         for row in first["specialists"]:
             prompt = requests[row["id"]]
+            assignment = {k: v for k, v in row.items() if k not in {"evidence", "approaches", "open_questions"}}
+            activity = ResearchAgentActivity.model_validate(assignment | {"status": "dispatching"})
+            self.assertEqual(activity.assigned_resources, prompt["resource_focus"])
             self.assertEqual(prompt["resource_focus"], [row["role"]])
             self.assertEqual(prompt["evidence"][0]["id"], row["role"])
         for match in first["resource_matches"]:
@@ -62,3 +65,40 @@ class RoutingTests(TestCase):
         self.assertFalse(requests)
         with self.assertRaisesRegex(ValueError, "version"):
             checkpointed_objective_study(saver, "routing", **(params | {"share_findings": 1}))
+
+    def test_revise_from_development_only_then_confirm_without_retrieving_labels(self):
+        study = plan(("Provided labeled decision cases", True)) | {"objective": "Improve a threshold"}
+        def cases(offset):
+            return [{"features": {"size": n}, "expected": n >= 3}
+                    for n in (-10-offset, -2-offset, 3+offset, 10+offset)]
+        study["decision_benchmark"] = {
+            "baseline": {"feature": "size", "minimum": 10, "at_or_above": True},
+            "cases": cases(0), "validation_cases": cases(1), "holdout_cases": cases(2)}
+        calls = []
+        def invoke(route, operation, request):
+            data = json.loads(request.structured_input)
+            calls.append(data)
+            self.assertNotIn("expected", data["experiment"])
+            self.assertNotIn("holdout_cases", request.structured_input)
+            if route == "planner":
+                self.assertEqual(data["resource_matches"][0]["status"], "evaluator_input")
+                return InvestigationMethod.model_validate({
+                    "title": "Compare", "interpretation": "Compare rules", "methodology": "Count successes",
+                    "questions": ["Which threshold?"], "success_criteria": ["Improve accuracy"],
+                    "specialists": [{"role": "Reviewer", "profile": "research", "question": "Check size"}]})
+            return SpecialistResult.model_validate({"approaches": [{
+                "title": "Rule", "hypothesis": "Accuracy increases.", "claims": [],
+                "decision_expression": "size >= 10" if len(calls) == 2 else "size >= 3",
+                "proposed_test": "Score cases"}], "open_questions": []})
+        receipt = checkpointed_objective_study(InMemorySaver(), "adaptive",
+            plan_id=uuid4(), plan=study, share_findings=2, evidence_revision=True,
+            runtime=SimpleNamespace(plan_route_id="planner", model_profiles={"research": "test"},
+                                    specialist_route_by_logical_model={"test": "specialist"}),
+            call=invoke, gather=lambda *_: self.fail("unexpected search"), alive=lambda: True,
+            collect_public=lambda: self.fail("unexpected public retrieval"),
+            budget=ObjectiveModelBudget(max_iterations=2), validate_project_evidence=lambda _: True)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[-1]["earlier_audit"][0]["development"]["candidate_correct"], 3)
+        self.assertEqual(receipt["experiment_selection"]["status"], "confirmed_decision_improvement")
+        self.assertEqual(receipt["resource_matches"][0]["status"], "evaluator_input")
+        self.assertEqual(receipt["resource_gaps"], [])

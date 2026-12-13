@@ -540,6 +540,7 @@ class ResearchModelStep(Contract):
 
 class ResearchAgentActivity(Contract):
     id: str
+    assigned_resources: list[Annotated[str, StringConstraints(min_length=1, max_length=240)]] = Field(default_factory=list, max_length=6)
     role: str
     question: str
     profile: str
