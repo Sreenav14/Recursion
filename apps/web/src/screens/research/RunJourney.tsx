@@ -180,6 +180,8 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
     ? liveReview ? ideas ? "Your team proposed " + ideas + (ideas === 1 ? " idea" : " ideas") + ". No experiment was run."
       : "Open the findings to see what the team established and what remains uncertain."
       : "The review checked the project's existing records."
+    : !run && failure === prep && review?.status === "pending" && review.automatic_setup_blocker
+    ? "Your plan is saved. Investigation and experiments are waiting for independent review."
     : !run && modelBlocked
     ? "The current model route cannot start under the spending policy. Preparing the evaluation does not run code."
     : !run ? "This is a saved plan, not an execution."
@@ -190,6 +192,7 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
   const next = finishedReview ? (liveReview ? "Check which ideas have supporting evidence." : "Review the saved findings before planning more work.")
     : state === "paused" ? "Resume from the run controls when you're ready."
     : state === "cancelled" ? "Review the saved stages. No further work is scheduled."
+    : focusStage === prep && prep.state === "blocked" ? prep.detail
       : focusStage?.view ? (current ? "Follow the stage that's active now." : "Inspect the blocked stage before requesting another run.")
         : comparison ? "Review the measured result and its receipts before drawing conclusions."
           : !run && modelBlocked ? "Review the model route requirements before starting."

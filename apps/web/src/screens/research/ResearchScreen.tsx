@@ -116,6 +116,10 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
     ...(references.length ? { supplied_references: references } : {}),
   };
   const previewAvailable = !capabilities.isError && capabilities.data?.objective_preview_available === true;
+  // Older APIs omit this capability and still enforce the original 600 characters.
+  const answerLimit = capabilities.data && "clarification_answer_max_chars" in capabilities.data
+    && typeof capabilities.data.clarification_answer_max_chars === "number"
+    ? capabilities.data.clarification_answer_max_chars : undefined;
   const previewKey = JSON.stringify(previewInput);
   useEffect(() => {
     setReviewed(review => review?.key === previewKey ? review : undefined);
@@ -135,7 +139,7 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
   if (planId && query.isError) return <ProblemNotice error={query.error} />;
   if (plan?.objective_review_pending) {
     return <PendingObjective key={plan.id} scope={scope} plan={plan} writeable={writeable}
-      available={previewAvailable} checking={capabilities.isPending}
+      available={previewAvailable} answerLimit={answerLimit} checking={capabilities.isPending}
       metered={capabilities.data?.local_objective_models === true} />;
   }
   if (plan) {
@@ -209,7 +213,7 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
             </div>
             <ObjectivePreview key={previewKey} scope={scope} input={previewInput} disabled={busy || invalidReferences}
               onUnavailable={setInterpretationUnavailable}
-              available={previewAvailable} checking={capabilities.isPending}
+              available={previewAvailable} answerLimit={answerLimit} checking={capabilities.isPending}
               metered={capabilities.data?.local_objective_models === true}
               onReviewed={(key, value: ObjectiveInterpretation, clarification_answers) => {
                 const { receipt, ...interpretation } = value;
@@ -412,8 +416,8 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
   );
 }
 
-function PendingObjective({ scope, plan, available, checking, metered, writeable }: {
-  scope: ProjectScope; plan: ResearchPlan; available: boolean; checking: boolean; metered: boolean; writeable: boolean;
+function PendingObjective({ scope, plan, available, checking, metered, answerLimit, writeable }: {
+  scope: ProjectScope; plan: ResearchPlan; available: boolean; checking: boolean; metered: boolean; answerLimit?: number; writeable: boolean;
 }) {
   const { client } = useSession();
   const cache = useQueryClient();
@@ -460,7 +464,7 @@ function PendingObjective({ scope, plan, available, checking, metered, writeable
           <Textarea id="pending-research-objective" value={objective} rows={4} maxLength={1000} disabled={save.isPending || interpreting}
             onChange={event => { setObjective(event.target.value); setReview(undefined); }} />
         </Field>
-        <ObjectivePreview key={inputKey} scope={scope} input={input} available={available} checking={checking}
+        <ObjectivePreview key={inputKey} scope={scope} input={input} available={available} answerLimit={answerLimit} checking={checking}
           metered={metered} disabled={save.isPending} onReviewed={(key, result, clarification_answers) => {
             const { receipt, ...interpretation } = result;
             if (receipt) setReview({ key, receipt, value: { interpretation, clarification_answers } });

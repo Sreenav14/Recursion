@@ -62,3 +62,7 @@ M1 and M2 live gates remain open. M3 is partial. Keep approval scoped to the sav
 ## 2026-12-12 · Local restart and preview protection
 
 Preserve unsaved previews during development. Keep test watching in Vitest and exclude test changes from Vite browser updates. M1/M2 live gates open and M3 partial.
+
+## 2026-12-12 · Clarifications and dataset setup
+
+M1/M2 live gates remain open and M3 partial. Preserve existing review and automatic-start permissions. Synthetic development data requires a compatible generator and representative independent evaluation remains separate.

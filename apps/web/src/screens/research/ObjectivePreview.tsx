@@ -48,11 +48,12 @@ export function ResourceNeeds({ needs }: Pick<ObjectiveInterpretation, "needs">)
   </section>;
 }
 
-export function ObjectivePreview({ scope, input, available, checking, metered, disabled, onReviewed, onUnavailable }: {
+export function ObjectivePreview({ scope, input, available, checking, metered, answerLimit = 600, disabled, onReviewed, onUnavailable }: {
   scope: ProjectScope;
   input: ObjectiveInterpretationInput;
   available: boolean;
   checking: boolean;
+  answerLimit?: number;
   metered: boolean;
   disabled: boolean;
   onUnavailable?: (key: string) => void;
@@ -99,9 +100,11 @@ export function ObjectivePreview({ scope, input, available, checking, metered, d
     if (metered) setPaidRequest(body);
     else mutation.mutate({ key: draftKey, body });
   };
+  const answerLength = (question: string) => Array.from(answers.get(question)?.trim() ?? "").length;
+  const invalidAnswer = questions.some(({ question }) => !answerLength(question) || answerLength(question) > answerLimit);
   const update = () => {
     const submitted = questions.map(({ question }) => ({ question, answer: answers.get(question)?.trim() ?? "" }));
-    if (!canSend || overAnswerLimit || !submitted.length || submitted.some(item => !item.answer)) return;
+    if (!canSend || overAnswerLimit || !submitted.length || invalidAnswer) return;
     requestInterpretation({ ...input, clarification_answers: [...priorAnswers, ...submitted] });
   };
 
@@ -151,20 +154,23 @@ export function ObjectivePreview({ scope, input, available, checking, metered, d
       <ResourceNeeds needs={preview.needs} />
       {priorAnswers.length > 0 && <div>
         <h3 className="font-medium">Your clarification answers</h3>
-        <dl>{priorAnswers.map(item => <div key={item.question}><dt>{item.question}</dt><dd>{item.answer}</dd></div>)}</dl>
+        <dl>{priorAnswers.map(item => <div key={item.question}><dt>{item.question}</dt><dd className="whitespace-pre-wrap break-words">{item.answer}</dd></div>)}</dl>
       </div>}
       {questions.length > 0 ? <div id="objective-questions" tabIndex={-1} className="grid scroll-mt-24 gap-3">
         <h3 className="font-medium">Information needed to continue</h3>
         {questions.map(({ question, why_required }, index) => <Field key={question}
-          label={question} htmlFor={`objective-clarification-${index}`} hint={why_required}>
-          <Textarea id={`objective-clarification-${index}`} maxLength={600} rows={2} disabled={mutation.isPending}
+          label={question} htmlFor={`objective-clarification-${index}`} hint={why_required + " · " + answerLength(question).toLocaleString("en-US") + " / " + answerLimit.toLocaleString("en-US") + " characters"}
+          error={answerLength(question) > answerLimit
+            ? `Your full text is still here. Shorten it by ${(answerLength(question) - answerLimit).toLocaleString("en-US")} characters to fit the current server limit of ${answerLimit.toLocaleString("en-US")}.`
+            : undefined}>
+          <Textarea id={`objective-clarification-${index}`} rows={5} disabled={mutation.isPending}
             value={answers.get(question) ?? ""} onChange={event => {
               const next = event.target.value;
               setAnswers(value => new Map(value).set(question, next));
             }} />
         </Field>)}
         <Button type="button" className="w-fit" onClick={update}
-          disabled={!canSend || overAnswerLimit || questions.some(item => !answers.get(item.question)?.trim())}>Update interpretation</Button>
+          disabled={!canSend || overAnswerLimit || invalidAnswer}>Update interpretation</Button>
         {overAnswerLimit && <p className="text-sm text-muted">Add the remaining details to the objective to begin a new review.</p>}
       </div> : <p className="text-sm text-muted">No essential clarification is needed.</p>}
       <p className="text-sm text-muted">The original objective and choices are unchanged. Saving the plan keeps this interpretation and your answers.</p>

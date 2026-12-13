@@ -365,10 +365,10 @@ it("saves a verified memory-architecture interpretation with no experiment defau
   expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(true);
 });
 
-it("answers essential questions and updates only the preview", async () => {
+it.each([600, 12000])("preserves pasted answers and respects the server limit of %i", async limit => {
   const scope = { workspaceId: "workspace", projectId: "project" };
   const question = "Which model should we evaluate?";
-  client.researchCapabilities.mockResolvedValue({ objective_review: true, objective_preview_available: true });
+  client.researchCapabilities.mockResolvedValue({ objective_review: true, objective_preview_available: true, ...(limit === 600 ? {} : { clarification_answer_max_chars: limit }) });
   const first = {
     intent: "Improve an unspecified model", problem: "The model is unknown",
     expected_outcomes: ["A measurable improvement"], deliverables: ["A comparison"],
@@ -388,14 +388,20 @@ it("answers essential questions and updates only the preview", async () => {
   const answer = await screen.findByLabelText(question);
   const update = screen.getByRole("button", { name: "Update interpretation" });
   expect(update).toBeDisabled();
-  fireEvent.change(answer, { target: { value: "The linear baseline." } });
+  const longAnswer = "a".repeat(limit - 1) + "🌱";
+  fireEvent.change(answer, { target: { value: longAnswer + "!" } });
+  expect(answer).toHaveValue(longAnswer + "!");
+  expect(answer).not.toHaveAttribute("maxlength");
+  expect(screen.getByRole("alert")).toHaveTextContent("Your full text is still here");
+  expect(update).toBeDisabled();
+  fireEvent.change(answer, { target: { value: longAnswer } });
   expect(client.interpretObjective).toHaveBeenCalledTimes(1);
   fireEvent.click(update);
   expect(await screen.findByText("Improve the linear baseline")).toBeVisible();
-  expect(screen.getByText("The linear baseline.")).toBeVisible();
+  expect(screen.getByText(longAnswer)).toBeVisible();
   expect(screen.queryByLabelText(question)).not.toBeInTheDocument();
   expect(client.interpretObjective).toHaveBeenLastCalledWith(scope, expect.objectContaining({
-    objective: "Improve my model.", clarification_answers: [{ question, answer: "The linear baseline." }],
+    objective: "Improve my model.", clarification_answers: [{ question, answer: longAnswer }],
   }), expect.any(String));
   expect(screen.getByLabelText("Research objective")).toHaveValue("Improve my model.");
   expect(client.createResearchPlan).not.toHaveBeenCalled();
@@ -403,6 +409,6 @@ it("answers essential questions and updates only the preview", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Review research plan" }));
   await waitFor(() => expect(client.createResearchPlan).toHaveBeenCalledWith(scope, expect.objectContaining({
     objective: "Improve my model.", interpretation_receipt: "b".repeat(64),
-    objective_understanding: expect.objectContaining({ clarification_answers: [{ question, answer: "The linear baseline." }] }),
+    objective_understanding: expect.objectContaining({ clarification_answers: [{ question, answer: longAnswer }] }),
   }), expect.any(String)));
 });

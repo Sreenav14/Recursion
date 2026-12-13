@@ -76,9 +76,12 @@ def _section_key(text: str) -> str:
     return " ".join(text.casefold().split()).rstrip(".?!;:")
 
 
+CLARIFICATION_ANSWER_MAX_CHARS = 12_000
+
+
 class ClarificationAnswer(Contract):
     question: Insight
-    answer: Insight
+    answer: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=CLARIFICATION_ANSWER_MAX_CHARS)]
 
 
 class EssentialClarification(Contract):
@@ -446,6 +449,7 @@ class ResearchCapabilities(Contract):
     python_experiment_available: bool = False
     automatic_python_model_available: bool = False
     automatic_python_metered_model_available: bool = False
+    clarification_answer_max_chars: int = CLARIFICATION_ANSWER_MAX_CHARS
     objective_preview_available: bool = False
 
 

@@ -907,7 +907,7 @@
         "additionalProperties": false,
         "properties": {
           "answer": {
-            "maxLength": 600,
+            "maxLength": 12000,
             "minLength": 1,
             "title": "Answer",
             "type": "string"
@@ -5069,6 +5069,11 @@
             "default": false,
             "title": "Autonomous Research",
             "type": "boolean"
+          },
+          "clarification_answer_max_chars": {
+            "default": 12000,
+            "title": "Clarification Answer Max Chars",
+            "type": "integer"
           },
           "fixtures": {
             "items": {

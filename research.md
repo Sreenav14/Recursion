@@ -107,3 +107,7 @@ A metered preview consumes a one-use approval before dispatch. Its receipt and o
 ## 2026-12-12 · Local restart and preview protection
 
 Vite recorded a full reload at 19:38:23 local when a workspace test changed. That can erase transient preview state. No matching saved intake was found. The dispatch record does not establish what the provider returned. Added an unload warning during a request or unsaved preview. Browser warnings require browser support and cannot restore lost state.
+
+## 2026-12-12 · Clarifications and dataset setup
+
+The saved greenfield plan requested independent Python review. The project contains no datasets. Live import readiness was true but source matching was false. The two requested resources were literature and public documentation. Installed synthetic generation only supports movie ranking. Ask the planner for development inputs, baseline and independent data for measured performance objectives. This does not install a new generator.

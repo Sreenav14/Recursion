@@ -61,6 +61,8 @@ class ObjectivePreviewAPI(TestCase):
                          self.answer | {"declared_constraints": self.body["constraints"]})
         self.assertEqual(self.transport_input[0]["input"], self.body)
         self.assertNotIn("specialists", self.transport_input[0])
+        self.assertIn("task-specific development dataset", self.transport_input[0]["task"])
+        self.assertIn("independent evaluation data", self.transport_input[0]["task"])
         self.assertEqual(client.post(self.path, json=self.body, headers=self.headers).json(), result.json())
         self.assertEqual(len(self.transport_input), 1)
         self.catalog.research.create.assert_not_called()
@@ -180,7 +182,13 @@ class ObjectivePreviewAPI(TestCase):
         self.assertEqual(first.status_code, 200, first.text)
         self.assertEqual(first.json()["clarifying_questions"], [question])
 
-        answers = [{"question": question["question"], "answer": "Use heapsort and mergesort."}]
+        long_answer = "Use heapsort and mergesort.\n" + "x" * 11971 + "🌱"
+        self.assertEqual(len(long_answer), 12000)
+        answers = [{"question": question["question"], "answer": long_answer}]
+        oversized = client.post(self.path, json=self.body | {"clarification_answers": [
+            {"question": question["question"], "answer": long_answer + "!"}
+        ]}, headers=self.headers | {"Idempotency-Key": "too-long"})
+        self.assertEqual(oversized.status_code, 422)
         self.answer.update(clarifying_questions=[], unspecified_information=[],
                            deliverables=["Measured comparison of heapsort and mergesort."])
         response = client.post(self.path, json=self.body | {"clarification_answers": answers},

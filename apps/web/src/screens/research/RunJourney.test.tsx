@@ -3,6 +3,16 @@ import { expect, it } from "vitest";
 import type { ResearchRun } from "../../lib/research";
 import { RunJourney } from "./RunJourney";
 
+it("shows the specific setup action before investigation starts", () => {
+  const setupDetail = "Choose a prepared development dataset.";
+  render(<RunJourney run={null} path="/research/test" experimentRequested setupDetail={setupDetail}
+    review={{ status: "pending", reason: null, requested_at: "", decided_at: null,
+      project_has_review_profile: false, automatic_setup_blocker: "select_development_dataset" }} />);
+  expect(screen.getAllByText(setupDetail)).toHaveLength(2);
+  expect(screen.getByText(/waiting for independent review/)).toBeVisible();
+  expect(screen.queryByText(/Check the recorded stages/)).not.toBeInTheDocument();
+});
+
 it("explains a pending setup without inventing execution or a score", () => {
   render(<RunJourney run={null} path="/research/test" experimentRequested modelBlocked
     review={{ status: "pending", reason: null, requested_at: "", decided_at: null, project_has_review_profile: false }} />);
