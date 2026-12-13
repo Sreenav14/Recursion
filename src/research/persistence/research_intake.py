@@ -16,7 +16,8 @@ from ..kernel.research_contracts import (
 from ..knowledge.repository_analysis import propose_scope
 from ..knowledge.repository_snapshot import InvalidRepository, inspect_zip, read_source_entry
 from ..orchestration.repository_review import adopt_test_scope
-from ..orchestration.objective_plan import OBJECTIVE_METHODS, legacy_keyword_method, objective_plan, resolve_method
+from ..orchestration.objective_plan import (OBJECTIVE_METHODS, legacy_keyword_method, objective_plan,
+                                            resolve_method, reviewed_python_draft)
 from .staged_assets import StagedAssets
 from .jobs import PostgresJobs
 from .research_memory import research_memory
@@ -371,6 +372,19 @@ class PostgresResearchIntake:
         same_objective_inputs = (previous.objective == revision.objective and previous.snapshot_id == snapshot_id
                                  and references == previous.external_references and constraints == previous.constraints
                                  and previous.generate_workspace == generate_workspace)
+        # Inferred execution is a property of the reviewed objective, not a
+        # permanent user preference. Do not carry it or its inputs into a new
+        # objective or changed guidance. Resource-only revisions keep the lane.
+        reset_inferred = getattr(previous, "inferred_python_draft", False) and (
+            not same_objective_inputs or (verify_objective_review is not None
+                                         and objective_understanding != previous.objective_understanding))
+        if reset_inferred:
+            same_objective_inputs = False
+            generate_workspace = revision.generate_workspace is True
+            require_completeness = revision.require_objective_completeness is True
+            dataset_id = revision.dataset_version_id
+            reference_id = revision.reference_baseline_artifact_id
+            resources = revision.python_execution_resources
         understood = (objective_understanding if verify_objective_review is not None else
                       previous.objective_understanding if same_objective_inputs else None)
         body = ResearchIntake(objective=revision.objective, domain=domain, objective_understanding=understood,
@@ -381,8 +395,8 @@ class PostgresResearchIntake:
                               constraints=constraints,
                               decision_benchmark=previous.decision_benchmark,
                               restricted_contract_id=previous.restricted_contract.id if previous.restricted_contract else None,
-                              python_evaluation_draft=previous.python_evaluation_draft,
-                              experiment_required=previous.experiment_required,
+                              python_evaluation_draft=previous.python_evaluation_draft and not reset_inferred,
+                              experiment_required=previous.experiment_required and not reset_inferred,
                               generate_workspace=generate_workspace,
                               require_objective_completeness=require_completeness,
                               attachments_note=previous.attachments_note,
@@ -392,7 +406,7 @@ class PostgresResearchIntake:
         return self._save_plan(scope, who, body, key, previous=previous,
                                objective_changed=not same_objective_inputs,
                                adopt_scope=revision.adopt_specialist_scope,
-                               require_python_plan_review=previous.python_plan_review_required)
+                               require_python_plan_review=previous.python_plan_review_required and not reset_inferred)
 
     @staticmethod
     def _check_revision(cursor, scope, previous):
@@ -433,6 +447,15 @@ class PostgresResearchIntake:
                    require_python_plan_review=False, objective_changed=False):
         review_pending = (body.objective_understanding is None and body.fixture is None and
                           (previous is None or previous.objective_review_pending or objective_changed))
+        requested_limits = body.work_limits
+        inferred_now = not review_pending and reviewed_python_draft(body)
+        inferred_draft = inferred_now or (previous is not None and not objective_changed
+            and getattr(previous, "inferred_python_draft", False) and body.python_evaluation_draft)
+        if inferred_now:
+            body = body.model_copy(update={"python_evaluation_draft": True, "experiment_required": True,
+                                           "generate_workspace": True, "require_objective_completeness": True})
+        if inferred_draft:
+            require_python_plan_review = True
         scoped = (scope.workspace_id, scope.project_id)
         data_in = body.model_dump(mode="json", exclude={"fixture", "work_limits", "prior_plan_id", "restricted_contract_id", "dataset_version_id",
                                                                   "reference_baseline_artifact_id"},
@@ -515,6 +538,14 @@ class PostgresResearchIntake:
             request = request | {"supersedes_plan_id": str(previous.id), "previous_plan_sha256": previous.plan_sha256}
         if adopt_scope:
             request["adopt_specialist_scope"] = True
+        if inferred_now:
+            # Keep the request identity tied to the submitted preferences, not
+            # to server-derived proposal flags or a default resource ceiling.
+            request = {name: value for name, value in request.items() if name not in (
+                "python_evaluation_draft", "experiment_required", "generate_workspace",
+                "require_objective_completeness")}
+            if requested_limits is None:
+                request.pop("work_limits", None)
         request_sha = fingerprint(request)
         legacy_request_sha = fingerprint(request | {"generate_workspace": True}) if legacy_implicit_workspace else None
         if body.snapshot_id is not None and method != "repository":
@@ -686,6 +717,8 @@ class PostgresResearchIntake:
         if suggested_resources is not None:
             from dataclasses import asdict
             data["python_execution_resources"] = asdict(suggested_resources)
+        if inferred_draft:
+            data["inferred_python_draft"] = True
         if body.python_evaluation_draft and require_python_plan_review:
             data["python_plan_review_required"] = True
             data["next_action"] = "Request independent review of this exact plan before approving research."
