@@ -18,8 +18,8 @@ function cells(line: string) {
 
 function tableStarts(lines: string[], index: number) {
   if (!lines[index]?.includes("|") || !lines[index + 1]?.includes("|")) return false;
-  const headers = cells(lines[index]);
-  const separators = cells(lines[index + 1]);
+  const headers = cells(lines[index] ?? "");
+  const separators = cells(lines[index + 1] ?? "");
   return headers.length > 1 && headers.length === separators.length &&
     separators.every(value => /^:?-{3,}:?$/.test(value));
 }
@@ -39,14 +39,14 @@ export function ResearchDocument({ content }: { content: string }) {
   const blocks: ReactNode[] = [];
   for (let index = 0; index < lines.length;) {
     const start = index;
-    const line = lines[index];
+    const line = lines[index] ?? "";
     const trimmed = line.trim();
     if (!trimmed) { index++; continue; }
     if (trimmed.startsWith("```")) {
       const code: string[] = [];
       const language = trimmed.slice(3).trim();
       index++;
-      while (index < lines.length && !lines[index].trim().startsWith("```")) code.push(lines[index++]);
+      while (index < lines.length && !(lines[index] ?? "").trim().startsWith("```")) code.push(lines[index++] ?? "");
       if (index < lines.length) index++;
       blocks.push(<figure key={start} className="grid min-w-0 gap-1">
         {language && <figcaption className="text-xs text-muted">{language}</figcaption>}
@@ -58,7 +58,7 @@ export function ResearchDocument({ content }: { content: string }) {
       const end = trimmed === "$$" ? "$$" : "\\]";
       const equation: string[] = [];
       index++;
-      while (index < lines.length && lines[index].trim() !== end) equation.push(lines[index++]);
+      while (index < lines.length && (lines[index] ?? "").trim() !== end) equation.push(lines[index++] ?? "");
       if (index < lines.length) index++;
       blocks.push(<figure key={start} className="grid min-w-0 gap-1">
         <figcaption className="text-xs text-muted">Equation · LaTeX source</figcaption>
@@ -68,8 +68,8 @@ export function ResearchDocument({ content }: { content: string }) {
     }
     const title = heading.exec(line);
     if (title) {
-      const Heading = title[1].length <= 2 ? "h3" : "h4";
-      blocks.push(<Heading key={start} className="mt-2 font-semibold text-ink">{inline(title[2])}</Heading>);
+      const Heading = (title[1] ?? "").length <= 2 ? "h3" : "h4";
+      blocks.push(<Heading key={start} className="mt-2 font-semibold text-ink">{inline(title[2] ?? "")}</Heading>);
       index++;
       continue;
     }
@@ -77,8 +77,8 @@ export function ResearchDocument({ content }: { content: string }) {
       const headers = cells(line);
       const rows: string[][] = [];
       index += 2;
-      while (index < lines.length && lines[index].includes("|")) {
-        const row = cells(lines[index]);
+      while (index < lines.length && (lines[index] ?? "").includes("|")) {
+        const row = cells(lines[index] ?? "");
         if (row.length !== headers.length) break;
         rows.push(row);
         index++;
@@ -96,13 +96,13 @@ export function ResearchDocument({ content }: { content: string }) {
     }
     const item = listItem.exec(line);
     if (item) {
-      const ordered = /^\d/.test(item[1]);
+      const ordered = /^\d/.test(item[1] ?? "");
       const List = ordered ? "ol" : "ul";
       const items: string[] = [];
       for (; index < lines.length; index++) {
-        const next = listItem.exec(lines[index]);
-        if (!next || /^\d/.test(next[1]) !== ordered) break;
-        items.push(next[2]);
+        const next = listItem.exec(lines[index] ?? "");
+        if (!next || /^\d/.test(next[1] ?? "") !== ordered) break;
+        items.push(next[2] ?? "");
       }
       blocks.push(<List key={start} className={"ml-5 grid gap-1 " + (ordered ? "list-decimal" : "list-disc")}>
         {items.map((value, i) => <li key={i}>{inline(value)}</li>)}
@@ -111,14 +111,14 @@ export function ResearchDocument({ content }: { content: string }) {
     }
     if (trimmed.startsWith("> ")) {
       const quote: string[] = [];
-      while (index < lines.length && lines[index].trimStart().startsWith("> "))
-        quote.push(lines[index++].trimStart().slice(2));
+      while (index < lines.length && (lines[index] ?? "").trimStart().startsWith("> "))
+        quote.push((lines[index++] ?? "").trimStart().slice(2));
       blocks.push(<blockquote key={start} className="border-l-2 border-line pl-3 text-muted">{inline(quote.join("\n"))}</blockquote>);
       continue;
     }
     const paragraph = [line];
     index++;
-    while (index < lines.length && !startsBlock(lines, index)) paragraph.push(lines[index++]);
+    while (index < lines.length && !startsBlock(lines, index)) paragraph.push(lines[index++] ?? "");
     blocks.push(<p key={start} className="whitespace-pre-line">{inline(paragraph.join("\n"))}</p>);
   }
   return <article className="grid min-w-0 gap-3 break-words leading-relaxed" aria-label="Research document">{blocks}</article>;
