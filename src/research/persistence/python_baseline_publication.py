@@ -293,7 +293,8 @@ def settle_python_baseline_package(control_connect, *, prepared, artifacts, mani
                 )
             except (ValueError, PermissionError):
                 return None
-        if infer_development_metric(objective, verified_scalar=designed_recipe is not None,
+        if infer_development_metric(objective, verified_scalar=(designed_recipe is not None or
+                                                               (generated_recipe is not None and metric.k is None)),
                                     clarification_answers=answers) != metric:
             return None  # Ambiguous metrics require the existing explicit independent review path.
         if (not RuntimeCatalog.match_environment(cursor, scope, env, request=prepared.proposal.runtime_request)
