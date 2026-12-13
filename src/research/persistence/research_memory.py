@@ -4,6 +4,29 @@ from ..kernel import fingerprint
 from ..kernel.research_contracts import ResearchMemory
 
 
+def prior_research_findings(receipts):
+    """Project only safe textual leads from a retained study, never raw artifacts."""
+    if not isinstance(receipts, list) or not receipts or not isinstance(receipts[0], dict):
+        return None
+    study = receipts[0]
+    if study.get("review_kind") != "live_objective_study":
+        return None
+    candidates = []
+    synthesis = study.get("synthesis")
+    if isinstance(synthesis, dict) and synthesis.get("assessment") == "model_self_check":
+        candidates.append(synthesis.get("answer"))
+        for field in ("reasoning", "limitations"):
+            if isinstance(synthesis.get(field), list):
+                candidates.extend(synthesis[field])
+    if isinstance(study.get("hypotheses"), list):
+        candidates.extend(item.get("hypothesis") for item in study["hypotheses"] if isinstance(item, dict))
+    # Match the existing bounded Insight contract; preserve whole statements.
+    # The original receipt remains the authority and is never rewritten.
+    leads = list(dict.fromkeys(value.strip() for value in candidates
+                               if isinstance(value, str) and 0 < len(value.strip()) <= 600))
+    return leads[:6] or None
+
+
 def research_memory(cursor, scope, *, plan_id=None):
     cursor.execute("""
         SELECT i.id, i.plan_sha256, i.plan->>'objective', i.plan->>'domain',
@@ -76,5 +99,7 @@ def research_memory(cursor, scope, *, plan_id=None):
     return [ResearchMemory(plan_id=identity, plan_sha256=digest, objective=goal, domain=method,
                            outcome=("confirmed_improvement" if outcome == "confirmed_reduction_in_fixture_calls"
                                     else outcome if outcome in outcomes else "inconclusive"),
-                           evidence=level, receipt_sha256=fingerprint([digest, outcome, level, receipts]))
+                           evidence=level, receipt_sha256=fingerprint([digest, outcome, level, receipts]),
+                           findings=(prior_research_findings(receipts)
+                                     if plan_id is not None and level != "run_status" else None))
             for identity, digest, goal, method, outcome, level, receipts in cursor.fetchall()]
