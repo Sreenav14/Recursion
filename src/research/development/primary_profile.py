@@ -30,7 +30,8 @@ LOCAL_RUNTIME_REVISION = "0104_local_runtime_review"
 BASELINE_REVISION = "0105_python_baseline_handoff"
 ACTIVE_OWNER_REVISION = "0106_python_active_owner"
 DISCOVERY_REVISION = "0107_shared_research_scopes"
-REVISION = "0108_research_schema_usage"
+SCHEMA_USAGE_REVISION = "0108_research_schema_usage"
+REVISION = "0109_generated_references"
 _NUMERIC_SCHEMA = """EXISTS (
     SELECT FROM pg_constraint
     WHERE conrelid='ar.dataset_versions'::regclass AND conname='dataset_input_kind_corpus' AND convalidated
@@ -129,10 +130,27 @@ _SHARED_RESEARCH_SCHEMA = """EXISTS (
       )
 )"""
 _DISCOVERY_USAGE = "has_schema_privilege(to_regrole('recursion_lab_91cce7eb_research'),'ar','USAGE')"
+_GENERATED_REFERENCE_FUNCTIONS = (
+    ("ar.plan_development_feature_receipt(uuid,uuid,uuid,uuid,text)", ("ar_control",)),
+    ("ar.python_generated_reference_pin(uuid,uuid,uuid,text)", ("ar_control", "ar_evaluator")),
+)
+_GENERATED_REFERENCE_SCHEMA = " AND ".join(
+    f"""EXISTS (
+        SELECT FROM pg_proc p WHERE p.oid=to_regprocedure('{signature}')
+          AND p.prosecdef AND p.proowner='recursion_migrator'::regrole
+          AND NOT EXISTS (
+              SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) acl
+              WHERE acl.grantee=0 AND acl.privilege_type='EXECUTE'
+          )
+          AND {" AND ".join(f"has_function_privilege('{role}',p.oid,'EXECUTE')" for role in roles)}
+    )"""
+    for signature, roles in _GENERATED_REFERENCE_FUNCTIONS
+)
 COMPATIBLE_REVISIONS = (PREVIOUS_REVISION, EVALUATOR_REVISION, RUNTIME_REVISION, DIAGNOSTIC_REVISION,
                         PUBLICATION_REVISION, REVIEW_STATUS_REVISION, SUCCESSOR_REVISION, PLAN_REVIEW_REVISION,
                         PLAN_AUTHORIZATION_REVISION, PACKAGE_REVISION, NUMERIC_REVISION, FEATURE_REVISION,
-                        LOCAL_RUNTIME_REVISION, BASELINE_REVISION, ACTIVE_OWNER_REVISION, DISCOVERY_REVISION, REVISION)
+                        LOCAL_RUNTIME_REVISION, BASELINE_REVISION, ACTIVE_OWNER_REVISION, DISCOVERY_REVISION,
+                        SCHEMA_USAGE_REVISION, REVISION)
 MIGRATION_FUNCTIONS = (
     "ar.pending_python_evaluation_intents(uuid,uuid,integer)",
     "ar.python_approved_profiles_for_manifest(uuid,uuid,text)",
@@ -152,7 +170,7 @@ MIGRATION_FUNCTIONS = (
     "ar.shared_research_scopes(uuid,uuid)",
 )
 _SCHEMA_PROOFS = tuple("|".join("t" if i < installed else "f" for i in range(len(MIGRATION_FUNCTIONS)))
-                       for installed in (0, 2, 3, 4, 6, 7, 8, 10, 11, 15, 15, 15, 15, 15, 15, 16, 16))
+                       for installed in (0, 2, 3, 4, 6, 7, 8, 10, 11, 15, 15, 15, 15, 15, 15, 16, 16, 16))
 MARKER = ".local/recursion-primary.json"
 PRIVATE_DIRECTORY = ".local/dev-rehearsal-071-087"
 SELECTION = {"container": CONTAINER, "database": DATABASE}
@@ -271,9 +289,9 @@ def inspect_database(root):
              "(SELECT count(*) FROM ar.jobs WHERE last_error_code='historical_promotion_fence' "
              "AND status='cancelled' AND lease_owner IS NULL), "
              + ", ".join(f"to_regprocedure('{function}') IS NOT NULL" for function in MIGRATION_FUNCTIONS[:-1])
-             + f", ({_SHARED_RESEARCH_SCHEMA} AND (version_num <> '{REVISION}' OR {_DISCOVERY_USAGE}))"
+             + f", ({_SHARED_RESEARCH_SCHEMA} AND (version_num NOT IN ('{SCHEMA_USAGE_REVISION}', '{REVISION}') OR {_DISCOVERY_USAGE}))"
              + f", ({_NUMERIC_SCHEMA}), ({_FEATURE_SCHEMA}), ({_LOCAL_RUNTIME_SCHEMA}), ({_BASELINE_SCHEMA}), ({_ACTIVE_OWNER_SCHEMA}) "
-             "FROM migration_meta.alembic_version")
+             + f", ({_GENERATED_REFERENCE_SCHEMA}) FROM migration_meta.alembic_version")
     proof = _docker(root, "exec", "--user", "postgres", "-e",
                     "PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=4000", CONTAINER,
                     "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-U", "recursion_admin", "-d", DATABASE, "-c", query)
@@ -289,7 +307,8 @@ def _verified_primary_revision(proof):
             for introduced in (NUMERIC_REVISION, FEATURE_REVISION, LOCAL_RUNTIME_REVISION,
                                BASELINE_REVISION, ACTIVE_OWNER_REVISION)
         )
-        if proof == f"{version}|t|6|{expected}|{numeric}|{features}|{runtime}|{baseline}|{active_owner}":
+        generated = "t" if version == REVISION else "f"
+        if proof == f"{version}|t|6|{expected}|{numeric}|{features}|{runtime}|{baseline}|{active_owner}|{generated}":
             return version
     raise RuntimeError("Primary database migration, checkpoint archive, or historical job fence is missing.")
 
@@ -349,7 +368,7 @@ def migrate(root, *, rehearse=False):
     parts = []
     if current == PREVIOUS_REVISION:
         parts.append(render(current, EVALUATOR_REVISION))
-    if current not in (BASELINE_REVISION, ACTIVE_OWNER_REVISION, DISCOVERY_REVISION):
+    if current not in (BASELINE_REVISION, ACTIVE_OWNER_REVISION, DISCOVERY_REVISION, SCHEMA_USAGE_REVISION):
         parts.append("GRANT EXECUTE ON FUNCTION ar.resolve_runtime_catalog(uuid,uuid,text) TO recursion_migrator;")
         parts.append("SET LOCAL ROLE recursion_migrator;")
         parts.append(render(EVALUATOR_REVISION if current == PREVIOUS_REVISION else current, BASELINE_REVISION))
@@ -357,7 +376,14 @@ def migrate(root, *, rehearse=False):
         if current != LOCAL_RUNTIME_REVISION:
             parts.append(_LOCAL_RUNTIME_LEGACY_OWNER_BINDINGS)
     # Only the existing table owner can add the definers' narrow SELECT policies.
-    parts.append(render(current if current in (ACTIVE_OWNER_REVISION, DISCOVERY_REVISION) else BASELINE_REVISION, REVISION))
+    if current != SCHEMA_USAGE_REVISION:
+        parts.append(render(current if current in (ACTIVE_OWNER_REVISION, DISCOVERY_REVISION) else BASELINE_REVISION,
+                            SCHEMA_USAGE_REVISION))
+    # Existing baseline and package functions belong to the migration owner.
+    # Run the new definitions under that same restricted role.
+    parts.append("SET LOCAL ROLE recursion_migrator;")
+    parts.append(render(SCHEMA_USAGE_REVISION, REVISION))
+    parts.append("RESET ROLE;")
     ddl = "\n".join(parts)
     checks = " OR ".join(
         f"coalesce((SELECT p.proowner = 'recursion_migrator'::regrole FROM pg_proc p "
@@ -387,6 +413,7 @@ DO $check$ BEGIN
          IS DISTINCT FROM ARRAY['{REVISION}']::varchar[] OR ({checks}) OR NOT ({_NUMERIC_SCHEMA})
          OR NOT ({_FEATURE_SCHEMA}) OR NOT ({_LOCAL_RUNTIME_SCHEMA}) OR NOT ({_BASELINE_SCHEMA}) OR NOT ({_ACTIVE_OWNER_SCHEMA})
          OR NOT ({_SHARED_RESEARCH_SCHEMA}) OR ({_DISCOVERY_USAGE}) IS NOT TRUE
+         OR NOT ({_GENERATED_REFERENCE_SCHEMA})
          OR (SELECT count(*) FROM ar.jobs WHERE last_error_code='historical_promotion_fence'
                  AND status='cancelled' AND lease_owner IS NULL) <> 6 THEN
         RAISE EXCEPTION 'Python evaluator resolver migration did not verify';
