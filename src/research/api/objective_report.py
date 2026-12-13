@@ -237,7 +237,23 @@ def objective_summary(study, history):
         limits.append("Specialists reported conflicting findings or changes to the source evidence.")
         decision["unresolved_disagreements"] = pending
         decision["next_step"] = "Review conflicting findings against the original evidence. " + decision["next_step"]
-    if decision.get("assessment") == "model_self_check" and (missing or unchecked or undelivered or pending):
+    symbolic = []
+    from ..evaluation.symbolic_identity import verify_polynomial_identity
+
+    for audit in study.get("citation_audit", []):
+        receipt = audit.get("symbolic_identity")
+        if type(receipt) is not dict:
+            continue
+        checked = verify_polynomial_identity(receipt.get("left"), receipt.get("right"))
+        symbolic.append(checked if checked == receipt else {
+            "status": "unverified_receipt", "scope": "The stored symbolic receipt could not be reproduced."})
+    symbolic_pending = any(check["status"] != "verified_identity" for check in symbolic)
+    if symbolic:
+        decision["symbolic_checks"] = symbolic
+        limits.append("Symbolic checks establish only the submitted rational polynomial equalities, not a complete proof.")
+    if symbolic_pending:
+        decision["next_step"] += " Resolve failed or unsupported symbolic checks."
+    if decision.get("assessment") == "model_self_check" and (missing or unchecked or undelivered or pending or symbolic_pending):
         decision["status"] = "answer_needs_review"
     return {
         **decision,
