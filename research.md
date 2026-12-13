@@ -97,3 +97,9 @@ Home uses full-width navigation and a warm dotted illustration, with the objecti
 ### December 12 - Adaptive routing and bundled experiment approvals
 
 Version 2 preserves v1 replay and selects evidence within existing origin and context limits. Only matching, independently recomputable development accuracy comparisons can settle a narrow disagreement. Other claims remain open. The local approval guard recognizes saved registered bundled fixtures with the exact fingerprint, no blocked scope, and no custom workspace, paid calls, external retrieval or automatic restricted execution. The normal API retains membership, revision and digest checks.
+
+## 2026-12-12 · Objective preview and investigation depth
+
+Ordinary live investigations use a configurable model per role. Detailed opts into 96,000 estimated tokens and three follow-ups. The first-approval time forecast allows one concise retry per step at 60 seconds per attempt with a 600-second floor. Explicit caps take precedence. The separately priced benchmark pilot stays pinned. Neither higher limits nor this estimate protect against a system clock jump.
+
+A metered preview consumes a one-use approval before dispatch. Its receipt and output remain transient until plan review. A dispatch record alone cannot establish output validity, cost, or persistence. Changing a keyed input could discard a pending response. Lock inputs during dispatch, expose elapsed time and route users to outstanding questions. Avoid restarting the API during an active review because receipts depend on the running instance.

@@ -221,3 +221,24 @@ The routing suite passed 1,284 backend and 223 web tests. After the additional r
 - 959e307 `apps/web/src/screens/research/ResearchWorkPanels.test.tsx` `apps/web/src/screens/research/ResearchWorkPanels.tsx` `apps/web/src/screens/research/research.css` `src/research/api/objective_report.py` `src/research/evaluation/dataset_discovery.py` `src/research/knowledge/requirement_evidence.py` `src/research/orchestration/objective_research.py` `src/research/orchestration/resource_routing.py` `src/research/orchestration/study_memory.py` `src/research/persistence/research_runs.py` `tests/unit/test_dataset_discovery.py` `tests/unit/test_objective_report.py` `tests/unit/test_requirement_evidence.py` `tests/unit/test_resource_routing.py` `tests/unit/test_study_memory.py`
 
 - a23b13e `apps/web/src/api/client.contract.test.ts` `apps/web/src/api/client.ts` `src/research/api/primary_app.py` `src/research/development/primary_profile.py` `tests/unit/test_regular_workflow_routes.py`
+
+## 2026-12-12 · Objective preview and investigation depth
+
+| Requirement | Implementation | Evidence | Remaining issue | Result |
+|---|---|---|---|---|
+| Dataset and evaluator isolation | Check ranking inputs before registration and revise against development feedback | Offline coverage | End-to-end independent evaluation pending | Partial |
+| Model configuration and activity | Role environment and resource-aware status schema | Synthetic routes and live GET 200 after earlier 500 | Parcel trial expired after planner and two unsettled calls | Partial |
+| Preview | Match exact source spans and show progress and next action | Two earlier greenhouse previews rejected. No saved driving intake found. Timer and focus tested with mocked response | Cannot recover a discarded unsaved reply. New grounding behavior awaits live reload | Partial |
+| Budget | Separate ordinary and experimental limits | Deadline and preset tests passed | No new paid trial. Running API retains old deadline until reload | Offline pass |
+
+Working tree verification including existing local edits passed 1,298 backend tests, 228 web tests and the production web build. No push. M1 and M2 live gates open, M3 partial.
+
+Files by local commit
+
+- 20698ef `src/research/evaluation/development_inputs.py` `tests/unit/test_numeric_dataset_registration.py` `tests/unit/test_numeric_import_handoff.py`
+- 3720464 `apps/web/src/screens/research/AgentBrief.tsx` `apps/web/src/screens/research/ObjectiveRunViews.tsx` `apps/web/src/screens/research/ResearchWorkPanels.test.tsx` `apps/web/src/screens/research/ResearchWorkPanels.tsx` `src/research/api/objective_report.py` `src/research/knowledge/requirement_evidence.py` `src/research/orchestration/objective_completeness.py` `src/research/orchestration/objective_research.py` `src/research/orchestration/resource_routing.py` `src/research/persistence/research_runs.py` `tests/unit/test_objective_completeness.py` `tests/unit/test_objective_report.py`
+- 0e0bb39 `apps/web/src/lib/research.ts` `docs/api/openapi.json` `src/research/kernel/research_contracts.py` `tests/unit/test_resource_routing.py`
+- 2d998d3 `.env.example` `apps/web/src/screens/Home.tsx` `src/research/api/app.py` `src/research/api/primary_app.py` `src/research/development/model_environment.py` `src/research/development/primary_runtime.py` `src/research/orchestration/objective_plan.py` `tests/unit/test_model_environment.py` `tests/unit/test_objective_preview_api.py`
+- 23e91a2 `apps/web/src/api/client.ts` `apps/web/src/screens/research/ObjectivePreview.tsx` `apps/web/src/screens/research/ResearchScreen.test.tsx` `apps/web/src/screens/research/ResearchScreen.tsx`
+- a851378 `apps/web/src/screens/research/ResearchWorkspace.test.tsx` `apps/web/src/screens/research/ResearchWorkspace.tsx` `src/research/persistence/research_runs.py` `tests/unit/test_live_study_limits.py`
+- Tracking files planning.md, research.md and progress.md

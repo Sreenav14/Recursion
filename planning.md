@@ -54,3 +54,7 @@ M1 and M2 live acceptance remain open. M3 now includes scoped study memory and a
 ### December 12 - Adaptive routing and bundled experiment approvals
 
 M3 now routes reviewed needs within admitted assignments and separates missing from undelivered evidence. Still open are M1 and M2 live gates, metered multi-agent verification, live dataset registration, and general conflict adjudication.
+
+## 2026-12-12 · Objective preview and investigation depth
+
+M1 and M2 live gates remain open. M3 is partial. Keep approval scoped to the saved project and route. Validate an uninterrupted study, reconcile unresolved operations before any replay, and confirm independent evaluation with a real accepted result. Keep explicit time limits, spending and experiment permissions intact.
