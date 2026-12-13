@@ -54,7 +54,7 @@ class ConfiguredTabularDataset(ConfiguredDevelopmentBundle):
     def fetch_bundle(self):
         from hashlib import sha256
         from ..knowledge.public_references import fetch_public_tabular_source
-        from .development_inputs import _json, _tabular_upload, prepare_development_inputs
+        from .development_inputs import _json, _tabular_upload, detect_tabular_encoding, prepare_development_inputs
 
         raw = fetch_public_tabular_source(self.SOURCE, _allowed_hosts(), expected_sha256=self.digest)
         # Normalize the exact downloaded bytes using the same private
@@ -64,8 +64,11 @@ class ConfiguredTabularDataset(ConfiguredDevelopmentBundle):
         source = {"origin": "public_web", "reference": self.SOURCE,
                   "license": self.license, "source_sha256": self.digest}
         text = raw.decode("utf-8")
-        encoding = ({"csv": text, "delimiter": self.delimiter} if self.format == "csv"
-                    else {"records": text, "format": self.format})
+        if self.format == "auto":
+            encoding = detect_tabular_encoding(text, (*self.feature_columns, self.target_column, self.partition_column))
+        else:
+            encoding = ({"csv": text, "delimiter": self.delimiter} if self.format == "csv"
+                        else {"records": text, "format": self.format})
         data = _tabular_upload({"source": source | {"origin": "upload"}, "tabular": {
             **encoding, "feature_columns": list(self.feature_columns), "target_column": self.target_column,
             "partition_column": self.partition_column}})
@@ -118,7 +121,7 @@ def configured_sources():
                 return ()
             encoding = table.get("format", "csv")
             delimiter = table.get("delimiter", "")
-            if (encoding not in ("csv", "json", "ndjson")
+            if (encoding not in ("csv", "json", "ndjson", "auto")
                     or (encoding == "csv" and delimiter not in (",", "\t", ";", " "))
                     or (encoding != "csv" and "delimiter" in table)):
                 return ()
