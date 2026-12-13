@@ -283,6 +283,60 @@ class ObjectiveResearchTests(unittest.TestCase):
         self.assertEqual(receipt["collected_public_sources"], [public_source])
         self.assertEqual(receipt["public_lookup"], "attempted")
 
+    def test_reviewed_investigation_follows_material_questions_not_missing_quotes(self):
+        from research.orchestration.objective_research import InvestigationMethod
+
+        for needs, unresolved, expected_specialists in (
+            ([], False, 1),
+            ([], True, 2),
+            ([{"kind": "literature", "resource": "Published proof", "purpose": "Check proof",
+               "required": True}], False, 1),
+        ):
+            with self.subTest(needs=needs, unresolved=unresolved):
+                plan = {"objective": "Explain the proof of a theorem without experiments.",
+                        "objective_understanding": {"interpretation": {
+                            "intent": "Explain a theorem", "problem": "Deductive reasoning",
+                            "expected_outcomes": ["Understand the proof"], "deliverables": ["Proof"],
+                            "declared_constraints": [], "explicit_constraint_quotes": [],
+                            "inferred_constraints": [], "assumptions": [], "unspecified_information": [],
+                            "success_criteria": ["Prove the result"], "clarifying_questions": [], "needs": needs}}}
+                calls = []
+                def call(route, operation, request):
+                    payload = json.loads(request.structured_input)
+                    calls.append((operation, payload))
+                    if operation == "plan":
+                        return InvestigationMethod.model_validate({
+                            "title": "Proof", "interpretation": "Deduce the result",
+                            "methodology": "Logical derivation", "questions": ["Why does it hold?"],
+                            "success_criteria": ["Prove the result"],
+                            "specialists": [{"role": "Proof reviewer", "question": "Derive it", "profile": "research"}]})
+                    if operation == "synthesis":
+                        return {"answer": "The proof requires the stated premises.",
+                                "reasoning": ["Check each deductive step."], "limitations": [],
+                                "criterion_verdicts": [{"criterion_index": 0, "verdict": "uncertain",
+                                                       "reason": "The derivation needs review."}]}
+                    first = len(calls) == 2
+                    finding = {"approaches": [{"title": "Derivation", "hypothesis": "The result follows from induction.",
+                                              "proposed_test": "Check the inductive step.", "claims": []}],
+                               "open_questions": ["Is the induction step valid?"] if unresolved and first else []}
+                    if unresolved and first:
+                        finding["followup"] = {"role": "Logic reviewer", "question": "Check the induction step.",
+                                               "profile": "research"}
+                    return SpecialistResult.model_validate(finding)
+                receipt = conduct_objective_study(plan_id=uuid4(), plan=plan, call=call,
+                    runtime=SimpleNamespace(plan_route_id="planner", model_profiles={"research": "research"},
+                                            specialist_route_by_logical_model={"research": "specialist"}),
+                    gather=lambda *_: [], alive=lambda: True,
+                    budget=SimpleNamespace(max_calls=5, max_iterations=2))
+                self.assertEqual(len(receipt["specialists"]), expected_specialists)
+                self.assertEqual(len(calls), expected_specialists + 2)
+                self.assertEqual(receipt["synthesis"]["assessment"], "model_self_check")
+                if needs:
+                    self.assertEqual(receipt["research_status"], "partial")
+                    self.assertTrue(receipt["resource_gaps"])
+                if unresolved:
+                    self.assertIn("material outstanding", receipt["iteration_history"][0]["reason"])
+
     def test_shorter_retry_can_recover_or_skip_without_losing_another_specialist(self):
         runtime = SimpleNamespace(plan_route_id="planner", model_profiles={"research": "research"},
                                   specialist_route_by_logical_model={"research": "specialist"})
