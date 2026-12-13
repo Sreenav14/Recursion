@@ -688,6 +688,12 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
   const downloadObjective = useMutation({
     mutationFn: async () => saveVerifiedDownload(await client.downloadObjectiveReport(scope, plan.id), "objective-research.json"),
   });
+  const publishReference = useMutation({
+    mutationFn: (version: string) => revisionAction.run(
+      ["reference-workspace", scope.workspaceId, scope.projectId, plan.id, version].join(":"),
+      key => client.publishReferenceWorkspace(scope, plan.id, version, key)),
+    onSuccess: () => { void cache.invalidateQueries({ queryKey: ["artifacts"] }); },
+  });
   const downloadSandboxArtifact = useMutation({
     mutationFn: async (attemptId: string) => saveVerifiedDownload(
       await client.downloadSandboxArtifact(scope, plan.id, attemptId), "sandbox-fixture.bin"),
@@ -1381,6 +1387,30 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           {downloadPatch.error && <ProblemNotice error={downloadPatch.error} />}
           {downloadComputation.error && <ProblemNotice error={downloadComputation.error} />}
         </section>}
+        {(canControl ?? canApprove) && !archived && currentRun?.control_state !== "cancelled" &&
+          currentRun?.investigation.status === "succeeded" && records(study?.experimental_workspaces).some(version =>
+            /^[a-f0-9]{64}$/.test(text(version.version_sha256) ?? "") &&
+            text(version.entrypoint)?.endsWith(".py") &&
+            records(version.files).every(file => file.kind === "test" ||
+              (file.kind === "source" && text(file.path)?.endsWith(".py")))) &&
+          <section className="studio-panel studio-content grid gap-3" aria-label="Generated reference proposals">
+            <h2 className="studio-heading">Reusable reference implementations</h2>
+            <p className="text-sm text-muted">Save a generated Python workspace as a reference proposal for a subsequent plan.
+              Publication is not execution or evaluator approval. Select a compatible reference in the next plan and request independent review.</p>
+            {records(study?.experimental_workspaces).map(version => {
+              const digest = text(version.version_sha256);
+              if (!digest || !/^[a-f0-9]{64}$/.test(digest) || !text(version.entrypoint)?.endsWith(".py") ||
+                  !records(version.files).every(file => file.kind === "test" ||
+                    (file.kind === "source" && text(file.path)?.endsWith(".py")))) return null;
+              return <div key={digest} className="flex flex-wrap items-center justify-between gap-2">
+                <span>{text(version.title) ?? "Generated Python workspace"} · <code>{digest.slice(0, 12)}</code></span>
+                <Button disabled={publishReference.isPending} onClick={() => publishReference.mutate(digest)}>Save as reference proposal</Button>
+              </div>;
+            })}
+            {publishReference.data && <p role="status" className="text-sm text-positive">
+              Reference proposal saved. It remains subject to independent review.</p>}
+            {publishReference.error && <ProblemNotice error={publishReference.error} />}
+          </section>}
         {objectiveReview
           ? <ResearchOutputs key={recordId ?? "versions"} study={study} run={currentRun}
               recordId={recordId} path={planPath} reportAvailable={Boolean(studyReport)} />
