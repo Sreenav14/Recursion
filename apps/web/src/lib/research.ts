@@ -207,6 +207,7 @@ export interface ResearchPlan extends ResearchIntakeInput {
     blockers: string[];
   } | null;
   restricted_contract?: RegisteredRestrictedContract | null;
+  inferred_python_draft?: boolean;
   python_plan_review_required?: boolean;
   id: string;
   revision: number;
