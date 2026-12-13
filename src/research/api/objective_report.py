@@ -86,7 +86,41 @@ def _decision(study, history):
     iterations = (history or {}).get("iterations", [])
     if iterations:
         # Keep failed or pending revisions visible even after an earlier gain.
-        return _latest_result(max(iterations, key=lambda row: row["iteration"]))
+        # Preserve the best recorded gain among like-for-like rounds, rather
+        # than replacing it with the status of an unmeasured revision.
+        latest = max(iterations, key=lambda row: row["iteration"])
+        decision = _latest_result(latest)
+        comparable = []
+        baseline_version = latest.get("baseline_version_sha256")
+        if _digest(baseline_version):
+            for row in iterations:
+                if row.get("baseline_version_sha256") != baseline_version or row.get("status") != "completed":
+                    continue
+                outcome = _latest_result(row)
+                if "comparison" not in outcome:
+                    continue
+                comparison = outcome["comparison"]
+                signature = (comparison["metric"], comparison.get("k"), comparison["samples"],
+                             comparison["direction"], comparison["baseline"])
+                comparable.append((signature, outcome))
+        # No common cohort identity is exported here. Restrict the summary to
+        # matching recorded comparator versions and scoring shapes, and never
+        # claim this ranking constitutes a new independent evaluation.
+        if comparable and len({signature for signature, _ in comparable}) == 1:
+            best = max((outcome for _, outcome in comparable),
+                       key=lambda outcome: (outcome["comparison"]["absolute_improvement"], -outcome["iteration"]))
+            if best["status"] == "improved":
+                decision["retained_development_result"] = {
+                    "iteration": best["iteration"], "candidate_version_sha256": best["candidate_version_sha256"],
+                    "comparison": best["comparison"], "baseline_version_sha256": baseline_version,
+                    "assessment": "recorded_development_comparison",
+                }
+                if best["iteration"] != latest["iteration"]:
+                    decision["limitations"] = [*decision.get("limitations", []),
+                        "An earlier independently scored candidate improved under the recorded development comparison. "
+                        "The latest attempt does not replace that evidence; holdout performance is unverified."]
+                    decision["next_step"] += " Review the retained development candidate before adoption."
+        return decision
     selection = study.get("experiment_selection") or {}
     if selection.get("status") == "confirmed_decision_improvement":
         candidate = selection.get("candidate_sha256")
