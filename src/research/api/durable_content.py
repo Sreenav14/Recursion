@@ -219,7 +219,7 @@ class PostgresContentCatalog:
             cursor.execute("""
                 SELECT b.id, b.dataset_id, b.name FROM ar.benchmark_imports b
                 JOIN ar.dataset_versions v ON (v.workspace_id,v.project_id,v.dataset_id) =
-                    (b.workspace_id,b.project_id,b.dataset_id)
+                    (b.workspace_id,b.project_id,b.dataset_id) AND v.id=b.id
                 JOIN ar.projects p ON (p.workspace_id,p.id) = (b.workspace_id,b.project_id)
                 WHERE (b.workspace_id,b.project_id) = (%s,%s) AND p.status='active'
                     AND b.status='ready' AND lower(b.name)=ANY(%s)
@@ -238,6 +238,9 @@ class PostgresContentCatalog:
     def discover_development_inputs(self, scope, who, key, name, source, fetch):
         from ..evaluation.dataset_discovery import registered_source
         adapter = registered_source(source)
+        if adapter is None:
+            raise Problem(422, "DATASET_SOURCE_UNSUPPORTED", "Dataset unavailable",
+                          "No compatible registered source is available.")
         digest = fingerprint(["discover-v1", source] if not adapter.REVISION else [adapter.REVISION, source])
 
         def reusable(cursor):
@@ -253,7 +256,7 @@ class PostgresContentCatalog:
                     AND (%s OR b.created_at >= now() - interval '24 hours')
                     AND EXISTS (SELECT FROM ar.dataset_versions v
                       WHERE (v.workspace_id,v.project_id,v.dataset_id)=(b.workspace_id,b.project_id,b.dataset_id)
-                        AND v.status='frozen' AND v.corpus_version_id IS NULL)))
+                        AND v.id=b.id AND v.status='frozen' AND v.corpus_version_id IS NULL)))
                 ORDER BY (b.status='ready') DESC, b.created_at DESC, b.id LIMIT 1
             """, (*self._scope(scope), digest, adapter.REVISION is not None))
             return row[0] if (row := cursor.fetchone()) else None
