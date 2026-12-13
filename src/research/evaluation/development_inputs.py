@@ -3,6 +3,8 @@
 It carries already separated inputs. Method-specific preparation happens
 before this boundary; the independent evaluator owns target/metric validity.
 """
+import csv
+import io
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
@@ -83,6 +85,68 @@ def _validate_ranking_features(features, cases):
             raise ValueError("Ranking features must match the case order and candidate IDs without targets.")
 
 
+def _tabular_upload(data):
+    """Normalize an explicitly partitioned numerical table into the existing envelope.
+
+    No target or partition is inferred, no rows are silently sampled, and the
+    original CSV bytes never enter the candidate feature channel.
+    """
+    from .scalar_reference_proposal import scalar_reference_feature_schema
+
+    if set(data) != {"source", "tabular"}:
+        raise ValueError("Provide a source declaration and one tabular specification.")
+    source, table = data["source"], data["tabular"]
+    if (type(source) is not dict or source.get("origin") != "upload"
+            or type(table) is not dict
+            or set(table) != {"csv", "delimiter", "feature_columns", "target_column", "partition_column"}):
+        raise ValueError("Tabular preparation requires a declared upload and explicit columns.")
+    raw, delimiter = table["csv"], table["delimiter"]
+    features, target, partition = table["feature_columns"], table["target_column"], table["partition_column"]
+    if (type(raw) is not str or not raw or "\x00" in raw
+            or len(raw.encode("utf-8")) > MAX_BUNDLE_BYTES
+            or sha256(raw.encode("utf-8")).hexdigest() != source.get("source_sha256")
+            or type(delimiter) is not str or delimiter not in (",", "\t", ";", " ")
+            or type(features) is not list or not features
+            or not all(type(name) is str and name.strip() for name in [*features, target, partition])
+            or len(set([*features, target, partition])) != len(features) + 2):
+        raise ValueError("The exact table checksum, delimiter and distinct numerical columns are required.")
+    training, development, cases = [], [], []
+    try:
+        reader = csv.reader(io.StringIO(raw, newline=""), delimiter=delimiter, strict=True)
+        header = next(reader, None)
+        if (not header or len(set(header)) != len(header) or any(not name.strip() for name in header)
+                or not set([*features, target, partition]) <= set(header)):
+            raise ValueError("The declared columns must match a unique CSV header.")
+        indices = [header.index(name) for name in features]
+        target_index, partition_index = header.index(target), header.index(partition)
+        for ordinal, row in enumerate(reader):
+            if len(row) != len(header):
+                raise ValueError("Every table row must match the header width.")
+            group = row[partition_index]
+            if group not in ("training", "development"):
+                raise ValueError("Every row needs an explicit training or development partition.")
+            values = [float(row[index]) for index in indices]
+            label = float(row[target_index])
+            if not all(_number(value) for value in [*values, label]):
+                raise ValueError("Tabular values must be finite and within evaluator bounds.")
+            sample = {"sample_id": f"row-{ordinal}", "features": values}
+            if group == "training":
+                training.append(sample | {"target": label})
+                if len(training) > MAX_DEVELOPMENT_CASES:
+                    raise ValueError("Training partition exceeds the supported limit.")
+            else:
+                development.append(sample)
+                cases.append({"sample_id": sample["sample_id"], "target": label})
+                if len(development) > MAX_DEVELOPMENT_CASES:
+                    raise ValueError("Development partition exceeds the supported limit.")
+    except (csv.Error, OverflowError, ValueError):
+        raise ValueError("Invalid or unsupported numerical table.") from None
+    return {"source": source,
+            "feature_schema": scalar_reference_feature_schema(fingerprint(training)),
+            "features": {"training": training, "development": development},
+            "development_cases": cases}
+
+
 def prepare_development_inputs(content, *, source_sha256):
     """Validate transport, source declaration and distinct candidate/evaluator inputs."""
     if (type(content) is not bytes or not 1 <= len(content) <= MAX_BUNDLE_BYTES
@@ -92,6 +156,8 @@ def prepare_development_inputs(content, *, source_sha256):
         data = _strict_json(content.decode("utf-8"))
     except (UnicodeError, ValueError) as error:
         raise ValueError("Invalid UTF-8 dataset bundle.") from error
+    if type(data) is dict and "tabular" in data:
+        data = _tabular_upload(data)
     fields = {"source", "feature_schema", "features", "development_cases"}
     if type(data) is not dict or not fields <= data.keys() <= fields | {"feature_media_type"}:
         raise ValueError("Provide source, feature_schema, features and development_cases.")
