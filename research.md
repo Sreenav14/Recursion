@@ -139,3 +139,7 @@ A repeated approval can conflict on mode, budget, public read or storage permiss
 ## 2026-12-12 · Synthetic retrieval development data
 
 Use the existing ranking envelope for changing records. Confirmations update facts, decisions and constraints. Repeated and contradictory proposals are distractors. The normalized instructions seed reproducible sessions. The scenarios support development retrieval checks only. Compression quality, resource use and representative independent evaluation require additional measurement.
+
+## 2026-12-12 · Evaluation design proposal
+
+The three requested fields support proposing Recall@3 for this study. Verify retained values after compression separately. Compare token cost under quality constraints. Profile time and peak memory on equivalent isolated runs. Review the development set for a trivial latest-confirmed lookup and keep confirmation sessions independent.

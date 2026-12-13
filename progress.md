@@ -278,3 +278,7 @@ Testing_1 live shared-memory plan e3c9c52e-232b-5f3a-a56d-6e15e90103eb had one r
 ## 2026-12-12 · Synthetic retrieval development data
 
 The updated API in a separate process generated a retrieval bundle for sjjj plan 89e1484e-468a-5d4b-af93-912c545810cb. Live importer froze c7a9806a-0913-4479-b9ae-a1d1f943c9e3. Both content hashes matched replay, with 36 queries over six sessions. The serving API attached it to revision ec60eb83-475e-5e77-bb78-64e85428657f. Review now waits for confirm_independent_scoring_rule. No start consent transferred. 25 focused checks passed. Serving API reload pending.
+
+## 2026-12-12 · Read-only planning check
+
+Revision 2 now reports automatic start authorized, scoring rule pending, review profile absent, Python capability false and zero runs. The objective ends mid-word at 1,000 characters. Recorded the implementation sequence and live acceptance criteria in [the experiment readiness plan](docs/architecture/Research_Experiment_Readiness_Plan.md).

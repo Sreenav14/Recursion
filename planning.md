@@ -94,3 +94,7 @@ Preserve immutable execution permissions. On MODEL_EXECUTION_CHANGED refresh onl
 ## 2026-12-12 · Synthetic retrieval development data
 
 For explicit simulated history requests, derive retrieval scenarios from the objective and clarification answers even when the reviewed needs list is empty. Retain scoped imports and separate review on revision. M1 and M2 live gates remain open, M3 partial.
+
+## 2026-12-12 · Experiment readiness roadmap
+
+Follow the [experiment readiness plan](docs/architecture/Research_Experiment_Readiness_Plan.md) for parallel work on scoring, data and baselines, project runtime and the review UI. Integrate through independent review and a durable launch. M1 and M2 require live acceptance evidence. M3 remains partial.
