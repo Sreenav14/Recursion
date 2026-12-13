@@ -16,9 +16,10 @@ from research.agents.contracts import (
     AgentSpec, BaselineEvidence, ResearchPlan, ResearchScope, SpecialistFinding, TaskSpec,
 )
 from research.intelligence.gateway import (
-    CardRegistry, GatewayRequest, ModelGateway, ModelRoute, PolicyDeniedError,
+    CardRegistry, GatewayRequest, ModelGateway, ModelRoute, PLAN_MAX_OUTPUT_TOKENS, PolicyDeniedError,
     PricingError, ProviderDispatchError, OperationMismatchError, OperationUncertainError, QuotaExhausted,
-    QuotaStore, QuotaWindows, RouteIneligibleError, RouteRegistry, UnknownQuotaLimit,
+    QuotaStore, QuotaWindows, RouteIneligibleError, RouteRegistry, STRUCTURED_SPECIALIST_MAX_OUTPUT_TOKENS,
+    UnknownQuotaLimit,
 )
 from research.intelligence.pricing import RateCard, RouteRate, quote as price_quote
 from research.intelligence.langchain import FakeResearchModels, as_gateway
@@ -446,6 +447,37 @@ class InvocationTests(unittest.TestCase):
         with self.assertRaises(PricingError):
             gateway.invoke(route.route_id, PLAN, scope=SCOPE, operation_key="op-1")
         self.assertEqual(adapter.calls, 0)  # contradiction refused before dispatch
+
+    def test_interpretation_allowance_allows_uncapped_only_for_objective_interpretation(self):
+        from research.kernel.research_contracts import ObjectiveInterpretation
+        from research.orchestration.objective_research import ObjectiveProposal, SpecialistResult
+
+        uncapped = GatewayRequest(kind="plan", structured_input='{"objective":"Check"}',
+                                  structured_contract=ObjectiveInterpretation, max_output_tokens=None)
+        self.assertEqual(uncapped.output_allowance, 0)
+        bounded = GatewayRequest(kind="plan", structured_input='{"objective":"Check"}',
+                                 structured_contract=ObjectiveInterpretation, max_output_tokens=4096)
+        self.assertEqual(bounded.output_allowance, 4096)
+        with self.assertRaises(ValueError):
+            GatewayRequest(kind="plan", structured_input='{"objective":"Check"}',
+                           structured_contract=ObjectiveInterpretation, max_output_tokens=0)
+        with self.assertRaises(ValueError):
+            GatewayRequest(kind="plan", objective="Improve retrieval", baseline=BASELINE,
+                           max_output_tokens=PLAN_MAX_OUTPUT_TOKENS + 1)
+        with self.assertRaises(ValueError):
+            GatewayRequest(kind="plan", structured_input='{"objective":"Check"}',
+                           structured_contract=ObjectiveProposal, max_output_tokens=None)
+        with self.assertRaises(ValueError):
+            GatewayRequest(kind="plan", structured_input='{"objective":"Check"}',
+                           structured_contract=ObjectiveProposal,
+                           max_output_tokens=PLAN_MAX_OUTPUT_TOKENS + 1)
+        with self.assertRaises(ValueError):
+            GatewayRequest(kind="specialist", structured_input='{"objective":"Check"}',
+                           structured_contract=SpecialistResult, max_output_tokens=None)
+        with self.assertRaises(ValueError):
+            GatewayRequest(kind="specialist", structured_input='{"objective":"Check"}',
+                           structured_contract=SpecialistResult,
+                           max_output_tokens=STRUCTURED_SPECIALIST_MAX_OUTPUT_TOKENS + 1)
 
 
 class LangChainWiringTests(unittest.TestCase):

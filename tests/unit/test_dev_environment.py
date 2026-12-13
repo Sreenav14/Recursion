@@ -153,6 +153,11 @@ class RuntimeSettingsTests(unittest.TestCase):
             self.assertNotIn(forbidden, web_env)
 
         api_env = build_api_process_environment(settings, env)
+        self.assertNotIn("RECURSION_OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS", api_env)
+        forwarded_api_env = build_api_process_environment(
+            settings, env | {"RECURSION_OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS": "3072"}
+        )
+        self.assertEqual(forwarded_api_env["RECURSION_OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS"], "3072")
         for admin_key in (
             "RECURSION_POSTGRES_PASSWORD",
             "RECURSION_MIGRATION_PASSWORD",

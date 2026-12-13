@@ -358,13 +358,12 @@ class LiteLLMResearchModels:
         return record
 
     def _complete(self, kind: str, messages: list[dict[str, str]], contract,
-                  max_tokens: int) -> ModelResult:
+                  max_tokens: int | None) -> ModelResult:
         completion = self._completion()
         messages = output_messages(messages, contract, self.config.structured_output)
         kwargs: dict[str, object] = {
             "model": self.config.model,
             "messages": messages,
-            "max_tokens": max_tokens,
             "timeout": self.config.timeout_seconds,
             "num_retries": 0,
             "fallbacks": [],
@@ -372,6 +371,8 @@ class LiteLLMResearchModels:
             "no-log": True,
             "drop_params": False,
         }
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
         if self.config.temperature is not None:
             kwargs["temperature"] = self.config.temperature
         if self.config.structured_output == "schema":
@@ -445,7 +446,7 @@ class LiteLLMResearchModels:
     # --- the adapter seam ---------------------------------------------------
 
     def structured_with_usage(self, request) -> ModelResult:
-        return self._complete(request.kind, request.messages(), request.structured_contract, request.output_allowance)
+        return self._complete(request.kind, request.messages(), request.structured_contract, request.max_output_tokens)
 
     def transport_identity(self):
         from ..kernel import fingerprint

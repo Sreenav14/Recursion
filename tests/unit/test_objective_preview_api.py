@@ -52,6 +52,41 @@ class ObjectivePreviewAPI(TestCase):
         self.addCleanup(client.close)
         return client
 
+    def test_preview_separates_truncation_from_invalid_output_without_exposing_raw_content(self):
+        self.body.update(objective="So I have to create a movie recomendation algorithm which should be more powerful than netflix, you can try something like two tower algorithm", constraints=[], python_evaluation_draft=True,
+                         require_experiment=True)
+        for finish, content, expected in (("length", "private", "OUTPUT_TRUNCATED"),
+                                          ("stop", "private", "INVALID_JSON"),
+                                          ("stop", '{"private":true}', "INVALID_STRUCTURE")):
+            def respond(**kwargs):
+                answer = self.complete(**kwargs)
+                answer.choices[0].finish_reason = finish
+                answer.choices[0].message.content = content
+                return answer
+            client = self.client_for(build(respond))
+            with self.assertLogs(level="WARNING") as logs:
+                result = client.post(self.path, json=self.body, headers=self.headers)
+            self.assertEqual(result.json()["code"], "OBJECTIVE_PREVIEW_" + expected)
+            self.assertIn(result.json()["request_id"], " ".join(logs.output))
+            self.assertNotIn("private", result.text + " ".join(logs.output))
+        self.assertEqual(len(self.transport_input), 3)
+        self.catalog.research_runs.approve.assert_not_called()
+
+    def test_planner_can_name_missing_comparison_in_question_without_duplicate_list_entry(self):
+        from research.kernel.research_contracts import ObjectiveInterpretationView
+        self.body.update(objective="So I have to create a movie recomendation algorithm which should be more powerful than netflix, you can try something like two tower algorithm", constraints=[], python_evaluation_draft=True,
+                         require_experiment=True)
+        question = dict(question="Which baseline should we measure against?",
+                        missing_information="Available recommendation baseline",
+                        why_required="A direct comparison requires a measurable baseline.")
+        self.answer.update(explicit_constraint_quotes=[], clarifying_questions=[question])
+        response = self.client_for(build(self.complete)).post(self.path, json=self.body, headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["unspecified_information"], [question["missing_information"]])
+        self.assertEqual(len(self.transport_input), 1)
+        with self.assertRaises(ValueError):
+            ObjectiveInterpretationView.model_validate(self.answer | {"declared_constraints": []})
+
     def test_preview_returns_typed_result_without_persisting_or_approving_a_plan(self):
         client = self.client_for(build(self.complete))
         result = client.post(self.path, json=self.body, headers=self.headers)
@@ -258,13 +293,17 @@ class ObjectivePreviewAPI(TestCase):
             directory = Path(folder) / ".local" / "qa"
             directory.mkdir(parents=True)
             client = new_client(directory)
-            self.assertTrue(client.get(capabilities, headers=self.headers).json()["objective_preview_available"])
+            cap = client.get(capabilities, headers=self.headers).json()
+            self.assertTrue(cap["objective_preview_available"])
+            self.assertIsNone(cap["objective_preview_max_output_tokens"])
             denied = client.post(self.path, json=self.body, headers=self.headers)
             self.assertEqual(denied.json()["code"], "OBJECTIVE_PREVIEW_CONSENT_REQUIRED")
             with self.subTest(role="developer"):
                 self.catalog.research.objective_preview_actor.side_effect = Problem(
                     403, "OBJECTIVE_PREVIEW_OWNER_REQUIRED", "Forbidden", "Owner consent is required.")
-                self.assertFalse(client.get(capabilities, headers=self.headers).json()["objective_preview_available"])
+                dev_cap = client.get(capabilities, headers=self.headers).json()
+                self.assertFalse(dev_cap["objective_preview_available"])
+                self.assertIsNone(dev_cap["objective_preview_max_output_tokens"])
                 self.assertEqual(client.post(self.path, json=approved, headers=self.headers).status_code, 403)
                 self.catalog.research.objective_preview_actor.side_effect = None
             self.assertEqual(list(directory.iterdir()), [])
@@ -380,7 +419,7 @@ class ObjectivePreviewAPI(TestCase):
             cases = response.json()["cases"]
             self.assertEqual([item["objective"] for item in cases], objectives)
             self.assertEqual([item["status"] for item in cases], ["completed", "truncated"] + ["completed"] * 4)
-            self.assertTrue(all(call["max_tokens"] == 2000 and call["num_retries"] == 0 for call in calls))
+            self.assertTrue(all("max_tokens" not in call and call["num_retries"] == 0 for call in calls))
             self.assertTrue(all(item["dispatch_admitted"] for item in cases))
             self.assertTrue(all(item["usage"][0]["token_source"] == "provider" for item in cases))
             self.assertEqual(client.post(endpoint, headers=self.headers).status_code, 409)
@@ -417,3 +456,97 @@ class ObjectivePreviewAPI(TestCase):
                                                    "why_required": "The target is unknown."}])
         result = client.post(self.path, json=self.body, headers=self.headers | {"Idempotency-Key": "round-two"})
         self.assertEqual(result.json()["code"], "OBJECTIVE_PREVIEW_INVALID")
+
+    def test_gateway_errors_map_to_specific_preview_codes_without_leaking_details(self):
+        from datetime import datetime, timedelta, timezone
+        from research.intelligence.gateway_errors import (
+            OperationMismatchError, OperationUncertainError, PolicyDeniedError, ProviderDispatchError,
+            ProviderRateLimit, QuotaExhausted, RejectedModelResponse, RouteIneligibleError, UnknownQuotaLimit,
+        )
+        from research.intelligence.litellm_adapter import LiteLLMConfigurationError, LiteLLMRequestError
+
+        def provider_error(exc):
+            err = ProviderDispatchError("secret provider detail")
+            err.__cause__ = exc
+            return err
+
+        cases = [
+            (ProviderRateLimit("secret 429"), 429, "OBJECTIVE_PREVIEW_RATE_LIMITED"),
+            (QuotaExhausted("secret quota", scope_key="openai", dimension="requests",
+                            next_eligible_at=datetime.now(timezone.utc) + timedelta(minutes=1)),
+             429, "OBJECTIVE_PREVIEW_RATE_LIMITED"),
+            (OperationMismatchError("secret mismatch"), 409, "OBJECTIVE_PREVIEW_REQUEST_CHANGED"),
+            (PolicyDeniedError("secret policy"), 403, "OBJECTIVE_PREVIEW_DENIED"),
+            (RouteIneligibleError("secret route"), 503, "OBJECTIVE_PREVIEW_ROUTE_UNAVAILABLE"),
+            (provider_error(LiteLLMConfigurationError("secret key sk-123")), 503, "OBJECTIVE_PREVIEW_ROUTE_UNAVAILABLE"),
+            (RejectedModelResponse("output_truncated"), 502, "OBJECTIVE_PREVIEW_OUTPUT_TRUNCATED"),
+            (provider_error(LiteLLMRequestError("secret truncated", reason="output_truncated")),
+             502, "OBJECTIVE_PREVIEW_OUTPUT_TRUNCATED"),
+            (provider_error(LiteLLMRequestError("secret json", reason="invalid_json")), 502, "OBJECTIVE_PREVIEW_INVALID_JSON"),
+            (provider_error(LiteLLMRequestError("secret schema", reason="invalid_structure")), 502, "OBJECTIVE_PREVIEW_INVALID_STRUCTURE"),
+            (provider_error(LiteLLMRequestError("secret empty", reason="empty_output")), 502, "OBJECTIVE_PREVIEW_EMPTY_OUTPUT"),
+            (provider_error(LiteLLMRequestError("secret filter", reason="output_filtered")), 502, "OBJECTIVE_PREVIEW_OUTPUT_FILTERED"),
+            (provider_error(LiteLLMRequestError("secret bad request")), 502, "OBJECTIVE_PREVIEW_REQUEST_REJECTED"),
+            (OperationUncertainError("secret uncertain"), 503, "OBJECTIVE_PREVIEW_UNCERTAIN"),
+            (provider_error(RuntimeError("secret timeout")), 503, "OBJECTIVE_PREVIEW_UNCERTAIN"),
+            (UnknownQuotaLimit("secret window"), 503, "OBJECTIVE_PREVIEW_UNAVAILABLE"),
+        ]
+        runtime = build(self.complete)
+        client = self.client_for(runtime)
+        for index, (gateway_error, expected_status, expected_code) in enumerate(cases):
+            with self.subTest(code=expected_code, error=type(gateway_error).__name__):
+                runtime.gateway.invoke = Mock(side_effect=gateway_error)
+                with self.assertLogs(level="WARNING") as logs:
+                    response = client.post(self.path, json=self.body,
+                                           headers=self.headers | {"Idempotency-Key": f"err-{index}"})
+                self.assertEqual((response.status_code, response.json()["code"]), (expected_status, expected_code))
+                self.assertEqual(response.json()["title"], "Preview unavailable")
+                self.assertNotIn("secret", response.text)
+                self.assertTrue(any(expected_code.removeprefix("OBJECTIVE_PREVIEW_") in line for line in logs.output))
+
+    def test_interpretation_output_allowance_is_configurable_and_bounded(self):
+        from functools import partial
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from research.development.objective_preview_grant import consume_ui_preview
+
+        calls = []
+        def completion(**kwargs):
+            calls.append(kwargs)
+            return self.complete(**kwargs)
+
+        base_env = {"RECURSION_PLANNER_MODEL": "test/model", "RECURSION_RESEARCH_MODEL": "test/model",
+                    "RECURSION_REASONING_MODEL": "test/model", "TEST_API_KEY": "stub"}
+        for bad in ("0", "abc", "-5"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                build_local_objective_runtime(base_env | {"RECURSION_OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS": bad},
+                                              completion_fn=completion)
+
+        uncapped_runtime = build_local_objective_runtime(base_env, completion_fn=completion)
+        uncapped_client = self.client_for(uncapped_runtime)
+        capabilities = self.path.replace("objective-interpretation", "capabilities")
+        with TemporaryDirectory() as folder:
+            directory = Path(folder) / ".local" / "qa"
+            directory.mkdir(parents=True)
+            uncapped_client.app.state.consume_local_objective_preview = partial(consume_ui_preview, directory)
+            self.assertIsNone(uncapped_client.get(capabilities, headers=self.headers).json()["objective_preview_max_output_tokens"])
+            result = uncapped_client.post(self.path, json=self.body | {"accept_metered_usage": True}, headers=self.headers)
+            self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("max_tokens", calls[0])
+        self.assertEqual(calls[0]["num_retries"], 0)
+        calls.clear()
+
+        runtime = build_local_objective_runtime(base_env | {"RECURSION_OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS": "3072"},
+                                                completion_fn=completion)
+        client = self.client_for(runtime)
+        with TemporaryDirectory() as folder:
+            directory = Path(folder) / ".local" / "qa"
+            directory.mkdir(parents=True)
+            client.app.state.consume_local_objective_preview = partial(consume_ui_preview, directory)
+            cap = client.get(capabilities, headers=self.headers).json()
+            self.assertEqual(cap["objective_preview_max_output_tokens"], 3072)
+            result = client.post(self.path, json=self.body | {"accept_metered_usage": True}, headers=self.headers)
+            self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((calls[0]["max_tokens"], calls[0]["num_retries"]), (3072, 0))

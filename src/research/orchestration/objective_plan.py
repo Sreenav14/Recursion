@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Mapping
 from ..kernel.research_contracts import (
     ExecutionCapabilities, PlanStep, ResearchBlocker, ResourceRequirement,
     ObjectiveInterpretation, ObjectiveInterpretationInput, ObjectiveInterpretationView, _section_key,
@@ -117,6 +118,28 @@ def _verbatim_constraint(quote, sources):
     return None
 
 
+OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS_ENV = "RECURSION_OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS"
+
+
+def objective_interpretation_output_tokens(runtime=None, *, environ: Mapping[str, str] | None = None) -> int | None:
+    """Return the configured interpretation output allowance, or None when uncapped."""
+    raw_env = environ if environ is not None else getattr(runtime, "_environ", None)
+    raw = raw_env.get(OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS_ENV, "") if isinstance(raw_env, Mapping) else ""
+    cleaned = raw.strip() if isinstance(raw, str) else ""
+    if not cleaned:
+        return None
+    if not cleaned.isascii() or not cleaned.isdecimal():
+        raise ValueError(
+            f"{OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS_ENV} must be a positive integer."
+        )
+    limit = int(cleaned)
+    if limit < 1:
+        raise ValueError(
+            f"{OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS_ENV} must be at least 1."
+        )
+    return limit
+
+
 class PreviewGroundingError(ValueError):
     """Only fixed, non-provider diagnostics may reach the client."""
 
@@ -139,7 +162,8 @@ def interpret_objective(runtime, route, body, *, scope, operation_key, admit_ope
     if route.charge_class == "metered":
         excluded.update({"requested_method", "draft_code", "require_experiment", "python_evaluation_draft",
                          "restricted_contract_id"})
-    request = GatewayRequest(kind="plan", max_output_tokens=2000, structured_contract=ObjectiveInterpretation,
+    output_allowance = objective_interpretation_output_tokens(runtime)
+    request = GatewayRequest(kind="plan", max_output_tokens=output_allowance, structured_contract=ObjectiveInterpretation,
         structured_input=json.dumps({
             "task": ("Interpret the request without proposing or authorizing execution. Preserve intent, problem, expected "
                      "outcomes, deliverables and verifiable success criteria. Keep these disjoint: explicit constraint quotes "
@@ -152,7 +176,8 @@ def interpret_objective(runtime, route, body, *, scope, operation_key, admit_ope
                      "Ask only when no reasonable default can preserve the intended target or materially correct outcome. "
                      "If the identity of the thing to analyze is unresolved and essential, ask which one; "
                      "otherwise state reasonable reversible defaults for presentation and other optional choices. "
-                     "Each question must point to one unspecified item and explain why progress needs the answer. "
+                     "For each clarification copy exactly one distinct string from unspecified_information into "
+                     "missing_information without paraphrasing. Explain why progress needs the answer. "
                      "Never re-ask an answered question. Do not solve the objective or choose a methodology. "
                      "Return needs as a list of up to six distinct resources relevant to the success criteria. "
                      "Set kind for each need using the schema. Distinguish literature, public references and "
@@ -168,7 +193,8 @@ def interpret_objective(runtime, route, body, *, scope, operation_key, admit_ope
                      "Consider supplied materials without assuming availability or access. Do not assume a dataset, "
                      "runtime, external search or experiment is needed. Return [] for self-contained work. "
                      "Do not request permission, issue commands, or claim anything was obtained. "
-                     "In explicit_constraint_quotes prefer "
+                     "Keep the preview compact. Prefer one short sentence per item and at most three items per "
+                     "section unless needed to preserve explicit constraints. In explicit_constraint_quotes prefer "
                      "the exact span identifiers from user_spans for sentences that state restrictions. "
                      "Never paraphrase quotes. If there is no appropriate span, copy a literal substring. "
                      "Do not repeat separately declared constraints. Return only the JSON object."),

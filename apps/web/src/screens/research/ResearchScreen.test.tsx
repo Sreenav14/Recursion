@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { ApiError, networkProblem } from "../../lib/problem";
 import { ResearchScreen } from "./ResearchScreen";
 
 const currentRole = vi.hoisted(() => ({ value: "developer" }));
@@ -287,6 +288,7 @@ it.each([undefined, "pending-plan"])("authorizes one metered preview from the ne
   const button = await screen.findByRole("button", { name: "Interpret objective" });
   await waitFor(() => expect(button).toBeEnabled());
   fireEvent.click(button);
+  expect(screen.getByText(/No preview output token cap is set\./)).toBeInTheDocument();
   expect(client.interpretObjective).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText("Cancel"));
   expect(client.interpretObjective).not.toHaveBeenCalled();
@@ -411,4 +413,55 @@ it.each([600, 12000])("preserves pasted answers and respects the server limit of
     objective: "Improve my model.", interpretation_receipt: "b".repeat(64),
     objective_understanding: expect.objectContaining({ clarification_answers: [{ question, answer: longAnswer }] }),
   }), expect.any(String)));
+});
+
+it("rotates the idempotency key after a server preview error while preserving it on network timeout", async () => {
+  const scope = { workspaceId: "workspace", projectId: "project" };
+  client.researchCapabilities.mockResolvedValue({ objective_review: true, objective_preview_available: true });
+  client.interpretObjective
+    .mockRejectedValueOnce(networkProblem("The request timed out."))
+    .mockRejectedValueOnce(new ApiError({
+      type: "about:blank", title: "Preview unavailable", status: 503,
+      detail: "The planner gateway could not complete the preview.", code: "OBJECTIVE_PREVIEW_UNAVAILABLE", request_id: "req-1",
+    }))
+    .mockResolvedValueOnce({
+      intent: "Prove infinitude of primes", problem: "Elementary proof",
+      expected_outcomes: ["Proof"], deliverables: ["Proof"],
+      explicit_constraint_quotes: [], inferred_constraints: [],
+      assumptions: [], success_criteria: ["Valid proof"],
+      declared_constraints: [], unspecified_information: [], clarifying_questions: [],
+    });
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ResearchScreen scope={scope} initialObjective="Prove primes are infinite." />
+  </QueryClientProvider>);
+
+  const button = await screen.findByRole("button", { name: "Interpret objective" });
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
+  await screen.findByText(/The request timed out\./);
+  fireEvent.click(button);
+  await screen.findByText(/OBJECTIVE_PREVIEW_UNAVAILABLE/);
+  fireEvent.click(button);
+  await screen.findByRole("heading", { name: "Objective interpretation" });
+
+  const keys = client.interpretObjective.mock.calls.map(call => call[2]);
+  expect(keys).toHaveLength(3);
+  expect(keys[1]).toBe(keys[0]);
+  expect(keys[2]).not.toBe(keys[1]);
+});
+
+it("displays the configured effective interpretation token allowance in the consent dialog", async () => {
+  currentRole.value = "owner";
+  const scope = { workspaceId: "workspace", projectId: "project" };
+  client.researchCapabilities.mockResolvedValue({
+    objective_preview_available: true, local_objective_models: true, objective_preview_max_output_tokens: 3072,
+  });
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ResearchScreen scope={scope} initialObjective="Prove primes are infinite." />
+  </QueryClientProvider>);
+
+  const button = await screen.findByRole("button", { name: "Interpret objective" });
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
+  expect(screen.getByText(/capped at 3,072 output tokens/)).toBeInTheDocument();
 });

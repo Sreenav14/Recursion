@@ -148,6 +148,17 @@ class ObjectiveInterpretation(Contract):
             seen.update(keys)
         unknown = {_section_key(item) for item in self.unspecified_information}
         questions = self.clarifying_questions
+        # Only normalize the planner's draft. A signed view submitted by the
+        # client must already be internally consistent. Do not infer answers.
+        if type(self) is ObjectiveInterpretation:
+            extra = {}
+            for item in questions:
+                key = _section_key(item.missing_information)
+                if key not in unknown and key not in seen:
+                    extra.setdefault(key, item.missing_information)
+            if extra:
+                combined = [*self.unspecified_information, *extra.values()]
+                return type(self).model_validate(self.model_dump() | {"unspecified_information": combined})
         if (any(_section_key(item.missing_information) not in unknown for item in questions)
                 or len({_section_key(item.question) for item in questions}) != len(questions)
                 or len({_section_key(item.missing_information) for item in questions}) != len(questions)):
@@ -456,6 +467,7 @@ class ResearchCapabilities(Contract):
     automatic_python_metered_model_available: bool = False
     clarification_answer_max_chars: int = CLARIFICATION_ANSWER_MAX_CHARS
     objective_preview_available: bool = False
+    objective_preview_max_output_tokens: int | None = None
 
 
 class RepositorySnapshot(Contract):

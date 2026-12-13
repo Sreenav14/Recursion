@@ -59,6 +59,7 @@ export interface ResearchCapabilities {
   automatic_python_model_available?: boolean;
   automatic_python_metered_model_available?: boolean;
   objective_preview_available?: boolean;
+  objective_preview_max_output_tokens?: number | null;
   registered_restricted_contracts?: RegisteredRestrictedContract[];
   model_readiness?: { execution_mode: string; summary: string } | null;
 }

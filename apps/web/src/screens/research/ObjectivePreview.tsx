@@ -8,6 +8,7 @@ import { Dialog } from "../../components/ui/Dialog";
 import { Field, Textarea } from "../../components/ui/Input";
 import { ProblemNotice } from "../../components/ui/Notice";
 import { useIdempotentAction } from "../../lib/idempotency";
+import { ApiError } from "../../lib/problem";
 import type { ObjectiveClarificationAnswer, ObjectiveInterpretation, ObjectiveInterpretationInput } from "../../lib/research";
 import type { ProjectScope } from "../../lib/types";
 
@@ -51,13 +52,14 @@ export function ResourceNeeds({ needs }: Pick<ObjectiveInterpretation, "needs">)
   </section>;
 }
 
-export function ObjectivePreview({ scope, input, available, checking, metered, answerLimit = 600, disabled, onReviewed, onUnavailable }: {
+export function ObjectivePreview({ scope, input, available, checking, metered, maxOutputTokens, answerLimit = 600, disabled, onReviewed, onUnavailable }: {
   scope: ProjectScope;
   input: ObjectiveInterpretationInput;
   available: boolean;
   checking: boolean;
   answerLimit?: number;
   metered: boolean;
+  maxOutputTokens?: number | null;
   disabled: boolean;
   onUnavailable?: (key: string) => void;
   onReviewed: (key: string, value: ObjectiveInterpretation, answers: ObjectiveClarificationAnswer[]) => void;
@@ -66,6 +68,7 @@ export function ObjectivePreview({ scope, input, available, checking, metered, a
   const idempotency = useIdempotentAction();
   const draftKey = JSON.stringify(input);
   const [last, setLast] = useState<{ key: string; value: ObjectiveInterpretation; answers: ObjectiveClarificationAnswer[] }>();
+  const [attempt, setAttempt] = useState(0);
   const [answers, setAnswers] = useState(() => new Map<string, string>());
   const [paidRequest, setPaidRequest] = useState<ObjectiveInterpretationInput>();
   const preview = last?.key === draftKey ? last.value : undefined;
@@ -75,10 +78,15 @@ export function ObjectivePreview({ scope, input, available, checking, metered, a
     networkMode: "always",
     retry: false,
     mutationFn: ({ body, paid }: { key: string; body: ObjectiveInterpretationInput; paid?: true }) => idempotency.run(
-      `objective-interpretation:${scope.workspaceId}:${scope.projectId}:${JSON.stringify(body)}`,
+      `objective-interpretation:${scope.workspaceId}:${scope.projectId}:${attempt}:${JSON.stringify(body)}`,
       key => paid ? client.interpretObjective(scope, body, key, true) : client.interpretObjective(scope, body, key),
     ),
-    onError: (_error, { key }) => onUnavailable?.(key),
+    onError: (error, { key }) => {
+      if (error instanceof ApiError && error.status >= 400) {
+        setAttempt(current => current + 1);
+      }
+      onUnavailable?.(key);
+    },
     onSuccess: (value, { key, body }) => {
       setLast({ key, value, answers: body.clarification_answers ?? [] });
       onReviewed(key, value, body.clarification_answers ?? []);
@@ -102,6 +110,9 @@ export function ObjectivePreview({ scope, input, available, checking, metered, a
     return () => window.removeEventListener("beforeunload", warn);
   }, [protectPreview]);
   const questions = preview?.clarifying_questions ?? [];
+  const allowanceText = maxOutputTokens != null
+    ? `The response is capped at ${maxOutputTokens.toLocaleString("en-US")} output tokens.`
+    : "No preview output token cap is set.";
   const canSend = available && !!input.objective && !disabled && !mutation.isPending;
   const overAnswerLimit = priorAnswers.length + questions.length > 6;
   const requestInterpretation = (body: ObjectiveInterpretationInput) => {
@@ -138,7 +149,7 @@ export function ObjectivePreview({ scope, input, available, checking, metered, a
           mutation.mutate({ key: draftKey, body: paidRequest, paid: true });
         }}>Authorize and interpret</Button>
       </>}>
-      <p className="mb-3 text-sm">The configured provider can charge for this single request. The price is unavailable. The response is capped at 2,000 output tokens.</p>
+      <p className="mb-3 text-sm">The configured provider can charge for this single request. The price is unavailable. {allowanceText}</p>
       <p className="mb-3 text-sm">This sends the objective and any written constraints, references, or answers. It leaves plans and research runs untouched.</p>
       <p className="whitespace-pre-wrap break-words text-sm">{paidRequest.objective}</p>
     </Dialog>}

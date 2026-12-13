@@ -5168,6 +5168,17 @@
             "title": "Objective Preview Available",
             "type": "boolean"
           },
+          "objective_preview_max_output_tokens": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Objective Preview Max Output Tokens"
+          },
           "objective_public_references_enabled": {
             "default": false,
             "title": "Objective Public References Enabled",

@@ -36,7 +36,12 @@ def preview_problem(error, request_id):
         status, code, detail = 503, "UNCERTAIN", "The provider outcome is unknown. A metered request may have incurred a charge."
     else:
         status, code, detail = 503, "UNAVAILABLE", "The planner gateway could not complete the preview."
-    logging.warning("Objective preview request=%s code=%s gateway=%s cause=%s", request_id, code,
-                    type(error).__name__, type(cause).__name__)
+    fields = []
+    if code == "INVALID_STRUCTURE":
+        from ..intelligence.rejected_output_replay import diagnostics
+        from ..kernel.research_contracts import ObjectiveInterpretation
+        fields = diagnostics(cause or error, ObjectiveInterpretation)
+    logging.warning("Objective preview request=%s code=%s gateway=%s cause=%s fields=%s", request_id, code,
+                    type(error).__name__, type(cause).__name__, fields)
     return Problem(status, "OBJECTIVE_PREVIEW_" + code, "Preview unavailable",
                    detail + " No automatic retry was made. You can save the objective as pending.")

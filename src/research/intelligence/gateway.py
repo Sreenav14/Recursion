@@ -33,6 +33,7 @@ from typing import Literal
 from ..agents.contracts import BaselineEvidence, ResearchPlan, SpecialistFinding, TaskSpec
 from ..kernel import fingerprint
 from ..kernel.contracts import Contract
+from ..kernel.research_contracts import ObjectiveInterpretation
 from ..kernel.scope import Scope
 from .gateway_errors import (
     GatewayError as GatewayError,
@@ -332,11 +333,17 @@ class GatewayRequest:
 
     def __post_init__(self) -> None:
         if self.structured_input is not None or self.structured_contract is not None:
-            maximum = STRUCTURED_SPECIALIST_MAX_OUTPUT_TOKENS if self.kind == "specialist" else PLAN_MAX_OUTPUT_TOKENS
+            if self.kind == "plan" and self.structured_contract is ObjectiveInterpretation:
+                valid_allowance = (
+                    self.max_output_tokens is None
+                    or (type(self.max_output_tokens) is int and self.max_output_tokens >= 1)
+                )
+            else:
+                maximum = STRUCTURED_SPECIALIST_MAX_OUTPUT_TOKENS if self.kind == "specialist" else PLAN_MAX_OUTPUT_TOKENS
+                valid_allowance = type(self.max_output_tokens) is int and 1 <= self.max_output_tokens <= maximum
             if (self.kind not in ("plan", "specialist") or not self.structured_input or not self.structured_contract
                     or len(self.structured_input) > 18000 or self.task is not None or self.baseline is not None
-                    or self.objective is not None or type(self.max_output_tokens) is not int
-                    or not 1 <= self.max_output_tokens <= maximum):
+                    or self.objective is not None or not valid_allowance):
                 raise ValueError("Invalid structured research request or output allowance.")
             return
         if self.kind == "plan":
@@ -357,6 +364,8 @@ class GatewayRequest:
     def output_allowance(self) -> int:
         if self.max_output_tokens is not None:
             return self.max_output_tokens
+        if self.structured_contract is ObjectiveInterpretation:
+            return 0
         if self.kind == "specialist":
             return self.task.spec.max_output_tokens
         return PLAN_MAX_OUTPUT_TOKENS

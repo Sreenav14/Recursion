@@ -63,7 +63,8 @@ from ..kernel.research_contracts import (
     ResearchSearchResults, ResearchSource, RestrictedExecutionStart,
 )
 from ..orchestration.objective_plan import (
-    ObjectiveInterpretationInput, ObjectiveInterpretationView, interpret_objective, objective_preview_route,
+    ObjectiveInterpretationInput, ObjectiveInterpretationView, interpret_objective,
+    objective_interpretation_output_tokens, objective_preview_route,
 )
 from ..persistence.python_plan_review import PythonPlanReviewRequest, PythonPlanReviewView
 from ..persistence.python_evaluation_packages import PythonEvaluationPackageRequest, PythonEvaluationPackageView
@@ -1173,8 +1174,13 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         registered = [RegisteredRestrictedContract.model_validate(row) for row in available_registered_contracts(proj)]
         from ..intelligence.model_runtime import automatic_python_model_pin
 
+        is_preview_available = preview_available(catalog, content_scope(proj), who)
         return ResearchCapabilities(inventory_fixture=repository_fixture_enabled, registered_restricted_contracts=registered,
-                                    objective_preview_available=preview_available(catalog, content_scope(proj), who),
+                                    objective_preview_available=is_preview_available,
+                                    objective_preview_max_output_tokens=(
+                                        objective_interpretation_output_tokens(objective_model_runtime)
+                                        if is_preview_available else None
+                                    ),
                                     automatic_python_model_available=bool(repository_fixture_enabled and
                                         automatic_python_model_pin(objective_model_runtime)),
                                     automatic_python_metered_model_available=bool(repository_fixture_enabled and

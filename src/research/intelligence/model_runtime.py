@@ -478,6 +478,9 @@ def build_model_runtime(config: ModelRuntimeConfig, *,
                         local_development: bool = False) -> ModelRuntime:
     """Compose a runtime from a validated config. Makes no provider call."""
     env: Mapping[str, str] = os.environ if environ is None else environ
+    from ..orchestration.objective_plan import objective_interpretation_output_tokens
+
+    objective_interpretation_output_tokens(environ=env)
     if config.spend_mode not in SPEND_MODES:
         raise ValueError(f"spend_mode must be one of {SPEND_MODES}, got {config.spend_mode!r}")
     cards = _build_cards(config)

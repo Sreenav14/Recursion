@@ -152,7 +152,8 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
   if (plan?.objective_review_pending) {
     return <PendingObjective key={plan.id} scope={scope} plan={plan} writeable={writeable}
       available={previewAvailable} answerLimit={answerLimit} checking={capabilities.isPending}
-      metered={capabilities.data?.local_objective_models === true} />;
+      metered={capabilities.data?.local_objective_models === true}
+      maxOutputTokens={capabilities.data?.objective_preview_max_output_tokens} />;
   }
   if (plan) {
     const fixture = fixtures.find(item => item.id === (plan.fixture ?? "inventory_export_v1"));
@@ -227,6 +228,7 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
               onUnavailable={setInterpretationUnavailable}
               available={previewAvailable} answerLimit={answerLimit} checking={capabilities.isPending}
               metered={capabilities.data?.local_objective_models === true}
+              maxOutputTokens={capabilities.data?.objective_preview_max_output_tokens}
               onReviewed={(key, value: ObjectiveInterpretation, clarification_answers) => {
                 const { receipt, ...interpretation } = value;
                 if (receipt) setReviewed({ key, receipt, value: { interpretation, clarification_answers } });
@@ -437,8 +439,10 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
   );
 }
 
-function PendingObjective({ scope, plan, available, checking, metered, answerLimit, writeable }: {
-  scope: ProjectScope; plan: ResearchPlan; available: boolean; checking: boolean; metered: boolean; answerLimit?: number; writeable: boolean;
+function PendingObjective({ scope, plan, available, checking, metered, maxOutputTokens, answerLimit, writeable }: {
+  scope: ProjectScope; plan: ResearchPlan; available: boolean; checking: boolean; metered: boolean;
+  answerLimit?: number;
+  maxOutputTokens?: number | null; writeable: boolean;
 }) {
   const { client } = useSession();
   const cache = useQueryClient();
@@ -486,7 +490,7 @@ function PendingObjective({ scope, plan, available, checking, metered, answerLim
             onChange={event => { setObjective(event.target.value); setReview(undefined); }} />
         </Field>
         <ObjectivePreview key={inputKey} scope={scope} input={input} available={available} answerLimit={answerLimit} checking={checking}
-          metered={metered} disabled={save.isPending} onReviewed={(key, result, clarification_answers) => {
+          metered={metered} maxOutputTokens={maxOutputTokens} disabled={save.isPending} onReviewed={(key, result, clarification_answers) => {
             const { receipt, ...interpretation } = result;
             if (receipt) setReview({ key, receipt, value: { interpretation, clarification_answers } });
           }} />

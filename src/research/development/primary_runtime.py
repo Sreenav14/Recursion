@@ -447,6 +447,8 @@ def build_primary_runtime(root, *, port, revision, old):
         RECURSION_API_HOST='127.0.0.1',RECURSION_API_PORT='18000',
         PYTHONPATH=os.pathsep.join(str(path) for path in (root / 'src', root)),PYTHONDONTWRITEBYTECODE='1')
     # Shared process roles use the same project scope and separately authenticated endpoints.
+    if interpretation_tokens := old.get('RECURSION_OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS', '').strip():
+        model['RECURSION_OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS'] = interpretation_tokens
     model.update(RECURSION_ENABLE_LOCAL_OBJECTIVE_MODELS='1',RECURSION_ENABLE_REHEARSAL_LOCAL_OBJECTIVE_MODELS='1',
                  RECURSION_REHEARSAL_POSTGRES_PORT=str(port),RECURSION_REHEARSAL_WORKSPACE_ID=workspace,
                  RECURSION_ENABLE_REPOSITORY_FIXTURE='1',RECURSION_ENABLE_QUEUED_REPOSITORY_INTAKE='1', RECURSION_ENABLE_REGISTERED_RESTRICTED_CONTRACTS='1',

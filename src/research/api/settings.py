@@ -655,6 +655,8 @@ def build_api_process_environment(
     if settings.models.local_retrieval_model and settings.models.local_retrieval_sha256:
         env["RECURSION_LOCAL_RETRIEVAL_MODEL"] = settings.models.local_retrieval_model
         env["RECURSION_LOCAL_RETRIEVAL_SHA256"] = settings.models.local_retrieval_sha256
+    if interpretation_tokens := merge_environment(source).get("RECURSION_OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS", "").strip():
+        env["RECURSION_OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS"] = interpretation_tokens
     return env
 
 
