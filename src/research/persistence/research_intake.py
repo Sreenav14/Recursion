@@ -503,7 +503,10 @@ class PostgresResearchIntake:
                     cursor, scope, body.objective, selected_dataset,
                     clarification_answers=review.clarification_answers if review else None)
                 if metric is not None and metric.k is None:
-                    if chosen_reference is None:
+                    from ..evaluation.baseline_intent import requires_selected_reference
+                    if chosen_reference is None and not requires_selected_reference(
+                        body.objective, review.clarification_answers if review else None, body.constraints
+                    ):
                         scalar_reference = _trusted_scalar_reference(cursor, scope, selected_dataset, metric.metric)
                     if (chosen_reference is not None or scalar_reference is not None) and body.python_execution_resources is None:
                         suggested_resources = _suggest_reference_setup_resources(cursor, scope, selected_dataset)

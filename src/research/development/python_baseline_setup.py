@@ -46,7 +46,7 @@ def pending_python_reference(control_connect, scope):
             SELECT i.id,i.plan_sha256,i.plan->>'objective',i.plan->'development_dataset',
                    i.plan->'python_execution_resources',i.plan->'python_scalar_reference',
                    i.plan#>'{objective_understanding,clarification_answers}',
-                   a.bucket,a.object_key,a.object_version,a.sha256,a.size_bytes,a.media_type
+                   a.bucket,a.object_key,a.object_version,a.sha256,a.size_bytes,a.media_type,i.plan->'constraints'
             FROM ar.research_intakes i
             JOIN ar.python_plan_review_requests q
                 ON (q.workspace_id,q.project_id,q.plan_id,q.plan_sha256)=(i.workspace_id,i.project_id,i.id,i.plan_sha256)
@@ -78,6 +78,10 @@ def pending_python_reference(control_connect, scope):
     if row is None:
         return None
     plan, plan_sha, objective, dataset, resources, planned_recipe, answers, *stored = row
+    from ..evaluation.baseline_intent import requires_selected_reference
+    constraints = stored.pop() if len(stored) == 7 else None
+    if planned_recipe and requires_selected_reference(objective, answers, constraints):
+        return None
     ref = ObjectRef(*stored[:-1]) if stored[0] is not None else None
     if ref is not None and not baseline_source_metadata_eligible(*ids, ref, stored[-1]):
         return None

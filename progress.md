@@ -258,3 +258,7 @@ Pending review surfaces independent checks, including dataset source diagnosis f
 ## 2026-12-12 · Live dataset handoff
 
 Production frontend build and 233 frontend checks passed. Live primary API on 18000 accepted one paid NOAA interpretation, created ec57039d-78b6-5a1e-958e-b03659f32b9a and requested review. A separate instance of the updated application used the real scoped API, PostgreSQL and running importer. Published version af8723fc-6a39-4c2f-92a3-741f48099b05, 12 development cases. Confirmed via primary API that revision c07bf562-c666-53cc-b5d7-c3e078e9e25d pinned that version, proposed MAE and requested review without transferring execution consent. Blocked at approved_runtime_required. No sandbox run or independent score. Original driving plan untouched. No service restart.
+
+## 2026-12-12 · Live runtime and comparator review
+
+Registered and approved the existing Python runtime manifest 2d5620d0755084ec1432d36d760e8af95ab0e4f753ea793d3db8d3883a6fccd2 for Testing_1 only. Live primary review changed to approved_baseline_required. Separate updated API against the live catalog returned HTTP 200 for review, public source and run. Dataset, feature receipt and MAE ready. Specific comparator guidance returned. No run exists. Legacy constant proposals now guarded in provisioning and package submission. Exact runtime compatibility, project storage/worker enrollment, matching approved baseline, independent review and start remain outstanding. No restart or change to sjjj.

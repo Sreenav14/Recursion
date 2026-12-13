@@ -573,7 +573,7 @@ class PythonEvaluationPackages:
                 cursor.execute("""
                     SELECT i.plan_sha256,(i.plan->>'revision')::bigint,i.plan->>'objective',i.plan->'development_dataset',
                            i.plan->'python_reference_baseline',i.plan->'python_execution_resources',i.plan->'python_scalar_reference',
-                           i.plan#>'{objective_understanding,clarification_answers}'
+                           i.plan#>'{objective_understanding,clarification_answers}',i.plan->'constraints'
                     FROM ar.research_intakes i JOIN ar.python_plan_review_requests q
                       ON (i.workspace_id,i.project_id,i.id,i.plan_sha256)=(q.workspace_id,q.project_id,q.plan_id,q.plan_sha256)
                     JOIN ar.memberships m ON m.workspace_id=i.workspace_id AND m.user_id=%s AND m.role='owner'
@@ -624,6 +624,11 @@ class PythonEvaluationPackages:
                                       "Use the exact reference workspace pinned by the research plan.")
                 recipe = saved_plan[6] if len(saved_plan) > 6 else None
                 if recipe is not None:
+                    from ..evaluation.baseline_intent import requires_selected_reference
+                    if requires_selected_reference(saved_plan[2], saved_plan[7] if len(saved_plan) > 7 else None,
+                                                   saved_plan[8] if len(saved_plan) > 8 else None):
+                        raise Problem(409, "REFERENCE_BASELINE_REQUIRED", "Select the requested comparator",
+                                      "The default constant predictor cannot verify the requested comparison.")
                     from .research_intake import _trusted_scalar_reference
 
                     trusted_recipe = _trusted_scalar_reference(cursor, scope, selected, request.proposal.metric)

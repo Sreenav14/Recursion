@@ -119,3 +119,7 @@ The importer persists queued work, but the web client used to attach the result 
 ## 2026-12-12 · Live dataset handoff
 
 Live NOAA trial confirmed importer availability and all six readiness checks through the new API against the active project. The local runtime review policy still points to a deleted workspace. Testing_1 has no runtime approval. Do not infer execution permission from a model pin.
+
+## 2026-12-12 · Live runtime and comparator review
+
+The live NOAA plan requests the same month last year. A training-only diagnostic using the final 12 of 800 training months gave MAE 71.1175 ppm for the fitted median and 2.9308 for the prior-year reference. No held development labels were used for this diagnostic. Metric inference alone cannot establish the intended comparator. Detect common comparison phrases in objectives, answers and constraints and withhold automatic scalar selection. This heuristic cannot verify semantic equivalence of a selected workspace.

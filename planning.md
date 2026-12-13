@@ -74,3 +74,7 @@ M1 and M2 live acceptance gates remain open. M3 partial. Phase 1 exposes indepen
 ## 2026-12-12 · Live dataset handoff
 
 Verify runtime commissioning separately from model availability. The active workspace has numeric import rights only. Do not move a workspace-wide execution grant to a new workspace.
+
+## 2026-12-12 · Live runtime and comparator review
+
+Limit runtime catalog enrollment to the approved Testing_1 project. Keep the old workspace-wide worker and storage policies unchanged. Require a matching reference for explicit comparator requests before independent review and separate start consent. M1 and M2 acceptance remain open and M3 remains partial.

@@ -1030,6 +1030,21 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                 candidate = research_catalog(proj).read(scope, who, plan_id)
                 state, detail = dataset_source_status(candidate, scope, who)
             checks.append({"key": "dataset_source", "state": state, "detail": detail})
+        elif discovery.automatic_setup_blocker == "approved_baseline_required":
+            from ..evaluation.baseline_intent import requires_selected_reference
+
+            candidate = research_catalog(proj).read(scope, who, plan_id)
+            if isinstance(candidate, ResearchPlan) and candidate.python_reference_baseline is None:
+                understanding = candidate.objective_understanding
+                if requires_selected_reference(candidate.objective,
+                                               understanding.clarification_answers if understanding else None,
+                                               candidate.constraints):
+                    for check in checks:
+                        if check["key"] == "baseline":
+                            check["detail"] = (
+                                "This plan specifies a comparison. A default constant prediction may not match it. "
+                                "Revise the plan and select the requested reference workspace for review."
+                            )
         return review.model_copy(update={"setup_checks": [SetupCheck(**item) for item in checks],
                                         "evaluation_package_status": discovery.status,
                                         "suggested_evaluation_metric": discovery.suggested_metric,
