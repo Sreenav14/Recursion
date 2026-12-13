@@ -121,6 +121,28 @@ class ObjectiveReportTests(unittest.TestCase):
             self.assertEqual(summary["iteration"], 2)
             self.assertIn("no independent score", summary["conclusion"])
 
+    def test_failed_revision_keeps_prior_measured_candidate_without_claiming_confirmation(self):
+        first = {"iteration": 1, "candidate_version_sha256": "a"*64,
+                 "baseline_version_sha256": "d"*64, "status": "completed",
+                 "numeric_result": {"metric": "mae", "samples": 20, "direction": "minimize",
+                     "baseline_score": 10.0, "candidate_score": 7.0, "candidate_minus_baseline": -3.0,
+                     "baseline_receipt_sha256": "b"*64, "candidate_receipt_sha256": "c"*64}}
+        latest = {"iteration": 2, "candidate_version_sha256": "e"*64,
+                  "baseline_version_sha256": "d"*64, "status": "failed"}
+        summary = objective_summary({}, {"iterations": [latest, first]})
+        self.assertEqual(summary["status"], "failed")
+        retained = summary["retained_development_result"]
+        self.assertEqual(retained["candidate_version_sha256"], first["candidate_version_sha256"])
+        self.assertEqual(retained["assessment"], "recorded_development_comparison")
+        self.assertIn("holdout", " ".join(summary["limitations"]))
+        different = dict(latest, baseline_version_sha256="f"*64)
+        self.assertNotIn("retained_development_result",
+                         objective_summary({}, {"iterations": [first, different]}))
+        inconsistent = first | {"iteration": 2, "candidate_version_sha256": "e"*64,
+            "numeric_result": first["numeric_result"] | {"samples": 30}}
+        self.assertNotIn("retained_development_result",
+                         objective_summary({}, {"iterations": [first, inconsistent]}))
+
     def test_decision_needs_both_checks_on_same_candidate(self):
         score = {"status": "development_gain", "candidate_sha256": "a"*64,
                  "baseline_correct": 2, "candidate_correct": 4, "case_count": 5}
