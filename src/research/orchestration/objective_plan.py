@@ -117,9 +117,24 @@ def _verbatim_constraint(quote, sources):
     return None
 
 
+class PreviewGroundingError(ValueError):
+    """Only fixed, non-provider diagnostics may reach the client."""
+
+
+def _constraint_spans(body):
+    # Preserve original sentences. Never resolve an identifier to model-authored text.
+    candidates = [*body.constraints, *(item.answer for item in body.clarification_answers)]
+    candidates.extend(re.split(r"(?<=[.!?])\s+|\n+", body.objective))
+    return {f"span-{index}": span for index, span in enumerate(dict.fromkeys(
+        item.strip() for item in candidates if item.strip() and len(item.strip()) <= 240
+        and _section_key(item) != _section_key(body.objective)
+    )) if index < 24}
+
+
 def interpret_objective(runtime, route, body, *, scope, operation_key, admit_operation=None, project_context=None):
     from ..intelligence.gateway import GatewayRequest
 
+    spans = _constraint_spans(body)
     excluded = {"snapshot_id"}
     if route.charge_class == "metered":
         excluded.update({"requested_method", "draft_code", "require_experiment", "python_evaluation_draft",
@@ -144,7 +159,12 @@ def interpret_objective(runtime, route, body, *, scope, operation_key, admit_ope
                      "only if a supported answer depends on it. Respect constraints and clarification answers. "
                      "Consider supplied materials without assuming availability or access. Do not assume a dataset, "
                      "runtime, external search or experiment is needed. Return [] for self-contained work. "
-                     "Do not request permission, issue commands, or claim anything was obtained."),
+                     "Do not request permission, issue commands, or claim anything was obtained. "
+                     "In explicit_constraint_quotes prefer "
+                     "the exact span identifiers from user_spans for sentences that state restrictions. "
+                     "Never paraphrase quotes. If there is no appropriate span, copy a literal substring. "
+                     "Do not repeat separately declared constraints. Return only the JSON object."),
+            "user_spans": spans,
             "input": body.model_dump(mode="json", exclude=excluded, exclude_defaults=True),
             "project_context": project_context or {},
         }, ensure_ascii=False))
@@ -155,15 +175,15 @@ def interpret_objective(runtime, route, body, *, scope, operation_key, admit_ope
     sources = (body.objective, *declared, *(item.answer for item in body.clarification_answers))
     quotes = []
     for quote in result.explicit_constraint_quotes:
-        quote = _verbatim_constraint(quote, sources)
+        quote = _verbatim_constraint(spans.get(quote, quote), sources)
         if quote is None:
-            raise ValueError("Explicit constraints must quote the user's text.")
+            raise PreviewGroundingError("The planner attributed a restriction that could not be matched to your wording.")
         if _section_key(quote) == _section_key(body.objective) and quote not in declared:
-            raise ValueError("An explicit constraint cannot quote the entire objective.")
+            raise PreviewGroundingError("The planner treated the entire objective as a restriction.")
         quotes.append(quote)
     answered = {_section_key(item.question) for item in body.clarification_answers}
     if any(_section_key(item.question) in answered for item in result.clarifying_questions):
-        raise ValueError("Do not repeat an answered clarification.")
+        raise PreviewGroundingError("The planner repeated a question you already answered.")
     return ObjectiveInterpretationView(**(result.model_dump() | {
         "explicit_constraint_quotes": list(dict.fromkeys(quotes)), "declared_constraints": declared,
     }))

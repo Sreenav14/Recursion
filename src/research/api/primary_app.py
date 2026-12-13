@@ -179,7 +179,7 @@ def create():
                     if regular['workspace'] != REGULAR_WORKSPACE or regular['project'] not in current_scopes:
                         return JSONResponse({'title':'Automatic execution is not enabled','detail':'Automatic experiments require a commissioned project.','status':403,'code':'WORKSPACE_EXECUTION_UNAVAILABLE'},403)
                 if not valid_local_experiment_approval(body):
-                    return JSONResponse({'title':'Bounded experiment approval required','detail':'Automatic experiments require local Luna, 2 to 6 model calls, at most 24,000 tokens and one follow-up, and no external reference reads.','status':422,'code':'LAB_BUDGET_REQUIRED'},422)
+                    return JSONResponse({'title':'Bounded experiment approval required','detail':'Automatic experiments require the configured local model route, 2 to 6 model calls, at most 24,000 tokens and one follow-up, and no external reference reads.','status':422,'code':'LAB_BUDGET_REQUIRED'},422)
         if not commit and verb not in {'GET','HEAD','OPTIONS'} and not (verb=='POST' and path=='/_local/session'):
             feature = regular_feature_for_write(verb, regular['suffix'] or '') if regular else None
             if feature == 'knowledge':

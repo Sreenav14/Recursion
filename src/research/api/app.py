@@ -895,7 +895,11 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         except GatewayError as error:
             from .preview_errors import preview_problem
             raise preview_problem(error, request.state.request_id) from None
-        except ValueError:
+        except ValueError as error:
+            from ..orchestration.objective_plan import PreviewGroundingError
+            if isinstance(error, PreviewGroundingError):
+                raise Problem(502, "OBJECTIVE_PREVIEW_INVALID", "Invalid planner result",
+                              str(error) + " No automatic retry was made.") from None
             raise Problem(502, "OBJECTIVE_PREVIEW_INVALID", "Invalid planner result",
                           "The planner response did not keep constraints and clarification information separate.") from None
 
@@ -1134,6 +1138,12 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
             content_scope(proj), who, objective_model_runtime, metered_allowed=supported_metered)
                          if model_worker and not local_models else None)
         model_ready = model_worker and route_blocker is None
+        local_summary = "Local LiteLLM development is ready."
+        if local_models and model_ready:
+            names = list(dict.fromkeys(route.model for route in objective_model_runtime.config.routes
+                                       if isinstance(getattr(route, "model", None), str)))
+            if names:
+                local_summary = "Configured models · " + ", ".join(names)
         from ..kernel.research_contracts import RegisteredRestrictedContract
         registered = [RegisteredRestrictedContract.model_validate(row) for row in available_registered_contracts(proj)]
         from ..intelligence.model_runtime import automatic_python_model_pin
@@ -1167,7 +1177,7 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                                         runtime_config_configured=model_runtime_path_set,
                                         runtime_config_valid=objective_model_runtime is not None,
                                         spend_mode=objective_model_runtime.config.spend_mode if objective_model_runtime else None,
-                                        summary=(route_blocker or ("Local LiteLLM development is ready. Provider charges may apply."
+                                        summary=(route_blocker or (local_summary + " Provider charges may apply."
                                                  if model_ready and local_models else "The project worker has initialized LiteLLM. Each call checks route approval, quota and the run budget."
                                                  if model_ready else "LiteLLM is initialized in the API. Start the scoped objective worker with the same approved runtime configuration."
                                                  if objective_model_runtime else "Set RECURSION_MODEL_RUNTIME_CONFIG to an approved runtime configuration."
@@ -1208,7 +1218,7 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                 or body.model_budget is None or body.model_budget.max_calls is None
                 or not 2 <= body.model_budget.max_calls <= 6 or body.model_budget.max_tokens > 24_000):
             raise Problem(422, "REGISTERED_CONTRACT_APPROVAL_REQUIRED", "Validation Failed",
-                          "Authorize automatic development execution and set a bounded Luna model budget.")
+                          "Authorize automatic development execution and set a bounded model budget.")
         if not repository_fixture_enabled:
             raise Problem(409, "FIXTURE_WORKER_DISABLED", "Conflict", "The repository research worker is disabled.")
         if body.fetch_public_references and not objective_public_references_enabled:

@@ -131,10 +131,9 @@ def build_primary_runtime(root, *, port, revision, old):
     access_file=home/'lab-data-access.dpapi'
     OwnerPilotReplayStore._file(access_file)
     keys=json.loads(_dpapi(access_file.read_bytes(),decrypt=True))
-    for variant in ('PLANNER','RESEARCH','REASONING'):
-        if old.get(f'RECURSION_{variant}_MODEL')!='openai/gpt-6-luna' or old.get(f'RECURSION_{variant}_API_BASE'):
-            raise RuntimeError('Existing Luna model or direct route did not match')
-    if not old.get('OPENAI_API_KEY'): raise RuntimeError('Configured Luna authentication is unavailable')
+    from .model_environment import selected_model_environment
+
+    model = selected_model_environment(old)
     ca=(root/'.local/opensearch-ca.pem').resolve(strict=True)
     db_users = {
         name: 'recursion_lab_91cce7eb_' + name
@@ -448,10 +447,6 @@ def build_primary_runtime(root, *, port, revision, old):
         RECURSION_API_HOST='127.0.0.1',RECURSION_API_PORT='18000',
         PYTHONPATH=os.pathsep.join(str(path) for path in (root / 'src', root)),PYTHONDONTWRITEBYTECODE='1')
     # Shared process roles use the same project scope and separately authenticated endpoints.
-    model={k:old[k] for k in ('OPENAI_API_KEY','RECURSION_PLANNER_MODEL','RECURSION_RESEARCH_MODEL','RECURSION_REASONING_MODEL') if k in old}
-    for variant in ('PLANNER','RESEARCH','REASONING'):
-        name=f'RECURSION_{variant}_STRUCTURED_OUTPUT'
-        if name in old: model[name]=old[name]
     model.update(RECURSION_ENABLE_LOCAL_OBJECTIVE_MODELS='1',RECURSION_ENABLE_REHEARSAL_LOCAL_OBJECTIVE_MODELS='1',
                  RECURSION_REHEARSAL_POSTGRES_PORT=str(port),RECURSION_REHEARSAL_WORKSPACE_ID=workspace,
                  RECURSION_ENABLE_REPOSITORY_FIXTURE='1',RECURSION_ENABLE_QUEUED_REPOSITORY_INTAKE='1', RECURSION_ENABLE_REGISTERED_RESTRICTED_CONTRACTS='1',

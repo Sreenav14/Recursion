@@ -301,11 +301,19 @@ class ObjectivePreviewAPI(TestCase):
         self.assertEqual(result.status_code, 200, result.text)
         self.assertEqual(result.json()["explicit_constraint_quotes"], ["for high-school students", "don't write code"])
 
+    def test_constraint_selection_uses_only_offered_source_text(self):
+        self.body.update(objective="Compare two operations. Never change the input.", constraints=[])
+        self.answer["explicit_constraint_quotes"] = ["span-1"]
+        result = self.client_for(build(self.complete)).post(self.path, json=self.body, headers=self.headers)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["explicit_constraint_quotes"], ["Never change the input."])
+
     def test_model_cannot_present_an_inference_as_an_explicit_constraint(self):
         self.answer["explicit_constraint_quotes"] = ["Use a million labeled samples."]
         result = self.client_for(build(self.complete)).post(self.path, json=self.body, headers=self.headers)
         self.assertEqual((result.status_code, result.json()["code"]), (502, "OBJECTIVE_PREVIEW_INVALID"))
         self.assertNotIn("million", result.text)
+        self.assertIn("could not be matched", result.json()["detail"])
 
     def test_ambiguous_objective_uses_the_same_contract_without_changing_choices(self):
         self.body.update(objective="Improve it.", requested_method="exploratory_research")
