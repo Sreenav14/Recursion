@@ -834,6 +834,10 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
         {" "}<a className="underline" href="https://files.grouplens.org/datasets/movielens/ml-100k/README"
           target="_blank" rel="noreferrer">Dataset terms</a>. Scores apply only to this subset.
       </p>}
+      {plan.inferred_python_draft && !currentRun && <p className="text-sm text-muted">
+        The reviewed objective requires data, a runtime and independent numerical evaluation. Recursion proposed this
+        execution lane from those requirements. No execution or spending is authorized by the proposal.
+      </p>}
       {pythonEvaluation && !currentRun && <PlannedPythonSetup plan={plan} />}
       {execution && <section aria-label="Experiment execution" className="grid gap-2 rounded-md border border-line p-3 text-sm">
         <h2 className="font-semibold">Experiment execution</h2>
