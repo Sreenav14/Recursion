@@ -99,17 +99,34 @@ def _passage(text, objective):
 
 
 def _fetch(url, allowed_hosts, *, objective=""):
+    from .pdf_text import MAX_PDF_BYTES, configured_pdf_extractor, extract_pdf_text
+
+    extractor = configured_pdf_extractor()
     parsed, connection = _approved_connection(url, allowed_hosts)
     with connection:
-        connection.request("GET", parsed.path or "/", headers={"Accept": "text/plain, text/html", "Accept-Encoding": "identity"})
+        accept = "text/plain, text/html" + (", application/pdf" if extractor else "")
+        connection.request("GET", parsed.path or "/", headers={"Accept": accept, "Accept-Encoding": "identity"})
         response = connection.getresponse()
         media = response.headers.get_content_type()
-        if response.status != 200 or media not in ("text/plain", "text/html") or response.getheader(
+        if response.status != 200 or media not in ("text/plain", "text/html", "application/pdf") or response.getheader(
             "Content-Encoding", "identity"
         ).lower() != "identity":
-            raise ValueError("The reference did not return approved plain text or HTML.")
-        # References are excerpts. Read only a bounded prefix, including for large documentation pages.
-        body = response.read(MAX_RESPONSE_BYTES)
+            raise ValueError("The reference did not return approved text, HTML or PDF.")
+        if media == "application/pdf":
+            if extractor is None:
+                raise ValueError("PDF extraction is not enabled for this deployment.")
+            body = response.read(MAX_PDF_BYTES + 1)
+        else:
+            # HTML/text references retain the existing bounded-prefix policy.
+            body = response.read(MAX_RESPONSE_BYTES)
+    if media == "application/pdf":
+        pages = extract_pdf_text(body, extractor)
+        terms = set(re.findall(r"[a-z0-9]{4,}", objective.casefold()))
+        ranked = [(index, _passage(page, objective)) for index, page in enumerate(pages, 1) if page.strip()]
+        page, excerpt = max(ranked, key=lambda item: (len(terms & set(re.findall(
+            r"[a-z0-9]{4,}", item[1].casefold()))), -item[0]))
+        return excerpt, [], {"source_kind": "pdf_extracted_passage", "document_sha256": sha256(body).hexdigest(),
+                             "page_number": page, "extracted_pages": len(pages)}
     decoded = body.decode("utf-8", errors="replace")
     links = []
     if media == "text/html":
@@ -177,7 +194,9 @@ def collect_public_references(urls, allowed_hosts, *, objective="", alive=None):
         seen.add(url)
         priority = max(0, priority - 1)
         try:
-            excerpt, links = _fetch(url, allowed_hosts, objective=objective)
+            fetched = _fetch(url, allowed_hosts, objective=objective)
+            excerpt, links = fetched[:2]
+            metadata = fetched[2] if len(fetched) == 3 else {}
         except (HTTPException, OSError, ValueError) as error:
             reason = "reference_timeout" if isinstance(error, TimeoutError) else "reference_denied_or_unavailable"
             unresolved.append({"url": url.split("?")[0].split("#")[0] if "@" not in url else "[redacted]", "reason": reason})
@@ -195,7 +214,7 @@ def collect_public_references(urls, allowed_hosts, *, objective="", alive=None):
         digest = sha256(excerpt.encode("utf-8")).hexdigest()
         evidence.append({"id": f"public:{digest}", "name": urlsplit(url).hostname, "excerpt": excerpt,
                          "url": url, "retrieved_at": datetime.now(timezone.utc).isoformat(),
-                         "excerpt_sha256": digest})
+                         "excerpt_sha256": digest, **metadata})
     return evidence, unresolved
 
 
