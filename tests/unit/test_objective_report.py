@@ -37,6 +37,23 @@ class ObjectiveReportTests(unittest.TestCase):
         self.assertNotIn("improvement", summary["conclusion"])
         self.assertNotIn("comparison", summary)
 
+    def test_symbolic_receipts_are_reproduced_and_failed_checks_reopen_review(self):
+        from research.evaluation.symbolic_identity import verify_polynomial_identity
+
+        study = _conceptual_study("met")
+        verified = verify_polynomial_identity("(x+1)**2", "x*x+2*x+1")
+        study["citation_audit"] = [{"symbolic_identity": verified}]
+        summary = objective_summary(study, None)
+        self.assertEqual(summary["symbolic_checks"], [verified])
+        self.assertEqual(summary["status"], "answer_produced")
+        failed = verify_polynomial_identity("(x+1)**2", "x*x+1")
+        study["citation_audit"] = [{"symbolic_identity": failed}]
+        self.assertEqual(objective_summary(study, None)["status"], "answer_needs_review")
+        study["citation_audit"] = [{"symbolic_identity": failed | {"status": "verified_identity"}}]
+        summary = objective_summary(study, None)
+        self.assertEqual(summary["symbolic_checks"][0]["status"], "unverified_receipt")
+        self.assertEqual(summary["status"], "answer_needs_review")
+
     def test_incomplete_synthesis_falls_back_to_unverified_report(self):
         for extra in ({"reasoning": None}, {"criterion_verdicts": []}, {"criterion_verdicts": [None]},
                       {"criterion_verdicts": [{"criterion_index": 2, "criterion": "Explain recovery",
