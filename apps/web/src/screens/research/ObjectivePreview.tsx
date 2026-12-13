@@ -81,6 +81,16 @@ export function ObjectivePreview({ scope, input, available, checking, metered, d
       setAnswers(new Map());
     },
   });
+  const protectPreview = mutation.isPending || Boolean(preview);
+  useEffect(() => {
+    if (!protectPreview) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = true;
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [protectPreview]);
   const questions = preview?.clarifying_questions ?? [];
   const canSend = available && !!input.objective && !disabled && !mutation.isPending;
   const overAnswerLimit = priorAnswers.length + questions.length > 6;

@@ -58,3 +58,7 @@ M3 now routes reviewed needs within admitted assignments and separates missing f
 ## 2026-12-12 · Objective preview and investigation depth
 
 M1 and M2 live gates remain open. M3 is partial. Keep approval scoped to the saved project and route. Validate an uninterrupted study, reconcile unresolved operations before any replay, and confirm independent evaluation with a real accepted result. Keep explicit time limits, spending and experiment permissions intact.
+
+## 2026-12-12 · Local restart and preview protection
+
+Preserve unsaved previews during development. Keep test watching in Vitest and exclude test changes from Vite browser updates. M1/M2 live gates open and M3 partial.

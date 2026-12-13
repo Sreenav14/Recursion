@@ -45,6 +45,11 @@ export default defineConfig(({ mode }) => {
       cssCodeSplit: false,
     } : undefined,
     server: {
+      // Test files aren't in the browser module graph. A test edit otherwise
+      // triggers a full page reload and discards unsaved planner responses.
+      watch: mode === "test" ? undefined : {
+        ignored: ["**/*.test.*", "**/*.spec.*", "**/__tests__/**"],
+      },
       host: "127.0.0.1",
       port: webPort,
       proxy: { "/api": target, "/health": target, "/_local": target },

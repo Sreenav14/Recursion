@@ -242,3 +242,7 @@ Files by local commit
 - 23e91a2 `apps/web/src/api/client.ts` `apps/web/src/screens/research/ObjectivePreview.tsx` `apps/web/src/screens/research/ResearchScreen.test.tsx` `apps/web/src/screens/research/ResearchScreen.tsx`
 - a851378 `apps/web/src/screens/research/ResearchWorkspace.test.tsx` `apps/web/src/screens/research/ResearchWorkspace.tsx` `src/research/persistence/research_runs.py` `tests/unit/test_live_study_limits.py`
 - Tracking files planning.md, research.md and progress.md
+
+## 2026-12-12 · Local restart and preview protection
+
+Restarted all nine active local services with volumes intact. API readiness, frontend, four workers, primary DB schema 0108, OpenSearch and object storage verified. Authenticated Testing_1 capabilities live_ready and history readable. No new paid dispatch. Isolated Vite watcher saw only study.tsx out of three files including .test.tsx and .spec.ts. All 17 ResearchScreen tests and production build passed. Changed apps/web/vite.config.ts, apps/web/src/screens/research/ObjectivePreview.tsx, apps/web/src/screens/research/ResearchScreen.test.tsx, planning.md, research.md, progress.md.

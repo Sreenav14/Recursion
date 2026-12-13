@@ -342,6 +342,7 @@ it("saves a verified memory-architecture interpretation with no experiment defau
   expect(save).toBeDisabled();
   fireEvent.click(interpret);
   expect(await screen.findByText("Waiting for the planner")).toBeVisible();
+  expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(false);
   fireEvent.click(screen.getByRole("button", { name: "View preview progress" }));
   expect(document.getElementById("objective-preview")).toHaveFocus();
   expect(screen.getByLabelText("Research objective")).toBeDisabled();
@@ -349,6 +350,7 @@ it("saves a verified memory-architecture interpretation with no experiment defau
   finish();
   expect(await screen.findByText(interpretation.intent)).toBeVisible();
   expect(screen.getByText("Compare durability guarantees.")).toBeVisible();
+  expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(false);
   expect(screen.getByText("Improve the cost estimate.")).toBeVisible();
   expect(screen.getByText("Required for a supported answer")).toBeVisible();
   expect(client.interpretObjective).toHaveBeenCalledTimes(1);
@@ -359,6 +361,8 @@ it("saves a verified memory-architecture interpretation with no experiment defau
     experiment_required: undefined, generate_workspace: undefined,
   }), expect.any(String)));
   expect(client.createResearchPlan.mock.lastCall?.[1]).not.toHaveProperty("dataset_version_id");
+  cleanup();
+  expect(window.dispatchEvent(new Event("beforeunload", { cancelable: true }))).toBe(true);
 });
 
 it("answers essential questions and updates only the preview", async () => {

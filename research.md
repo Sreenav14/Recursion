@@ -103,3 +103,7 @@ Version 2 preserves v1 replay and selects evidence within existing origin and co
 Ordinary live investigations use a configurable model per role. Detailed opts into 96,000 estimated tokens and three follow-ups. The first-approval time forecast allows one concise retry per step at 60 seconds per attempt with a 600-second floor. Explicit caps take precedence. The separately priced benchmark pilot stays pinned. Neither higher limits nor this estimate protect against a system clock jump.
 
 A metered preview consumes a one-use approval before dispatch. Its receipt and output remain transient until plan review. A dispatch record alone cannot establish output validity, cost, or persistence. Changing a keyed input could discard a pending response. Lock inputs during dispatch, expose elapsed time and route users to outstanding questions. Avoid restarting the API during an active review because receipts depend on the running instance.
+
+## 2026-12-12 · Local restart and preview protection
+
+Vite recorded a full reload at 19:38:23 local when a workspace test changed. That can erase transient preview state. No matching saved intake was found. The dispatch record does not establish what the provider returned. Added an unload warning during a request or unsaved preview. Browser warnings require browser support and cannot restore lost state.
