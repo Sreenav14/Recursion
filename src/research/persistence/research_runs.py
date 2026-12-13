@@ -35,6 +35,21 @@ def _job_type(lane):
     return f"repository_fixture_{lane}"
 
 
+def _live_study_limits(saved, budget: ObjectiveModelBudget, *, restricted: bool):
+    """Forecast only the default live investigation deadline at first approval."""
+    if saved is not None:
+        return saved
+    # The existing ten-minute window covers planning, three specialists and
+    # one revision with one concise retry each at the default minute per call.
+    # Additional rounds share the same call ceiling. A forecast never grants
+    # additional calls, stages, spending or restricted execution time.
+    attempts = 2 * (1 + 3 + budget.max_iterations)
+    if budget.max_calls is not None:
+        attempts = min(attempts, budget.max_calls)
+    seconds = 600 if restricted else max(600, attempts * 60)
+    return ResearchWorkLimits(max_stages=3, max_elapsed_seconds=seconds)
+
+
 _RESTRICTED_REASONS = {
     "object_review_policy_missing": "No independent policy matches this proposal's dataset, reference baseline, metric and resource profile in this project. Ask the independent evaluator to approve a matching development contract.",
     "object_review_runtime_unapproved": "The requested image or resource profile does not match an evaluator-approved runtime. Use a supported runtime request or seek approval for the exact environment.",
@@ -398,8 +413,7 @@ class PostgresResearchRuns:
                     payload["automatic_restricted_execution"] = True
                 if python_intent:
                     payload["python_evaluation_draft"] = True
-                if limits is None:
-                    limits = ResearchWorkLimits(max_stages=3, max_elapsed_seconds=600)
+                limits = _live_study_limits(limits, limits_policy, restricted=approval.automatic_restricted_execution)
             investigation, experiment = (
                 queue._enqueue(cursor, f"research:{plan_id}:{lane}", _job_type(lane), payload).id
                 for lane in FIXTURE_LANES

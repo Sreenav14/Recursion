@@ -942,6 +942,46 @@ it("allows no fixed local call cap without removing token or iteration limits", 
   expect(start).toBeDisabled();
 });
 
+it("keeps ordinary research limits separate from automatic experiment limits", async () => {
+  const scope = { workspaceId: "w", projectId: "p" };
+  const plan: ResearchPlan = {
+    id: "switch-budget", revision: 1, domain: "greenfield_engineering", objective: "Compare schedulers",
+    scope: [], findings: [], hypothesis: null, next_action: "Review the plan.", generate_workspace: true,
+    state: "plan_ready", snapshot_id: null, plan_sha256: "a".repeat(64),
+  };
+  client.getResearchRun.mockResolvedValue(null);
+  client.approveResearchPlan.mockResolvedValue(null);
+  window.history.replaceState(null, "", "/w/w/p/p/research/" + plan.id);
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ResearchWorkspace scope={scope} plan={plan} canApprove objectiveModelReady localObjectiveModels restrictedExperimentAvailable />
+  </QueryClientProvider>);
+  const models = await screen.findByRole("checkbox", { name: /matched project excerpts/ });
+  fireEvent.click(models);
+  const toggle = () => fireEvent.click(screen.getByLabelText("Automatically queue restricted experiments"));
+  const calls = () => screen.getByLabelText("Model call limit");
+  toggle();
+  expect(calls()).toHaveValue(6);
+  toggle();
+  expect(calls()).toHaveValue(null);
+  fireEvent.change(calls(), { target: { value: "12" } });
+  fireEvent.click(screen.getByRole("button", { name: /Detailed · 96,000 tokens/ }));
+  toggle();
+  expect(screen.queryByRole("button", { name: /Detailed · 96,000 tokens/ })).toBeNull();
+  expect(screen.getByLabelText("Token limit")).toHaveValue(24_000);
+  expect(screen.getByLabelText("Follow-up iterations")).toHaveValue(1);
+  fireEvent.change(calls(), { target: { value: "4" } });
+  fireEvent.click(models);
+  fireEvent.click(models);
+  expect(calls()).toHaveValue(12);
+  toggle();
+  expect(calls()).toHaveValue(4);
+  toggle();
+  fireEvent.click(screen.getByRole("button", { name: /approve and start model research/i }));
+  await waitFor(() => expect(client.approveResearchPlan).toHaveBeenCalledWith(scope, plan, "local_development", {
+    max_spend_micros: 0, max_tokens: 96_000, max_calls: 12, max_iterations: 3,
+  }, false));
+});
+
 it("does not advertise automatic execution in a project without evaluator capability", async () => {
   const scope = { workspaceId: "w", projectId: "p" };
   const plan: ResearchPlan = {

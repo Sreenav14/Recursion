@@ -422,8 +422,19 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
   const minimumCalls = pythonEvaluation ? 4 : 2;
   const maximumTokens = boundedLocalBudget ? 24_000 : 250_000;
   const maximumIterations = boundedLocalBudget ? 1 : 3;
-  const [modelBudget, setModelBudget] = useState(() => pythonEvaluation || plan.restricted_contract
-    ? { ...defaultModelBudget, max_calls: 6 } : defaultModelBudget);
+  const [researchBudget, setResearchBudget] = useState(defaultModelBudget);
+  const [experimentLimits, setExperimentLimits] = useState<Partial<ObjectiveModelBudget>>({});
+  const modelBudget = boundedLocalBudget ? {
+    ...researchBudget,
+    max_calls: Math.min(researchBudget.max_calls ?? 6, 6),
+    max_tokens: Math.min(researchBudget.max_tokens, maximumTokens),
+    max_iterations: Math.min(researchBudget.max_iterations, maximumIterations),
+    ...experimentLimits,
+  } : researchBudget;
+  function updateLimits(changes: Partial<ObjectiveModelBudget>) {
+    if (boundedLocalBudget) setExperimentLimits(previous => ({ ...previous, ...changes }));
+    else setResearchBudget(previous => ({ ...previous, ...changes }));
+  }
   const [spend, setSpend] = useState("");
   const [allowPublic, setAllowPublic] = useState(false);
   const [saveForPlan, setSaveForPlan] = useState<string | null>(null);
@@ -528,7 +539,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
     mutationFn: () => {
       if (pythonEvaluation) {
         if (!canOptIntoExecution || !automaticExecution || !validBudget || run.data !== null)
-          throw new Error("Python experimentation requires explicit approval and a bounded Luna model budget.");
+          throw new Error("Python experimentation requires explicit approval and a bounded model budget.");
         return client.approveResearchPlan(scope, plan, "local_development", modelBudget, false, true);
       }
       if (!allowModel) return client.approveResearchPlan(scope, plan);
@@ -1043,7 +1054,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
       {canRunPlan && !pythonEvaluation && !plan.superseded_by_id && run.data === null && canApprove && <div>
         {objectiveReview && !allowModel && !plan.generate_workspace && !needsExperimentConsent &&
           <p className="mb-3 max-w-2xl text-sm text-muted">Offline review only checks prior project results and saved criteria.
-            It won’t call Luna, retrieve external sources or produce a new recommendation.
+            It won’t call a model, retrieve external sources or produce a new recommendation.
             {canUseModel && " Enable model research below to involve specialists."}</p>}
         {objectiveReview && canUseModel && <label className="mb-3 flex max-w-2xl items-start gap-2 text-sm">
           <input type="checkbox" checked={allowModel} disabled={approve.isPending}
@@ -1057,24 +1068,39 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           Send the objective, constraints and matched project excerpts to the approved model provider.
         </label>}
         {allowModel && localObjectiveModels && !modelRequiresBudget &&
-          <p className="mb-3 text-sm text-muted">Luna can incur provider charges. These limits control calls and estimated tokens. They do not cap the bill.</p>}
+          <p className="mb-3 text-sm text-muted">{modelReadiness || "The configured models can incur provider charges."} These limits control calls and estimated tokens. They do not cap the bill.</p>}
         {objectiveReview && modelRequiresBudget && !canAuthorizeBudget &&
           <p className="mb-3 text-sm text-muted">A workspace owner must approve the budget for the configured metered routes.</p>}
         {allowModel && <div className="mb-3 grid gap-2 sm:grid-cols-2">
+          {boundedLocalBudget ? <p className="text-sm text-muted sm:col-span-2">
+            Experiment limits apply separately. Up to 24,000 tokens, 1 follow-up and 6 calls.
+          </p> : <div className="grid gap-2 sm:col-span-2">
+            <div className="flex flex-wrap gap-2">
+              <Button type="button" disabled={approve.isPending}
+                onClick={() => updateLimits({ max_tokens: defaultModelBudget.max_tokens, max_iterations: defaultModelBudget.max_iterations })}>
+                Standard · 24,000 tokens · 1 follow-up
+              </Button>
+              <Button type="button" disabled={approve.isPending}
+                onClick={() => updateLimits({ max_tokens: 96_000, max_iterations: 3 })}>
+                Detailed · 96,000 tokens · 3 follow-ups
+              </Button>
+            </div>
+            <p className="text-sm text-muted">Choose a preset or edit the limits below. Presets keep your call and spending limits. More tokens can increase provider costs.</p>
+          </div>}
           {modelRequiresBudget && <Field label="Authorized spend (USD)" htmlFor="model-spend" hint="Up to $10.">
             <Input id="model-spend" inputMode="decimal" value={spend} onChange={event => setSpend(event.target.value)} />
           </Field>}
           {([{ key: "max_tokens", label: "Token limit", min: 512, max: maximumTokens },
             { key: "max_iterations", label: "Follow-up iterations", min: 0, max: maximumIterations }] as const).map(field =>
             <Field key={field.key} label={field.label} htmlFor={field.key}
-              hint={boundedLocalBudget ? "Allowed: " + field.min.toLocaleString() + " to " + field.max.toLocaleString() + "." : undefined}>
+              hint={"Allowed: " + field.min.toLocaleString() + " to " + field.max.toLocaleString() + "."}>
               <Input id={field.key} type="number" min={field.min} max={field.max} value={modelBudget[field.key]}
-                onChange={event => setModelBudget(previous => ({ ...previous, [field.key]: Number(event.target.value) }))} />
+                onChange={event => updateLimits({ [field.key]: Number(event.target.value) })} />
             </Field>)}
           <Field label="Model call limit" htmlFor="model-call-limit" hint={requiresCallCap ? "Required for automatic experiments. Choose " + minimumCalls + " to 6 calls." : "Optional. Leave empty for no fixed call-count cap."}>
             <Input id="model-call-limit" type="number" min={minimumCalls} max={requiresCallCap ? 6 : undefined} required={requiresCallCap} value={modelBudget.max_calls ?? ""}
-              onChange={event => setModelBudget(previous => ({ ...previous,
-                max_calls: event.target.value === "" ? null : event.target.valueAsNumber }))} />
+              onChange={event => updateLimits({
+                max_calls: event.target.value === "" ? null : event.target.valueAsNumber })} />
           </Field>
           {!modelRequiresBudget && <p className="text-sm text-muted">
             {localObjectiveModels ? "Local development · Your provider may charge for model calls." : "Authorized spend · $0"}
@@ -1103,11 +1129,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           <label className="flex items-center gap-2">
             <input type="checkbox" checked={automaticExecution} disabled={approve.isPending}
               aria-describedby="automatic-restricted-execution-hint"
-              onChange={event => {
-                setAutomaticExecution(event.target.checked);
-                if (event.target.checked && localObjectiveModels)
-                  setModelBudget(previous => ({ ...previous, max_calls: previous.max_calls ?? 6 }));
-              }} />
+              onChange={event => setAutomaticExecution(event.target.checked)} />
             {pythonEvaluation ? "Approve automatic Python experimentation after independent evaluation review" : "Automatically queue restricted experiments"}
           </label>
           <p id="automatic-restricted-execution-hint" className="pl-5 text-muted">
@@ -1119,7 +1141,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           ? <p className="text-sm text-muted">Enable model research to generate the workspace.</p>
           : <p role="status" className="mb-2 text-sm text-muted">
               {pythonEvaluation && !pythonReady
-                ? "A workspace owner, the approved local Luna route, and scoped Python execution and evaluator approval for this project are required."
+                ? "A workspace owner, the approved local model route, and scoped Python execution and evaluator approval for this project are required."
                 : modelRequiresBudget && !canAuthorizeBudget
                 ? "Workspace generation requires a workspace owner to approve model research."
                 : modelReadiness || "Waiting for a model research worker for this project."}
