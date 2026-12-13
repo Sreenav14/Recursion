@@ -99,8 +99,12 @@ def pending_python_reference(control_connect, scope):
             return None
         metric = infer_development_metric(objective, verified_scalar=recipe is not None and
                                           getattr(recipe, "k", None) is None, clarification_answers=answers)
-        if metric is None or (metric.k is not None and not isinstance(recipe, PlannedGeneratedReference)):
-            return None  # No implicit ranking/output schema or unsupported score.
+        if metric is None or (metric.k is not None and ref is None
+                              and not isinstance(recipe, PlannedGeneratedReference)):
+            return None  # Ranking needs an exact owner-selected or verified generated reference.
+        # A pinned owner-selected Python workspace can implement an arbitrary
+        # compatible ranking method. The independent package reviewer checks
+        # its runtime, output schema, resources and frozen development cohort.
         version = UUID(dataset["version_id"])
         limits = ResearchResourceBudget(**resources)
         if ((ref is None) == (recipe is None)
