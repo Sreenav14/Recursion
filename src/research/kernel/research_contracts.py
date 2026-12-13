@@ -279,6 +279,7 @@ class ResearchMemory(Contract):
     domain: ResearchDomainInput
     outcome: str
     evidence: Literal["independent", "development", "static", "run_status"]
+    findings: Insights | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ExperimentalExecutionScope(Contract):
