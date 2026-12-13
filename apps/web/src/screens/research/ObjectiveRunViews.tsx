@@ -410,7 +410,9 @@ export function ObjectiveEvidence({ study, recordId, path }: {
         <article key={text(source.id)} className="grid min-w-0 gap-1 border-t border-line py-3">
           <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
             <h4 className="min-w-0 break-words text-sm font-medium">{text(source.name) || "Unnamed source"}</h4>
-            <p className="text-xs text-muted">{source.url ? "Public reference" : "Project knowledge"}</p>
+            <p className="text-xs text-muted">{source.source_kind === "publisher_deposited_abstract" ? "Publisher-deposited abstract" :
+              source.source_kind === "pdf_extracted_passage" ? `PDF passage · Page ${String(source.page_number ?? "unknown")}` :
+              source.url ? "Public reference" : "Project knowledge"}</p>
           </div>
           {text(source.url)?.startsWith("https://") && <a className="inline-flex w-fit items-center gap-1 py-1 text-xs text-brand hover:underline"
             href={text(source.url)} target="_blank" rel="noreferrer">Open source <ExternalLink size={13} aria-hidden /></a>}
