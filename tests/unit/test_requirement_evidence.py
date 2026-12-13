@@ -62,6 +62,21 @@ class AcquisitionTests(unittest.TestCase):
         self.assertEqual([item["kind"] for item in items if item["status"] == "available"], ["metric"])
 
 
+    def test_prepared_reference_is_available_for_review_not_an_evaluation_result(self):
+        from types import SimpleNamespace
+        from research.kernel.research_contracts import ReviewedObjective
+        from research.orchestration.resource_routing import plan_requirements
+
+        review = ReviewedObjective.model_validate(plan()["objective_understanding"])
+        rows = plan_requirements(review, python_draft=True, metric="NDCG@5",
+                                 prepared_reference=SimpleNamespace(method="training-item-popularity-v1"))
+        by_kind = {row["kind"]: row for row in rows}
+        self.assertEqual(by_kind["baseline"]["status"], "available")
+        self.assertIn("Selected for review", by_kind["baseline"]["detail"])
+        self.assertEqual(by_kind["evaluation_data"]["status"], "pending")
+        self.assertEqual(by_kind["runtime"]["status"], "pending")
+        self.assertEqual(plan_requirements(review), [])
+
     def test_adaptive_reader_uses_project_subject_for_generic_need_without_new_destinations(self):
         study = plan(("Crash recovery", True)) | {"objective": "Compare recovery protocols"}
         study["objective_understanding"]["clarification_answers"] = [
