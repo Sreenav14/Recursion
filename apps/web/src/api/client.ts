@@ -262,6 +262,13 @@ export class ApiClient {
     )).body;
   }
 
+  async publishReferenceWorkspace(scope: ProjectScope, planId: string, version: string, key: string): Promise<ArtifactView> {
+    return (await this.request<ArtifactView>(
+      `${projectBase(scope)}/research/intakes/${encodeURIComponent(planId)}/run/reference-workspaces/${encodeURIComponent(version)}`,
+      { method: "POST", headers: { "Idempotency-Key": key } },
+    )).body;
+  }
+
   async researchReferences(scope: ProjectScope, planId: string, retry = false) {
     const path = `${projectBase(scope)}/research/intakes/${encodeURIComponent(planId)}/run/references`;
     return (await this.request<{ status: string }>(path, { method: retry ? "POST" : "GET" })).body;
