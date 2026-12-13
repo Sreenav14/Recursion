@@ -1,6 +1,8 @@
 """Keep explicit comparison targets separate from inferred loss functions."""
 import re
 
+from .reference_manifests import SEASONAL_LAG, PERSISTENCE, POPULARITY, _ALLOWED_PERIOD_MAX
+
 
 _COMPARISON = re.compile(
     r"\b(?:compar(?:e[ds]?|ing|ison)\b[^.?!\n]{0,100}?\b(?:against|with|to)|versus|vs\.?|relative to)\s+"
@@ -35,14 +37,14 @@ def generated_reference_intent(objective: str, answers=None, constraints=None, *
         return None
     matches = list(_COMPARISON.finditer(text))
     if not matches:
-        return ("training-item-popularity-v1", None) if ranking else None
+        return (POPULARITY, None) if ranking else None
     allowed = (
         (r"(?:training(?:[- ]only)? )?(?:item )?popularity(?:[- ]based)?(?: (?:baseline|ranker|comparator))?",
-         "training-item-popularity-v1", None),
-        (r"(?:same month (?:of|in) (?:the )?(?:previous|prior) year|(?:previous|prior)[- ]year same month|12[- ]month seasonal lag)",
-         "seasonal-lag-v1", 12),
+         POPULARITY, None),
+        (r"(?:same month (?:of|in) (?:the )?(?:previous|prior) year|(?:previous|prior)[- ]year same month)",
+         SEASONAL_LAG, 12),
         (r"(?:last (?:training )?observation|most recent training observation|last observed training value)",
-         "last-training-observation-v1", None),
+         PERSISTENCE, None),
     )
     selected = set()
     for match in matches:
@@ -51,11 +53,17 @@ def generated_reference_intent(objective: str, answers=None, constraints=None, *
         clause = re.sub(r"^(?:the |a |an )", "", clause, flags=re.IGNORECASE)
         choice = next(
             ((method, period) for target, method, period in allowed
-             if (method == "training-item-popularity-v1") == ranking
+             if (method == POPULARITY) == ranking
              and re.fullmatch(target + r"(?: (?:on|using|as) (?!.*\b(?:or|versus|vs\.?|against)\b).+)?",
                               clause.strip(), re.IGNORECASE)),
             None,
         )
+        if choice is None and not ranking:
+            seasonal = re.fullmatch(r"([1-9][0-9]{0,2})[- ]months? seasonal lag", clause.strip(), re.I)
+            if seasonal is not None:
+                period = int(seasonal.group(1))
+                if period <= _ALLOWED_PERIOD_MAX:
+                    choice = SEASONAL_LAG, period
         if choice is None:
             return None
         selected.add(choice)
