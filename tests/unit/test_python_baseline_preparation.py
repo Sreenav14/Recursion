@@ -39,7 +39,7 @@ class PythonBaselinePreparationTests(TestCase):
                    f"{self.dataset_id}/{self.version}/" + "e" * 64,
         }
         self.cursor = Mock()
-        self.cursor.fetchone.side_effect = [(1,), (True,), (self.receipt,)]
+        self.cursor.fetchone.side_effect = [(1,), (True,), (self.receipt,), (True,), (None,)]
         self.cursor.fetchall.return_value = [(self.split, "c" * 64)]
         self.transport = SimpleNamespace(
             scope=self.scope, expected_image_ref=self.runtime.image_ref,
@@ -89,6 +89,44 @@ class PythonBaselinePreparationTests(TestCase):
         self.assertNotIn("vault.", sql)
         self.assertNotIn("INSERT", sql)
 
+    def test_generated_reference_requires_exact_canonical_manifest_and_feature_pins(self):
+        from research.evaluation.reference_manifests import PERSISTENCE, reference_manifest_from_pins
+        from research.evaluation.research_metrics import ResearchMetricSpec
+
+        reference = reference_manifest_from_pins(
+            method=PERSISTENCE, feature_sha256=self.receipt["sha256"],
+            training_sha256="1" * 64, metric=ResearchMetricSpec("mae"),
+        )
+        recipe = {
+            "method": PERSISTENCE, "metric": "mae", "k": None, "period": None,
+            "feature_sha256": reference.feature_sha256,
+            "training_sha256": reference.training_sha256,
+            "schema_sha256": self.receipt["schema_sha256"],
+            "workspace_version_sha256": reference.workspace_version_sha256,
+            "manifest_sha256": reference.manifest_sha256,
+        }
+        pins = {
+            "baseline_manifest": json.loads(reference.manifest_bytes),
+            "baseline_version_sha256": reference.workspace_version_sha256,
+            "baseline_manifest_sha256": reference.manifest_sha256,
+        }
+        self.cursor.fetchone.side_effect = [(1,), (True,), (self.receipt,), (True,), (recipe,)]
+        prepared = self.prepare(**pins)
+        self.assertEqual(prepared.workspace_version_sha256, reference.workspace_version_sha256)
+        self.assertEqual(prepared.artifacts[0].sha256, reference.manifest_sha256)
+        for changed in ({"feature_sha256": "0" * 64}, {"schema_sha256": "0" * 64},
+                        {"training_sha256": "0" * 64}, {"manifest_sha256": "0" * 64}):
+            with self.subTest(changed=changed):
+                self.cursor.fetchone.side_effect = [
+                    (1,), (True,), (self.receipt,), (True,), (recipe | changed,),
+                ]
+                with self.assertRaises(PermissionError):
+                    self.prepare(**pins)
+
+    def test_legacy_reference_preparation_without_generated_reference_function(self):
+        self.cursor.fetchone.side_effect = [(1,), (True,), (self.receipt,), (False,)]
+        self.assertIsNotNone(self.prepare())
+
     def test_no_current_pending_plan_or_verified_import_receipt_never_prepares(self):
         for values in ((None,), ((1,), (False,)), ((1,), (True,), (None,))):
             with self.subTest(values=values):
@@ -101,13 +139,13 @@ class PythonBaselinePreparationTests(TestCase):
             self.receipt["key"].replace(str(self.scope.project_id), str(uuid4()))},)]
         with self.assertRaises(PermissionError):
             self.prepare()
-        self.cursor.fetchone.side_effect = [(1,), (True,), (self.receipt,)]
+        self.cursor.fetchone.side_effect = [(1,), (True,), (self.receipt,), (True,), (None,)]
         with self.assertRaises(ValueError):
             self.prepare(resources=replace(self.resources, max_dataset_bytes=399))
 
     def test_unapproved_runtime_or_incompatible_requested_version_not_substituted(self):
         self.assertIsNone(self.prepare(runtime_sha256="0" * 64))
-        self.cursor.fetchone.side_effect = [(1,), (True,), (self.receipt,)]
+        self.cursor.fetchone.side_effect = [(1,), (True,), (self.receipt,), (True,), (None,)]
         request = self.proposal.runtime_request.model_copy(update={"version": "9.0"})
         self.assertIsNone(self.prepare(proposal=self.proposal.model_copy(update={"runtime_request": request})))
 
