@@ -659,7 +659,10 @@ class PostgresResearchIntake:
             from .python_evaluation_packages import infer_development_metric
 
             review = body.objective_understanding
-            scoring = infer_development_metric(body.objective, clarification_answers=review.clarification_answers)
+            prepared_reference = (generated_reference.reference if generated_reference is not None else scalar_reference)
+            scoring = infer_development_metric(body.objective,
+                verified_scalar=prepared_reference is not None and getattr(prepared_reference, "k", None) is None,
+                clarification_answers=review.clarification_answers)
             metric_name = None
             if scoring is not None:
                 metric_name = scoring.metric.removesuffix("_at_k").upper()
@@ -668,7 +671,7 @@ class PostgresResearchIntake:
             requirements = plan_requirements(
                 review, objective=body.objective, constraints=body.constraints,
                 python_draft=body.python_evaluation_draft, dataset=selected_dataset,
-                reference=chosen_reference, metric=metric_name,
+                reference=chosen_reference, metric=metric_name, prepared_reference=prepared_reference,
             )
             if requirements is not None:
                 data["required_resources"] = requirements
