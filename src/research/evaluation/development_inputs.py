@@ -85,6 +85,35 @@ def _validate_ranking_features(features, cases):
             raise ValueError("Ranking features must match the case order and candidate IDs without targets.")
 
 
+def detect_tabular_encoding(raw, columns):
+    """Detect supported numerical record encodings without inferring columns.
+
+    JSON-like inputs must parse as JSON or JSONL, never fall through to CSV.
+    Delimited inputs need exactly one separator matching the declared columns.
+    This is a format proposal only; the existing importer validates every row.
+    """
+    if type(raw) is not str or not raw.strip() or len(raw.encode("utf-8")) > MAX_BUNDLE_BYTES:
+        raise ValueError("A bounded nonempty text table is required.")
+    stripped = raw.lstrip()
+    if stripped.startswith("["):
+        return {"records": raw, "format": "json"}
+    if stripped.startswith("{"):
+        return {"records": raw, "format": "ndjson"}
+    matches = []
+    for delimiter in (",", "\t", ";", " "):
+        try:
+            reader = csv.reader(io.StringIO(raw, newline=""), delimiter=delimiter, strict=True)
+            header = next(reader, None)
+            if (header and len(set(header)) == len(header)
+                    and all(name.strip() for name in header) and set(columns) <= set(header)):
+                matches.append(delimiter)
+        except csv.Error:
+            continue
+    if len(matches) != 1:
+        raise ValueError("The numerical table encoding is unknown or ambiguous.")
+    return {"csv": raw, "delimiter": matches[0]}
+
+
 def _tabular_rows(table, raw, columns):
     """Read compatible text formats through one projection boundary."""
     if "csv" in table:
