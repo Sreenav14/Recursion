@@ -181,7 +181,10 @@ class ObjectiveResearchTests(unittest.TestCase):
                 self.assertEqual(synthesis["answer"], "Choose the shared store for this workspace.")
                 self.assertEqual(synthesis["assessment"], "model_self_check")
                 self.assertEqual([row["criterion"] for row in synthesis["criterion_verdicts"]], criteria)
-            self.assertEqual(len(prompts), 2 if needs else 3)
+            self.assertEqual(len(prompts), 3)
+            self.assertEqual(receipt["synthesis"]["assessment"], "model_self_check")
+            if needs:
+                self.assertTrue(prompts[-1]["open_gaps"])
             for prompt in prompts:
                 self.assertEqual(prompt["objective_understanding"]["interpretation"]["needs"], needs)
                 self.assertNotIn("needs", prompt)
@@ -253,6 +256,15 @@ class ObjectiveResearchTests(unittest.TestCase):
             budget=SimpleNamespace(max_calls=2, max_iterations=0))
         self.assertEqual(prompts[1]["evidence"], [source])
         self.assertEqual(receipt["resource_matches"][0]["source_ids"], ["chunk"])
+
+        prompts.clear()
+        receipt = conduct_objective_study(
+            plan_id=uuid4(), plan=plan, runtime=runtime, call=reuse,
+            gather=lambda key, _: [source] if key == "need-0" else [], alive=lambda: True,
+            budget=SimpleNamespace(max_calls=3, max_iterations=0))
+        self.assertEqual(receipt["synthesis"]["assessment"], "model_self_check")
+        self.assertEqual(prompts[-1]["evidence"], [source])
+        self.assertEqual(prompts[-1]["citation_audit"], receipt["citation_audit"])
 
         review["interpretation"]["needs"] = []
         url = "https://example.org/design"
