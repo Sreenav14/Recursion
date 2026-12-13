@@ -3,7 +3,8 @@
 import asyncio
 from hashlib import sha256
 import logging
-from urllib.parse import urlsplit
+import re
+from urllib.parse import quote, urlsplit
 
 from starlette.concurrency import run_in_threadpool
 
@@ -31,7 +32,22 @@ def documents(run):
         parts = urlsplit(url)
         excerpt = item["excerpt"]
         digest = sha256(excerpt.encode()).hexdigest()
-        if (len(rows) > 3 or parts.scheme != "https" or not parts.hostname or parts.hostname != item["name"]
+        kind = item.get("source_kind")
+        name_matches = parts.hostname == item["name"]
+        if kind == "publisher_deposited_abstract":
+            doi = item.get("doi")
+            name_matches = (parts.hostname == "api.crossref.org" and type(doi) is str
+                and len(doi) <= 240 and re.fullmatch(r"10\.[0-9]{4,9}/[^\s?#<>\\]+", doi) is not None
+                and parts.path == "/works/" + quote(doi, safe="/")
+                and type(item["name"]) is str and 1 <= len(item["name"].strip()) <= 240)
+        elif kind == "pdf_extracted_passage":
+            page, pages = item.get("page_number"), item.get("extracted_pages")
+            name_matches = (name_matches and type(page) is int and type(pages) is int and 1 <= page <= pages
+                and type(item.get("document_sha256")) is str
+                and re.fullmatch(r"[a-f0-9]{64}", item["document_sha256"]) is not None)
+        elif kind is not None:
+            name_matches = False
+        if (len(rows) > 3 or parts.scheme != "https" or not parts.hostname or not name_matches
                 or parts.username is not None or parts.password is not None or parts.port not in (None, 443)
                 or parts.query or parts.fragment or len(url) > 1000 or not item.get("retrieved_at")
                 or not excerpt.strip() or len(excerpt) > 2200 or item["excerpt_sha256"] != digest
@@ -41,14 +57,27 @@ def documents(run):
     return result
 
 
-def content_bytes(url, excerpt):
+def content_bytes(url, excerpt, provenance=None):
     # Retrieval times stay in run receipts so equal content hashes identically across runs.
-    return f"Public excerpt from {url}\n\n{excerpt}".encode()
+    prefix = f"Public excerpt from {url}"
+    provenance = provenance or {}
+    if provenance.get("source_kind") == "publisher_deposited_abstract":
+        prefix += f"\nPublisher-deposited abstract; DOI: {provenance['doi']}"
+    elif provenance.get("source_kind") == "pdf_extracted_passage":
+        prefix += (f"\nPDF page {provenance['page_number']} of {provenance['extracted_pages']}"
+                   f"; document SHA-256: {provenance['document_sha256']}")
+    return f"{prefix}\n\n{excerpt}".encode()
+
+
+def _source_provenance(run):
+    return {item["url"]: item for item in run.investigation.evidence.get("collected_public_sources", [])}
 
 
 def registration_status(run, catalog, scope, who, index):
-    versions = sorted(reference_ids(scope, url, sha256(content_bytes(url, excerpt)).hexdigest())[1]
-                      for url, excerpt in documents(run).items())
+    passages = documents(run)
+    provenance = _source_provenance(run)
+    versions = sorted(reference_ids(scope, url, sha256(content_bytes(url, excerpt, provenance[url])).hexdigest())[1]
+                      for url, excerpt in passages.items())
     if not versions:
         return {"status": "empty"}
     with catalog._authorized(scope.workspace_id, who) as authorized:
@@ -78,8 +107,9 @@ def register(run, catalog, scope, who, storage, index):
     if not passages:
         return {"status": "empty"}
     versions = []
+    provenance = _source_provenance(run)
     for url, excerpt in sorted(passages.items()):
-        content = content_bytes(url, excerpt)
+        content = content_bytes(url, excerpt, provenance[url])
         version = catalog.content.upload(scope, who, storage, content, None, name=url[:120],
                                          kind="text", reference_url=url)
         if version is None:
