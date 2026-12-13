@@ -6,7 +6,7 @@ import re
 from typing import Callable
 
 from ..kernel.research_contracts import ReviewedObjective
-from .public_references import collect_public_references
+from .public_references import collect_public_references, discover_scholarly_abstracts
 
 
 def _instructions(plan):
@@ -98,6 +98,18 @@ class ApprovedReferenceReader:
             named = {host for host in hosts if words.intersection(host.casefold().split(".")[:-1])}
             if named:
                 hosts = named
+        # Only the approved public reader can search an explicitly enabled
+        # index. Send reviewed literature names, not the whole objective,
+        # private passages, constraints, or evaluation inputs.
+        literature = [need.resource for need in focus if getattr(need, "kind", None) == "literature"]
+        if literature and "api.crossref.org" in hosts and not urls:
+            evidence, issues = discover_scholarly_abstracts(literature, hosts, alive=self.alive)
+            if evidence:
+                return evidence, issues
+            remaining = hosts - {"api.crossref.org"}
+            pages, failures = collect_public_references(urls, remaining,
+                objective=terms or self.plan["objective"], alive=self.alive)
+            return pages, issues + failures
         return collect_public_references(urls, hosts, objective=terms or self.plan["objective"], alive=self.alive)
 
 
