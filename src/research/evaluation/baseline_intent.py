@@ -59,7 +59,10 @@ def generated_reference_intent(objective: str, answers=None, constraints=None, *
             None,
         )
         if choice is None and not ranking:
-            seasonal = re.fullmatch(r"([1-9][0-9]{0,2})[- ]months? seasonal lag", clause.strip(), re.I)
+            seasonal = re.fullmatch(
+                r"([1-9][0-9]{0,2})[- ]months? seasonal lag"
+                r"(?: (?:on|using|as) (?!.*\b(?:or|versus|vs\.?|against)\b).+)?",
+                clause.strip(), re.I)
             if seasonal is not None:
                 period = int(seasonal.group(1))
                 if period <= _ALLOWED_PERIOD_MAX:
