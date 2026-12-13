@@ -37,6 +37,22 @@ def _predictions(proposal, features):
 
 
 class ReferenceManifestTests(unittest.TestCase):
+    def test_explicit_variable_lag_is_selected_without_dataset_specific_default(self):
+        from research.evaluation.baseline_intent import generated_reference_intent
+        from research.evaluation.reference_manifests import SEASONAL_LAG
+
+        for period in (1, 6, 12, 24, 120):
+            with self.subTest(period=period):
+                self.assertEqual(generated_reference_intent(
+                    f"Compare against a {period}-month seasonal lag on the frozen observations.",
+                    ranking=False), (SEASONAL_LAG, period))
+        for period in (0, 121, 500):
+            self.assertIsNone(generated_reference_intent(
+                f"Compare against a {period}-month seasonal lag.", ranking=False))
+        self.assertIsNone(generated_reference_intent(
+            "Compare against a 6-month seasonal lag or persistence.", ranking=False))
+
+
     def monthly_bundle(self):
         observations = {2020 * 12 + i: 400.0 + i for i in range(48)}
         return json.loads(package_monthly_observations(b"test", observations, source=MONTHLY_SOURCE))
