@@ -1941,7 +1941,7 @@ it("lets a read-only viewer request the exact saved report and refuses an unveri
   window.history.replaceState(null, "", "/w/viewer-workspace/p/viewer-project/research/viewer-report?view=code");
   render(<QueryClientProvider client={new QueryClient()}><ResearchWorkspace scope={scope} plan={plan} canApprove={false} canControl={false} /></QueryClientProvider>);
   expect(screen.queryByRole("button", { name: /Approve|Start experimentation|Cancel run/i })).not.toBeInTheDocument();
-  fireEvent.click(await screen.findByRole("button", { name: "Research report", exact: true }));
+  fireEvent.click(await screen.findByRole("button", { name: /^Research report$/ }));
   expect(await screen.findByText(/could not be verified against the server's SHA-256/)).toBeVisible();
   expect(client.downloadObjectiveReport).toHaveBeenLastCalledWith(scope, plan.id);
   expect(client.approveResearchPlan.mock.calls).toHaveLength(approvalCount);
