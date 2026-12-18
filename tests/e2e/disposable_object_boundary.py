@@ -37,8 +37,8 @@ def _run(args, payload=None, *, timeout=60):
     return result.stdout.strip()
 
 
-def validate_target(item, *, container_id, nonce, image_id):
-    """Fail before any exec unless all identity and isolation checks agree."""
+def _validate_container_identity(item, *, container_id, nonce, image_id):
+    """Common identity, immutable image and ephemeral storage checks."""
     if not (re.fullmatch(r"[0-9a-f]{64}", container_id) and re.fullmatch(r"[0-9a-f]{32}", nonce)):
         raise PermissionError("Expected exact disposable ID and approval nonce.")
     config = item.get("Config") or {}
@@ -49,15 +49,21 @@ def validate_target(item, *, container_id, nonce, image_id):
         and item.get("Image") == image_id
         and (item.get("State") or {}).get("Running") is True
         and (config.get("Labels") or {}).get(LABEL) == nonce
-        and host.get("NetworkMode") == "none"
         and (host.get("Memory") or 0) in range(1, 512 * 1024 * 1024 + 1)
         and "/var/lib/postgresql/data" in (host.get("Tmpfs") or {})
         and all(mount.get("Type") == "tmpfs" for mount in item.get("Mounts", []))
-        and not (host.get("PortBindings") or {})
-        and not any(((item.get("NetworkSettings") or {}).get("Ports") or {}).values())
         and not host.get("Privileged")
     )
     if not matches:
+        raise PermissionError("PostgreSQL target is not the exact unexposed disposable fixture.")
+
+
+def validate_target(item, *, container_id, nonce, image_id):
+    """Fail before any exec unless the SQL target has no network or ports."""
+    _validate_container_identity(item, container_id=container_id, nonce=nonce, image_id=image_id)
+    host = item.get("HostConfig") or {}
+    ports = (item.get("NetworkSettings") or {}).get("Ports") or {}
+    if host.get("NetworkMode") != "none" or (host.get("PortBindings") or {}) or any(ports.values()):
         raise PermissionError("PostgreSQL target is not the exact unexposed disposable fixture.")
 
 

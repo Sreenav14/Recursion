@@ -280,3 +280,46 @@ it("labels cached stage and verified scores as last recorded when the run refres
   expect(screen.queryByText("Last recorded status")).not.toBeInTheDocument();
   expect(screen.queryByText(/Could not refresh this run/)).not.toBeInTheDocument();
 });
+
+it("shows only verified comparisons while an independent successor queues, recovers, and scores", () => {
+  const path = "/research/test";
+  const done = { status: "succeeded", attempt: 1, evidence: null, error: null } as const;
+  const base: ResearchRun = {
+    plan_id: "test", plan_sha256: "a".repeat(64), control_state: "running", control_revision: 1,
+    investigation: done, experiment: done, registered_experiment_pending: true,
+  };
+  const first = {
+    iteration: 1, candidate_version_sha256: "b".repeat(64), status: "completed",
+    result: { cases: 16, baseline_correct: 11, candidate_correct: 9,
+      baseline_receipt_sha256: "c".repeat(64), candidate_receipt_sha256: "d".repeat(64) },
+    revision_decision: { action: "revise", candidate_version_sha256: "e".repeat(64) },
+  } as const;
+  const revised = { iteration: 2, candidate_version_sha256: "e".repeat(64) };
+  const { rerender } = render(<RunJourney run={base} path={path} experimentRequested />);
+  const liveHeading = screen.getByRole("heading", { name: "Experiment work pending" });
+  expect(liveHeading).toHaveAttribute("aria-live", "polite");
+  expect(screen.queryByLabelText("Latest verified scores")).not.toBeInTheDocument();
+
+  for (const [status, label] of [
+    ["queued", "Sandbox run queued"],
+    ["reconciling", "Checking sandbox run after an interruption"],
+    ["scoring", "Independent score in progress"],
+  ] as const) {
+    rerender(<RunJourney run={{ ...base, experiment_history: { iterations: [first, { ...revised, status }] } }}
+      path={path} experimentRequested />);
+    expect(screen.getByRole("heading", { name: label })).toBe(liveHeading);
+    expect(screen.getByRole("heading", { name: /Latest verified comparison.*Iteration 1/ })).toBeVisible();
+    const scores = within(screen.getByLabelText("Latest verified scores"));
+    expect(scores.getByText("9 / 16")).toBeVisible();
+    expect(scores.queryByText("12 / 16")).not.toBeInTheDocument();
+  }
+
+  rerender(<RunJourney run={{ ...base, registered_experiment_pending: false, experiment_history: { iterations: [
+    first, { ...revised, status: "completed", stopping_reason: "development_improvement_threshold_met",
+      result: { ...first.result, candidate_correct: 12, baseline_receipt_sha256: "1".repeat(64), candidate_receipt_sha256: "2".repeat(64) } },
+  ] } }} path={path} experimentRequested />);
+  expect(screen.getByRole("heading", { name: "Experiment complete" })).toBe(liveHeading);
+  expect(screen.getByRole("heading", { name: /Latest verified comparison.*Iteration 2/ })).toBeVisible();
+  expect(within(screen.getByLabelText("Latest verified scores")).getByText("12 / 16")).toBeVisible();
+  expect(screen.getByRole("link", { name: "View experiment evidence" })).toHaveAttribute("href", path + "?view=experiments");
+});

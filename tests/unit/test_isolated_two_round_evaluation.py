@@ -1,0 +1,76 @@
+"""Validate the synthetic UI evidence guard without running another scorer."""
+
+from copy import deepcopy
+from dataclasses import asdict, replace
+from unittest import TestCase
+from uuid import uuid4
+
+from research.evaluation.research_metrics import ResearchMetricResult
+from research.persistence.object_result_transport import OBJECT_EXECUTION_PROFILE, _expected_attempt
+from tests.e2e.isolated_two_round_evaluation import RoundEvidence, verify_two_rounds
+from . import test_object_research_metrics as fixtures
+
+
+class IsolatedTwoRoundEvidenceTests(TestCase):
+    def setUp(self):
+        self.fixture = fixtures.ObjectMetricsTests()
+        self.fixture.setUp()
+        self.plan = uuid4()
+        self.first = self.round("b", 2.5)
+        self.second = self.round("c", 0.0)
+
+    def round(self, candidate_version, score):
+        f = self.fixture
+        comparison = uuid4()
+
+        def lane(role, version):
+            template = f.lane(version, [1, 2])
+            attempt = _expected_attempt(f.scope, self.plan, comparison, role)
+            ref = replace(template.predictions, key=(f"research-results/{f.scope.workspace_id}/{f.scope.project_id}/"
+                                                     f"{attempt}/predictions/{template.predictions.sha256}"))
+            pinned = replace(template, attempt_id=attempt, predictions=ref)
+            return asdict(pinned) | {"attempt_id": str(attempt)}, pinned.receipt_sha256
+
+        baseline, baseline_receipt = lane("baseline", "a")
+        candidate, candidate_receipt = lane("candidate", candidate_version)
+        claim = {"id": str(uuid4()), "fence": 2, "execution_profile": OBJECT_EXECUTION_PROFILE,
+                 "environment": f.env.provenance(), "environment_sha256": f.env.environment_sha256,
+                 "image_digest": f.env.image_digest, "metric": "mae", "k": None, "case_count": 2,
+                 "development_split_id": str(f.split), "input_sha256": baseline["input_sha256"],
+                 "protected_cohort_sha256": "d" * 64, "runtime_version": baseline["runtime_version"],
+                 "baseline_version": "a" * 64, "candidate_version": candidate_version * 64,
+                 "baseline_receipt_sha256": baseline_receipt, "candidate_receipt_sha256": candidate_receipt,
+                 "case_object": {"bucket": "ar-benchmarks", "key": "fixture/development/cases.json",
+                                 "version_id": "exact-case-version", "sha256": "e" * 64, "size_bytes": 24},
+                 "pair": {"baseline": baseline, "candidate": candidate}}
+        result = ResearchMetricResult("mae", None, "minimize", 2, 1.0, score, score-1, 1-score,
+                                      baseline_receipt, candidate_receipt)
+        return RoundEvidence(comparison, uuid4(), "1" * 64, "2" * 64, "3" * 64, claim, result)
+
+    def verify(self, successor, *, parent="b" * 64):
+        verify_two_rounds(self.fixture.scope, self.plan, self.first, successor, parent_version=parent)
+
+    def test_exact_frozen_comparison_allows_distinct_rounds(self):
+        self.verify(self.second)
+
+    def test_successor_cannot_change_cohort_case_version_contract_or_parent(self):
+        for changes in (
+            {"claim": self.second.claim | {"protected_cohort_sha256": "e" * 64}},
+            {"claim": self.second.claim | {"case_object": self.second.claim["case_object"] | {"version_id": "another-version"}}},
+            {"feature_object_sha256": "5" * 64}, {"baseline_contract_sha256": "5" * 64},
+            {"evaluation_contract_sha256": "5" * 64},
+        ):
+            with self.subTest(fields=list(changes)), self.assertRaisesRegex(ValueError, "frozen comparison"):
+                self.verify(replace(self.second, **changes))
+        with self.assertRaisesRegex(ValueError, "candidate lineage"):
+            self.verify(self.second, parent="f" * 64)
+
+    def test_successor_cannot_reuse_parent_score_or_attempt(self):
+        with self.assertRaisesRegex(ValueError, "score does not match"):
+            self.verify(replace(self.second, result=self.first.result))
+        wrong_attempt = deepcopy(self.second.claim)
+        wrong_attempt["pair"]["candidate"] = self.first.claim["pair"]["candidate"]
+        with self.assertRaisesRegex(ValueError, "exact attempt"):
+            self.verify(replace(self.second, claim=wrong_attempt))
+        with self.assertRaisesRegex(ValueError, "fresh jobs"):
+            self.verify(replace(self.second, execution_job_id=self.first.execution_job_id))
