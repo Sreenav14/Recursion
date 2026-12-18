@@ -202,6 +202,17 @@ class ObjectiveInterpretation(Contract):
 
 class ObjectiveInterpretationView(ObjectiveInterpretation):
     declared_constraints: Annotated[list[ResearchReference], Field(max_length=12)]
+    dataset_group_features: list[Annotated[str, StringConstraints(min_length=1, max_length=160)]] | None = Field(
+        default=None, min_length=1, max_length=100, exclude_if=lambda value: value is None,
+    )
+
+    @field_validator("dataset_group_features")
+    @classmethod
+    def exact_group_feature_headers(cls, value):
+        if value is not None and (len(set(value)) != len(value)
+                                  or any(header != header.strip() or not header.isprintable() for header in value)):
+            raise ValueError("Grouping requires distinct exact predictor headers.")
+        return value
 
 
 class ReviewedObjective(Contract):

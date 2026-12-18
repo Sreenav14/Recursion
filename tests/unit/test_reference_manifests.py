@@ -78,6 +78,9 @@ class ReferenceManifestTests(unittest.TestCase):
             ("Compare against popularity over the past 30 days.", True),
             ("Use the last observation as the baseline using exponential smoothing.", False),
             ("Use popularity as the baseline over the past 30 days.", True),
+            ("Use item popularity as the baseline after excluding interactions older than 30 days.", True),
+            ("Use item popularity as the baseline, but limit training to the past 30 days.", True),
+            ("Use the last observation as the baseline, adjusted by exponential smoothing.", False),
             ("Compare against a 12-month seasonal lag using only manually curated training data.", False),
         ):
             with self.subTest(objective=objective):
@@ -88,6 +91,9 @@ class ReferenceManifestTests(unittest.TestCase):
             ranking=False), (PERSISTENCE, None))
         self.assertEqual(generated_reference_intent(
             "Compare against training-only item popularity.", ranking=True), (POPULARITY, None))
+        self.assertEqual(generated_reference_intent(
+            "Use the last training observation as the baseline, and report MAE.",
+            ranking=False), (PERSISTENCE, None))
 
     def test_reporting_mention_keeps_explicit_previous_year_comparator(self):
         objective = (

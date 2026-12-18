@@ -280,6 +280,19 @@ class ObjectiveReportTests(unittest.TestCase):
         self.assertEqual(summary["previous_development_result"]["comparison"]["candidate"], 6.5)
         self.assertIn("No final selection", " ".join(summary["limitations"]))
 
+        for specific_reason in ("revision_diagnostics_arrived_after_queue", "revision_authorization_unavailable"):
+            with self.subTest(reason=specific_reason):
+                scored_parent = first | {"stopping_reason": specific_reason,
+                                         "revision_decision": {"action": "stop", "reason": specific_reason}}
+                summary = objective_summary({}, {"iterations": [scored_parent]})
+                self.assertEqual(summary["comparison"]["candidate"], 6.5)
+                self.assertIn("The revision did not complete. No final selection was verified.", summary["limitations"])
+                self.assertNotIn("selection", summary)
+                summary = objective_summary({}, {"iterations": [scored_parent, child | {"stopping_reason": specific_reason}]})
+                self.assertEqual(summary["status"], "failed")
+                self.assertNotIn("comparison", summary)
+                self.assertEqual(summary["previous_development_result"]["comparison"]["candidate"], 6.5)
+
     def test_report_selection_requires_a_verified_score_and_explicit_candidate_stop(self):
         reason = "development_improvement_threshold_met"
         measured = {"iteration": 1, "candidate_version_sha256": "a"*64,

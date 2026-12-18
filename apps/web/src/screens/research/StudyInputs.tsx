@@ -14,13 +14,21 @@ import type { ResearchPlan } from "../../lib/research";
 export function SavedStudyInputs({ plan }: { plan: ResearchPlan }) {
   const data = plan.development_dataset;
   const documents = plan.source_version_ids ?? [];
-  if (!data && !documents.length && !plan.repo_context_id && !plan.snapshot_id) return null;
+  const grouping = plan.objective_understanding?.interpretation.dataset_group_features ?? [];
+  if (!data && !documents.length && !plan.repo_context_id && !plan.snapshot_id && !grouping.length) return null;
   return <section aria-label="Saved plan inputs" className="grid min-w-0 gap-1 text-sm">
     {data && <p className="text-muted break-words">
       Development dataset: {data.name} (version {data.version_id.slice(0, 8)})
     </p>}
     {data?.verified_source && <p className="break-words">Verified source: {data.verified_source}</p>}
-    <details>
+    {grouping.length > 0 && <div className="grid min-w-0 gap-1">
+      <p className="font-medium">Reviewed dataset grouping</p>
+      <ul aria-label="Grouping features" className="flex flex-wrap gap-x-4 gap-y-1">
+        {grouping.map(feature => <li key={feature} className="min-w-0 [overflow-wrap:anywhere]"><code>{feature}</code></li>)}
+      </ul>
+      <p className="text-muted">Keep rows with the same values for these features in the same split. This requirement does not verify that the data was split or that evaluation is ready.</p>
+    </div>}
+    {(data || documents.length > 0 || plan.repo_context_id || plan.snapshot_id) && <details>
       <summary className="cursor-pointer font-medium">Saved inputs for revision {plan.revision}</summary>
       <p className="mt-1 text-muted">These versions are attached to the plan. Attachment alone is not evidence of use in a run.</p>
       <dl className="mt-2 grid gap-2 break-all">
@@ -30,7 +38,7 @@ export function SavedStudyInputs({ plan }: { plan: ResearchPlan }) {
         {data && <><div><dt>Dataset version</dt><dd><code>{data.version_id}</code></dd></div>
           <div><dt>Dataset manifest SHA-256</dt><dd><code>{data.manifest_sha256}</code></dd></div></>}
       </dl>
-    </details>
+    </details>}
   </section>;
 }
 

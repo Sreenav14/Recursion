@@ -553,7 +553,12 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
   const canOptIntoExecution = executionConfigured && objectiveReview && !staticReview && !plan.fixture_sha256
     && !archived && plan.generate_workspace && allowModel && canUseModel && (!experimentScope || needsExperimentConsent);
   const heading = useRef<HTMLHeadingElement>(null);
-  useEffect(() => { heading.current?.focus({ preventScroll: true }); }, [plan.id]);
+  useEffect(() => {
+    // The exact iteration link takes precedence over automatic page-heading focus.
+    const focused = document.activeElement;
+    if (focused?.matches("[data-experiment-iteration]") && window.location.hash === "#" + focused.id) return;
+    heading.current?.focus({ preventScroll: true });
+  }, [plan.id]);
   useEffect(() => {
     const sync = () => { setView(currentView()); setRecordId(readRecord()); setInspecting(false); };
     window.addEventListener("popstate", sync);
@@ -1474,7 +1479,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
       </section>)}
       {view === "experiments" && objectiveReview && run.data && <ExperimentActivitySummary study={study} run={run.data} />}
       {view === "experiments" && objectiveReview && run.data?.experiment_history &&
-        <ExperimentHistory history={run.data.experiment_history} />}
+        <ExperimentHistory history={run.data.experiment_history} planId={plan.id} routeHeading={heading} />}
       {view === "experiments" && (!canRunPlan || run.data !== undefined) && (objectiveReview ? <ExperimentLaboratory study={study} execution={execution} scoredVersions={scoredVersions} path={planPath} recordId={recordId}
         selected={selectedApproaches} setSelected={setSelectedApproaches} />
         : staticReview ? <StaticDependencies review={currentRun?.experiment} /> : <Experiments evidence={evidence} />)}

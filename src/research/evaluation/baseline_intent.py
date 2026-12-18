@@ -90,11 +90,15 @@ def _explicit_targets(text):
     targets = []
     for directive in (_REFERENCE_DIRECTIVE, _ALTERNATE_COMPARISON):
         for match in directive.finditer(text):
-            tail = re.split(r"[.!?\n;]", text[match.end():], maxsplit=1)[0].strip()
+            tail = re.split(r"[.!?\n;]", text[match.end():], maxsplit=1)[0].lstrip(" ,:")
             # Keep attached modifiers after "as the baseline"; dropping them
             # would turn a modified comparator into an unqualified built-in.
-            qualifier = tail if re.match(r"^(?:on|using|over|from|with|by|for|trained|fitted)\b", tail, re.I) else ""
-            targets.append(" ".join(filter(None, (match[1], qualifier))))
+            # A separate reporting instruction does not alter the comparator.
+            qualified = re.match(
+                r"^(?:on|using|over|from|with|by|for|after|before|when|if|unless|but|"
+                r"trained|fitted|adjusted|weighted|smoothed|restricted|limited|excluding|including)\b",
+                tail, re.I)
+            targets.append(" ".join(filter(None, (match[1], tail if qualified else ""))))
     for match in _TARGET_INTRO.finditer(text):
         tail = text[match.end():].lstrip()
         clause = re.split(r"[.!?\n;]", tail, maxsplit=1)[0]

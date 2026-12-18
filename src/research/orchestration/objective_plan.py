@@ -355,6 +355,23 @@ def interpret_objective(runtime, route, body, *, scope, operation_key, admit_ope
     answered = {_section_key(item.question) for item in body.clarification_answers}
     if any(_section_key(item.question) in answered for item in result.clarifying_questions):
         raise PreviewGroundingError("The planner repeated a question you already answered.")
+    group_features = None
+    for source in sources:
+        for line in source.splitlines():
+            match = re.fullmatch(r"\s*Group split by exact predictor headers:\s*(.*)", line, re.IGNORECASE)
+            if match:
+                try:
+                    selected = json.loads(match[1])
+                    if (not isinstance(selected, list) or not 1 <= len(selected) <= 100
+                            or any(type(header) is not str or not 1 <= len(header) <= 160
+                                   or header != header.strip() or not header.isprintable() for header in selected)
+                            or len(set(selected)) != len(selected)
+                            or group_features is not None and sorted(selected) != group_features):
+                        raise ValueError
+                    group_features = sorted(selected)
+                except ValueError as error:
+                    raise PreviewGroundingError("Declare one grouping split with a JSON list of distinct exact predictor headers.") from error
     return ObjectiveInterpretationView(**(result.model_dump() | {
         "explicit_constraint_quotes": list(dict.fromkeys(quotes)), "declared_constraints": declared,
+        **({"dataset_group_features": group_features} if group_features is not None else {}),
     }))

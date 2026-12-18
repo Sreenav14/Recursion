@@ -6,6 +6,7 @@ from unittest.mock import patch
 from research.evaluation.dataset_discovery import (
     discovery_digest, public_development_source, source_diagnosis, verified_dataset_label,
 )
+from research.evaluation.catalog_table import grouping_requested
 from research.evaluation.public_catalog import CatalogRequest, HOST, ROOT, resolve_catalog
 from research.kernel import Problem
 from .test_dataset_discovery import plan
@@ -80,6 +81,37 @@ class CatalogTests(TestCase):
         groups = [{tuple(row["features"][:2]) for row in rows} for rows in data["features"].values()]
         self.assertFalse(groups[0] & groups[1])
         self.assertNotIn("final", data["features"])
+
+    def test_explicit_composite_grouping_never_guesses_or_drops_varying_predictor(self):
+        fields = [("left", "m"), ("angle", "degrees"), ("rate", "Hz"), ("height", "cm")]
+        self.record.update(num_instances=12, num_features=3, index_col=None, target_col=["height"],
+                           variables=[{"role": "Target" if name == "height" else "Feature", "name": name,
+                                       "units": unit, "type": "Integer"} for name, unit in fields])
+        responses = self.responses()
+        responses[-1] = ("left,angle,rate,height\n" + "".join(
+            f"{i},2,{rate},{i+rate}\n" for i in range(6) for rate in [1, 2])).encode()
+        objective = ("Estimate tidal height. Keep repeated configuration measurements together "
+                     "when freezing the development split to avoid leakage.")
+        for group_features, error in (((), "DATASET_GROUPING_UNRESOLVED"),
+                                      (("angle", "unknown"), "DATASET_GROUPING_INCOMPATIBLE")):
+            with patch("research.evaluation.public_catalog._read", side_effect=responses) as read:
+                with self.assertRaises(Problem) as caught:
+                    resolve_catalog(CatalogRequest(objective, ("Tidal height",), group_features=group_features))
+                self.assertEqual(caught.exception.code, error)
+                self.assertLess(read.call_count, 3)
+        with patch("research.evaluation.public_catalog._read", side_effect=responses):
+            table = resolve_catalog(CatalogRequest(objective, ("Tidal height",), group_features=("angle", "left")))
+        data = json.loads(table.content)
+        self.assertEqual(data["source"]["split"]["group_indices"], [0, 1])
+        train, dev = data["features"]["training"], data["features"]["development"]
+        self.assertFalse({tuple(r["features"][:2]) for r in train} & {tuple(r["features"][:2]) for r in dev})
+        self.assertEqual({r["features"][2] for r in dev}, {1, 2})
+
+    def test_typical_temporal_or_duplicate_checks_do_not_require_grouping_declaration(self):
+        self.assertFalse(grouping_requested("Use chronological validation to prevent data leakage."))
+        self.assertFalse(grouping_requested("Check repeated measurements and duplicate rows before training."))
+        self.assertFalse(grouping_requested("Do not use a grouped split."))
+        self.assertTrue(grouping_requested("Group by fixed equipment settings before splitting."))
 
     def test_metadata_constraints_and_tied_records_fail_closed(self):
         for kwargs in ({"target": "other"}, {"required_features": ("missing",)}):

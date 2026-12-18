@@ -167,6 +167,22 @@ class ObjectivePreviewAPI(TestCase):
         self.assertEqual(len(self.transport_input), 1)
         self.catalog.research_runs.approve.assert_not_called()
 
+    def test_exact_grouping_is_authored_and_signed_without_exposing_model_authority(self):
+        self.body["constraints"] = ['Group split by exact predictor headers: ["Wing chord", "Angle"]']
+        self.answer["explicit_constraint_quotes"] = []
+        client = self.client_for(build(self.complete))
+        response = client.post(self.path, json=self.body, headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        view = response.json()
+        receipt = view.pop("receipt")
+        self.assertEqual(view["dataset_group_features"], ["Angle", "Wing chord"])
+        endpoint = self.path.replace("objective-interpretation", "intakes")
+        tampered = view | {"dataset_group_features": ["Frequency"]}
+        result = client.post(endpoint, json={"objective": self.body["objective"], "constraints": self.body["constraints"],
+            "objective_understanding": {"interpretation": tampered}, "interpretation_receipt": receipt}, headers=self.headers)
+        self.assertEqual(result.status_code, 409, result.text)
+        self.catalog.research.create.assert_not_called()
+
     def test_pending_plan_accepts_a_matching_review_in_a_new_revision(self):
         from research.kernel.research_contracts import ResearchIntake, ResearchPlan
 

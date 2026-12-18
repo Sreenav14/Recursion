@@ -4,7 +4,7 @@ import logging
 
 from ..kernel import Problem
 from ..kernel.research_contracts import ResearchRevision
-from ..persistence.python_plan_review import PythonPlanReviewRequest
+from ..persistence.python_plan_review import PythonPlanReviewRequest, require_reviewed_grouping
 
 
 def check_setup(catalog, scope, who, plan, digest, *, allow_replay=False):
@@ -34,6 +34,9 @@ def attach_ready_import(catalog, scope, who, plan, imported):
     if (len(versions) != 1 or versions[0].id != version or versions[0].dataset_id != imported.dataset_id
             or versions[0].verification_status != "development_only" or versions[0].corpus_version_id is not None):
         return "ambiguous"
+    if getattr(latest, "objective_understanding", None):
+        with catalog.research._project(scope, who) as (cursor, _):
+            require_reviewed_grouping(cursor, scope, version, latest.model_dump(mode="json"))
     # For a superseded plan, revise may only replay the original actor's key
     # and exact payload. Its persistence guard rejects creating a new successor.
     revision = catalog.research.revise(scope, who, plan.id, ResearchRevision(
@@ -77,6 +80,8 @@ def bind_ready_setup(catalog, scope, who, plan, imported):
     """Record the explicit setup intent even when discovery reused a named input."""
     check_setup(catalog, scope, who, plan, plan.plan_sha256)
     with catalog.research._project(scope, who, write=True) as (cursor, actor):
+        if getattr(plan, "objective_understanding", None):
+            require_reviewed_grouping(cursor, scope, imported.id, plan.model_dump(mode="json"))
         ids = (scope.workspace_id, scope.project_id, actor, f"setup-v1:{plan.id}")
         cursor.execute("""
             INSERT INTO ar.content_requests

@@ -2590,6 +2590,24 @@
             "title": "Clarifying Questions",
             "type": "array"
           },
+          "dataset_group_features": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 160,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 100,
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dataset Group Features"
+          },
           "declared_constraints": {
             "items": {
               "maxLength": 1000,
@@ -2802,6 +2820,24 @@
             "maxItems": 3,
             "title": "Clarifying Questions",
             "type": "array"
+          },
+          "dataset_group_features": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 160,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 100,
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dataset Group Features"
           },
           "declared_constraints": {
             "items": {

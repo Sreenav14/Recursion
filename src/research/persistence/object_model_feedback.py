@@ -22,6 +22,7 @@ from .workspace_guest_checks import WorkspaceGuestChecks
 
 
 logger = logging.getLogger(__name__)
+_PENDING_DIAGNOSTICS = object()
 
 
 def _diagnostic_correlation(job_id: UUID, fence: int) -> tuple[str, int | str]:
@@ -49,7 +50,7 @@ def _summarize_diagnostics(rows, version):
     return tuple({"operation": op, "outcome": summary[op]} for op in sorted(summary))
 
 
-def _context(cursor, scope, plan=None):
+def _context(cursor, scope, plan=None, *, distinguish_pending=False):
     cursor.execute("SELECT ar.next_object_model_revision(%s,%s,%s)",
                    (scope.workspace_id, scope.project_id, plan))
     row = cursor.fetchone()[0]
@@ -57,7 +58,9 @@ def _context(cursor, scope, plan=None):
         return None
     rows = WorkspaceGuestChecks.read(cursor, scope, UUID(row["plan_id"]))
     diagnostics = _summarize_diagnostics(rows, row["prior_version"])
-    return None if diagnostics is None else row | {"workspace_diagnostics": diagnostics}
+    if diagnostics is None:
+        return _PENDING_DIAGNOSTICS if distinguish_pending else None
+    return row | {"workspace_diagnostics": diagnostics}
 
 
 def _prepare(scope, row, runtime):
@@ -141,9 +144,11 @@ def work_object_model_feedback(connect, scope, owner, checkpoint_context, *, obj
                            (*ids, plan, job.id, owner, job.fencing_token))
             binding = cursor.fetchone()[0]
             stage = "load_revision_context"
-            current = _context(cursor, scope, plan) if binding else None
-        if current is None:
-            queue.finish(job.id, owner, job.fencing_token, "cancelled")
+            current = _context(cursor, scope, plan, distinguish_pending=True) if binding else None
+        if current is None or current is _PENDING_DIAGNOSTICS:
+            error_code = ("object_revision_late_diagnostics" if current is _PENDING_DIAGNOSTICS
+                          else "object_revision_binding_unavailable")
+            queue.finish(job.id, owner, job.fencing_token, "cancelled", error_code=error_code)
             return True
         stage = "prepare_revision_request"
         _, comparison, evaluation, operation, digest, args = _prepare(scope, current, objective_runtime)

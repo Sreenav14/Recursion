@@ -346,10 +346,14 @@ class ObjectiveResearchTests(unittest.TestCase):
         self.assertIn({"stage": "synthesis", "reason": "synthesis_criterion_mismatch"}, receipt["model_limits"])
         self.assertTrue(receipt["hypotheses"])
 
-        for reason, max_calls, should_retry in (("output_truncated", 4, True),
-                                                ("output_truncated", 3, False),
-                                                ("invalid_structure", 4, False)):
-            with self.subTest(reason=reason, max_calls=max_calls):
+        for reason, max_calls, should_retry, retry_stop in (
+            ("output_truncated", 4, True, None),
+            ("output_truncated", 3, False, None),
+            ("invalid_structure", 4, False, None),
+            ("output_truncated", 5, True, "output_truncated"),
+            ("output_truncated", 5, True, "provider_outcome_uncertain"),
+        ):
+            with self.subTest(reason=reason, max_calls=max_calls, retry_stop=retry_stop):
                 synthesis_attempts = []
 
                 def interrupted_synthesis(route, operation, request):
@@ -359,6 +363,10 @@ class ObjectiveResearchTests(unittest.TestCase):
                     synthesis_attempts.append((operation, body, request.output_allowance))
                     if operation == "synthesis":
                         raise RejectedModelResponse(reason)
+                    if retry_stop == "provider_outcome_uncertain":
+                        raise OperationUncertainError("The concise operation has no settled result.")
+                    if retry_stop:
+                        raise RejectedModelResponse(retry_stop)
                     return reuse(route, "synthesis", request)
 
                 completed = conduct_objective_study(
@@ -374,7 +382,16 @@ class ObjectiveResearchTests(unittest.TestCase):
                     self.assertEqual({k: v for k, v in concise.items() if k != "response_instruction"}, first)
                     self.assertIn("every supplied criterion index", concise["response_instruction"])
                     self.assertNotIn("Assign just one specialist", concise["task"])
-                    self.assertIn("synthesis", completed)
+                    if retry_stop:
+                        self.assertNotIn("synthesis", completed)
+                        self.assertIn({"stage": "synthesis", "reason": retry_stop}, completed["model_limits"])
+                        self.assertIn({"operation_id": "synthesis", "reason": "output_truncated", "status": "attempted"},
+                                      completed["response_retries"])
+                        self.assertEqual(completed["research_status"], "partial")
+                        self.assertTrue(completed["hypotheses"])
+                        self.assertTrue(completed["citation_audit"])
+                    else:
+                        self.assertIn("synthesis", completed)
                 else:
                     self.assertNotIn("synthesis", completed)
                     self.assertIn({"stage": "synthesis", "reason": reason}, completed["model_limits"])

@@ -1,5 +1,6 @@
 """Prepare a bounded numeric catalog table for scalar reference evaluation."""
 import json
+import re
 from hashlib import sha256
 from math import isfinite
 
@@ -7,6 +8,21 @@ from ..kernel import fingerprint
 from .development_inputs import MAX_BUNDLE_BYTES, MAX_DEVELOPMENT_CASES, prepare_development_inputs
 from .research_metrics import MAX_ABS_NUMERIC_VALUE
 from .scalar_reference_proposal import scalar_reference_feature_schema
+
+
+def grouping_requested(*instructions):
+    """Detect a requested split that must not silently use a default grouping key."""
+    request = re.compile(
+        r"\b(?:group(?:ed|ing)?\s+by|grouped\s+split|split\s+by\s+(?:group|configuration)s?"
+        r"|keep\s+(?:all\s+)?(?:repeated\s+|same\s+|matching\s+)?configurations?(?:\s+measurements?)?\s+together)\b",
+        re.IGNORECASE,
+    )
+    for text in instructions:
+        for clause in re.split(r"[.!?;\n]", text):
+            match = request.search(clause)
+            if match and not re.search(r"\b(?:no|not|without|avoid|instead of)\b", clause[:match.start()], re.IGNORECASE):
+                return True
+    return False
 
 
 def prepare_table(headers, rows, *, target, features, source, group_features=None,

@@ -124,3 +124,51 @@ it("keeps the measured incumbent comparison when a requested revision did not co
   expect(screen.queryByText(reason)).not.toBeInTheDocument();
   expect(screen.queryByRole("heading", { name: "Iteration 2" })).not.toBeInTheDocument();
 });
+
+it("resolves a stable iteration deep link once on data arrival and again after remount", () => {
+  const original = window.location.pathname + window.location.search + window.location.hash;
+  const planId = "active-plan";
+  const history = { iterations: [first, second] };
+  const firstView = render(<ExperimentHistory history={history} planId={planId} />);
+  const href = within(screen.getByRole("navigation")).getByRole("link", { name: "Iteration 2" }).getAttribute("href")!;
+  firstView.unmount();
+  try {
+    window.history.replaceState(null, "", "/research/active-plan?view=experiments" + href);
+    const { rerender } = render(<ExperimentHistory history={{ iterations: [] }} planId={planId} />);
+    expect(document.body).toHaveFocus();
+    rerender(<ExperimentHistory history={history} planId={planId} />);
+    const iteration = screen.getByRole("heading", { name: "Iteration 2" }).closest("li")!;
+    expect("#" + iteration.id).toBe(href);
+    expect(iteration).toHaveFocus();
+    const link = within(screen.getByRole("navigation")).getByRole("link", { name: "Iteration 1" });
+    link.focus();
+    rerender(<ExperimentHistory history={{ ...history }} planId={planId} />);
+    expect(link).toHaveFocus();
+  } finally {
+    window.history.replaceState(null, "", original);
+  }
+});
+
+it.each(["heading", "button"] as const)("hands an exact initial iteration link off only from automatic route heading focus (%s)", focus => {
+  const original = window.location.pathname + window.location.search + window.location.hash;
+  const planId = "route-plan";
+  const heading = { current: null as HTMLHeadingElement | null };
+  const url = "/research/route-plan?view=experiments#experiment-route-plan-2-" + revisionSha;
+  const page = (hasIteration: boolean) => <>
+    <h1 ref={node => { heading.current = node; }} tabIndex={-1}>Saved research</h1>
+    <button type="button">Reader control</button>
+    <ExperimentHistory history={{ iterations: hasIteration ? [second] : [] }} planId={planId} routeHeading={heading} />
+  </>;
+  try {
+    window.history.replaceState(null, "", url);
+    const { rerender } = render(page(false));
+    const initialFocus = focus === "heading" ? screen.getByRole("heading", { name: "Saved research" })
+      : screen.getByRole("button", { name: "Reader control" });
+    initialFocus.focus();
+    rerender(page(true));
+    const iteration = screen.getByRole("heading", { name: "Iteration 2" }).closest("li")!;
+    expect(focus === "heading" ? iteration : initialFocus).toHaveFocus();
+  } finally {
+    window.history.replaceState(null, "", original);
+  }
+});

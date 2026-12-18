@@ -2,7 +2,7 @@ import { useId } from "react";
 import { ArrowRight, Check, Circle, Clock3, LockKeyhole } from "lucide-react";
 import type { PythonPlanReview, ResearchLane, ResearchRun } from "../../lib/research";
 import { Link } from "../../lib/router";
-import { decisionMeasurement, hasIndependentExperimentResult, hasVerifiedNumericResult, records } from "./ObjectiveRunViews";
+import { decisionMeasurement, hasIndependentExperimentResult, hasVerifiedNumericResult, records, revisionFailureDetail } from "./ObjectiveRunViews";
 import { researchRecordPath } from "./ResearchExperimentStudio";
 
 type State = "done" | "active" | "waiting" | "blocked" | "failed" | "stopped" | "paused";
@@ -189,7 +189,7 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
   const partialReview = !experimentRequested && !current && !failure && !interrupted &&
     study.state === "done" && run?.investigation.evidence?.research_status === "partial";
   const incompleteRevision = verifiedStop &&
-    (latestRound?.revision_decision?.reason ?? latestRound?.stopping_reason ?? run?.experiment_history?.stopping_reason) === "revision_request_not_completed";
+    revisionFailureDetail(latestRound?.revision_decision?.reason ?? latestRound?.stopping_reason ?? run?.experiment_history?.stopping_reason);
   const cleanupPending = run?.registered_experiment_cleanup_pending === true;
   const title = cleanupPending ? "Cancellation accepted; sandbox cleanup pending" : state === "cancelled" ? "Run canceled" : state === "paused" ? "Run paused" :
     current ? current.headline ?? current.label + " in progress" : failure ? (failure.state === "failed" ? "Work stopped during " + failure.label.toLowerCase() : failure.headline ?? failure.label + " blocked") :
@@ -224,7 +224,7 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
     ? "The current model route cannot start under the spending policy. Preparing the evaluation does not run code."
     : !run ? "This is a saved plan, not an execution."
       : !interrupted && !current && !failure && incompleteRevision
-        ? "The previous comparison has a verified score. No revised candidate was scored."
+        ? "The previous comparison has a verified score. " + incompleteRevision
       : verifiedStop ? "The latest experiment has a verified score and a recorded decision to stop."
         : !current && !interrupted && failure === study && run && laneFailureDetail(run.investigation.error)
           ? study.detail

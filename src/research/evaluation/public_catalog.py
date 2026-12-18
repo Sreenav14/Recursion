@@ -12,7 +12,7 @@ from http.client import HTTPException
 from ..kernel import Problem, fingerprint
 from ..knowledge.public_references import _approved_connection
 from .catalog_ranking import rank_candidates, _tokens
-from .catalog_table import prepare_table
+from .catalog_table import grouping_requested, prepare_table
 from .development_inputs import MAX_BUNDLE_BYTES
 
 HOST = "archive.ics.uci.edu"
@@ -39,6 +39,7 @@ class CatalogRequest:
     constraints: tuple[str, ...] = ()
     required_features: tuple[str, ...] = ()
     target: str | None = None
+    group_features: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -163,8 +164,14 @@ def resolve_catalog(request):
 
     if HOST not in _allowed_hosts():
         raise Problem(403, "DATASET_SOURCE_DISABLED", "Forbidden", "Public catalog access is disabled.")
+    if not request.group_features and grouping_requested(request.objective, *request.constraints):
+        raise Problem(409, "DATASET_GROUPING_UNRESOLVED", "Dataset grouping needs review",
+                      "Confirm the exact predictor headers to use for the requested grouped split before preparing data.")
     try:
         record, path, features, targets, identifiers = _select(request, json.loads(_read("/api/datasets/list"))["data"])
+        if request.group_features and not set(request.group_features) <= set(features):
+            raise Problem(409, "DATASET_GROUPING_INCOMPATIBLE", "Dataset grouping incompatible",
+                          "The selected table does not contain the exact predictor headers required for grouping.")
         identifier = record["uci_id"]
         units = {v["name"]: normalize("NFKC", v["units"]).strip().replace("^", "")
                  for v in record["variables"] if v["role"] != "ID" and v.get("units")}
@@ -188,7 +195,7 @@ def resolve_catalog(request):
         source = {"origin": "public_web", "reference": page, "license": "CC BY 4.0",
                   "source_sha256": sha256(raw).hexdigest()}
         source["coverage"] = _profile(record["variables"], headers, rows, features, targets[0])
-        group_features = _group_features(request, features, units, headers, rows)
+        group_features = list(request.group_features) if request.group_features else _group_features(request, features, units, headers, rows)
         content = prepare_table(headers, rows, target=targets[0], features=features, source=source,
                                 group_features=group_features, reserve_final=True, units=units)
         source = json.loads(content)["source"]

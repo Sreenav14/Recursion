@@ -118,7 +118,10 @@ def _decision(study, history):
               }):
             decision["selection"] = "candidate"
             decision["conclusion"] += " The recorded development stopping decision kept this candidate."
-        elif latest.get("stopping_reason") == "revision_request_not_completed" and "comparison" in decision:
+        elif latest.get("stopping_reason") in (
+            "revision_request_not_completed", "revision_diagnostics_arrived_after_queue",
+            "revision_authorization_unavailable",
+        ) and "comparison" in decision:
             decision["limitations"].append("The revision did not complete. No final selection was verified.")
             decision["next_step"] = "Review why the revision did not complete before authorizing another attempt."
         comparable = []

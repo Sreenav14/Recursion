@@ -17,6 +17,47 @@ class PythonPlanReviewRequest(Contract):
     fetch_public_references: bool = False
 
 
+def require_development_grouping(cursor, scope, version_id, group_features):
+    """Match the signed predictor subset against the exact validated split receipt."""
+    if not group_features:
+        return
+    cursor.execute("""
+        SELECT v.development_source->'split'
+        FROM ar.dataset_versions v
+        WHERE (v.workspace_id,v.project_id,v.id)=(%s,%s,%s)
+          AND v.status='frozen' AND v.input_kind='numeric_development'
+          AND ar.has_numeric_development_feature_receipt(
+              v.workspace_id,v.project_id,v.dataset_id,v.id,v.manifest_sha256::text)
+    """, (scope.workspace_id, scope.project_id, version_id))
+    row = cursor.fetchone()
+    split = row[0] if row else None
+    if isinstance(split, dict) and split.get("policy") == "group-hash-v1":
+        features, indices = split.get("features"), split.get("group_indices")
+        if (type(features) is list and all(type(header) is str for header in features)
+                and len(set(features)) == len(features) and type(indices) is list and indices
+                and all(type(index) is int and 0 <= index < len(features) for index in indices)
+                and len(set(indices)) == len(indices)
+                and {features[index] for index in indices} == set(group_features)):
+            return
+    raise Problem(409, "DATASET_GROUPING_INCOMPATIBLE", "Dataset grouping incompatible",
+                  "Use a frozen development dataset split by the exact predictor headers in the reviewed plan.")
+
+
+def require_reviewed_grouping(cursor, scope, version_id, plan):
+    from ..evaluation.catalog_table import grouping_requested
+
+    review = plan.get("objective_understanding") or {}
+    interpretation = review.get("interpretation") or {}
+    group_features = interpretation.get("dataset_group_features")
+    if not group_features and grouping_requested(
+        plan.get("objective", ""), *plan.get("constraints", ()), *interpretation.get("declared_constraints", ()),
+        *(answer["answer"] for answer in review.get("clarification_answers", ())),
+    ):
+        raise Problem(409, "DATASET_GROUPING_UNRESOLVED", "Dataset grouping needs review",
+                      "Confirm the exact predictor headers required for grouping before requesting independent review.")
+    require_development_grouping(cursor, scope, version_id, group_features)
+
+
 class SetupCheck(Contract):
     key: Literal["dataset", "dataset_source", "feature", "metric", "runtime", "baseline"]
     state: Literal["ready", "blocked", "waiting"]
@@ -153,14 +194,15 @@ class PythonPlanReviews:
             if not _available(cursor):
                 raise Problem(409, "PYTHON_PLAN_REVIEW_UNAVAILABLE", "Conflict", "Independent plan review is not available on this deployment.")
             cursor.execute("""
-                SELECT i.plan_sha256,(i.plan->>'revision')::bigint,i.plan->>'python_evaluation_draft',m.role
+                SELECT i.plan_sha256,(i.plan->>'revision')::bigint,i.plan->>'python_evaluation_draft',m.role,
+                       i.plan
                 FROM ar.research_intakes i JOIN ar.memberships m ON (m.workspace_id,m.user_id)=(i.workspace_id,%s)
                 WHERE (i.workspace_id,i.project_id,i.id)=(%s,%s,%s)
             """, (actor, *identity))
             row = cursor.fetchone()
             if row is None:
                 raise Problem(404, "RESOURCE_NOT_FOUND", "Not Found", "Research plan not found.")
-            digest, revision, draft, role = row
+            digest, revision, draft, role, plan = row
             if role != "owner":
                 raise Problem(403, "PYTHON_PLAN_REVIEW_OWNER_REQUIRED", "Forbidden", "A workspace owner must request independent plan review.")
             if (digest, revision) != (request.plan_sha256, request.revision):
@@ -171,6 +213,8 @@ class PythonPlanReviews:
             first = read_review(cursor, identity, digest)
             if first is not None and budget is None:
                 return read_review(cursor, identity, digest, include_authorization=True)
+            if version_id := (plan.get("development_dataset") or {}).get("version_id"):
+                require_reviewed_grouping(cursor, scope, UUID(version_id), plan)
             if first is not None and first.status in ("declined", "approval_stale"):
                 raise Problem(409, "PYTHON_AUTO_REVIEW_REJECTED", "Conflict",
                               "This plan cannot start automatically after its independent review outcome. Revise the plan first.")

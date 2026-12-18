@@ -1,10 +1,11 @@
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
-from research.kernel import Problem
-from research.orchestration.dataset_setup import continue_setup, resume_attached_review
+from research.kernel import Problem, Scope
+from research.orchestration.dataset_setup import attach_ready_import, bind_ready_setup, continue_setup, resume_attached_review
 
 
 class DatasetSetupTest(IsolatedAsyncioTestCase):
@@ -53,6 +54,32 @@ class DatasetSetupTest(IsolatedAsyncioTestCase):
         # mismatched successor is rejected even if replay returned a revision.
         self.catalog.research.revise.assert_called_once()
         self.catalog.python_plan_reviews.request.assert_not_called()
+
+    def test_named_reuse_and_automatic_attachment_reject_incompatible_frozen_groups(self):
+        self.plan.objective_understanding = True
+        self.plan.model_dump = Mock(return_value={"objective_understanding": {"interpretation": {
+            "dataset_group_features": ["sweep configuration"],
+        }}})
+        cursor = Mock()
+        cursor.fetchone.return_value = ({"policy": "group-hash-v1", "features": ["sweep configuration", "rate"],
+                                          "group_indices": [0, 1]},)
+        self.catalog.research._project.return_value = nullcontext((cursor, uuid4()))
+        args = self.catalog, Scope.parse(uuid4(), uuid4()), Mock(), self.plan, self.imported
+        for handler in (bind_ready_setup, attach_ready_import):
+            with self.subTest(handler=handler):
+                with self.assertRaises(Problem) as caught:
+                    handler(*args)
+                self.assertEqual(caught.exception.code, "DATASET_GROUPING_INCOMPATIBLE")
+        self.assertFalse(any("INSERT" in call.args[0] for call in cursor.execute.call_args_list))
+        self.catalog.research.revise.assert_not_called()
+        self.catalog.python_plan_reviews.request.assert_not_called()
+        split = ({"policy": "group-hash-v1", "features": ["sweep configuration", "rate"],
+                  "group_indices": [0]},)
+        cursor.fetchone.side_effect = [split, (self.imported.id,), split]
+        bind_ready_setup(*args)
+        self.assertEqual(attach_ready_import(*args), "review_requested")
+        self.catalog.research.revise.assert_called_once()
+        self.catalog.python_plan_reviews.request.assert_called_once()
 
     async def test_rejects_failed_or_mismatched_or_ambiguous_datasets(self):
         self.imported.status = "failed"

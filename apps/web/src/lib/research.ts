@@ -97,6 +97,7 @@ export interface ObjectiveInterpretationInput extends StudyAttachments {
 }
 
 export interface ObjectiveInterpretation {
+  dataset_group_features?: string[] | null;
   receipt?: string;
   needs?: { kind?: string | null; resource: string; purpose: string; required: boolean }[] | null;
   intent: string;

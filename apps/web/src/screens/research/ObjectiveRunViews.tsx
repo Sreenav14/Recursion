@@ -90,6 +90,17 @@ export function hasVerifiedNumericResult(result: NonNullable<NonNullable<Researc
   return true;
 }
 
+export function revisionFailureDetail(reason?: string | null): string | undefined {
+  switch (reason) {
+    case "revision_request_not_completed":
+      return "The revision did not complete. No revised candidate was scored.";
+    case "revision_diagnostics_arrived_after_queue":
+      return "A workspace diagnostic changed after the revision was queued. No revised candidate was scored.";
+    case "revision_authorization_unavailable":
+      return "Revision authorization was unavailable when the worker picked it up. No revised candidate was scored.";
+  }
+}
+
 export function experimentExecutionLabel(execution: NonNullable<ResearchRun["restricted_execution"]>) {
   if (execution.status === "completed") {
     return hasIndependentExperimentResult(execution) ? "Independent evaluation recorded" : "Execution ended without a verified score";

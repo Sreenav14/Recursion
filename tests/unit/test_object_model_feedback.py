@@ -75,6 +75,55 @@ class ObjectModelFeedbackTests(TestCase):
         queue.finish.assert_called_once_with(job.id, "test-owner", 7, "failed",
                                              error_code="object_revision_incomplete")
 
+    def test_lost_authorization_cancels_claim_before_checkpoint_or_dispatch(self):
+        from research.persistence.object_model_feedback import work_object_model_feedback
+
+        runtime, checkpoint, queue, cursor = Mock(), Mock(), Mock(), Mock()
+        queue._transaction.side_effect = lambda: nullcontext(cursor)
+        job = Mock(id=uuid4(), fencing_token=7, payload={"plan_id": str(self.plan)})
+        queue._claim.return_value = job
+        cursor.fetchone.side_effect = [(True,), (None,), (None,)]
+        module = "research.persistence.object_model_feedback"
+        with (patch(module + ".PostgresJobs", return_value=queue), patch(module + ".ObjectiveModelCalls") as calls):
+            self.assertTrue(work_object_model_feedback(Mock(), self.scope, "test-owner", checkpoint, objective_runtime=runtime))
+        queue.finish.assert_called_once_with(job.id, "test-owner", 7, "cancelled",
+                                             error_code="object_revision_binding_unavailable")
+        calls.assert_not_called()
+        checkpoint.assert_not_called()
+
+    def test_late_same_version_diagnostic_cancels_claim_before_checkpoint_or_dispatch(self):
+        # A diagnostic can arrive after the revision request was pinned.
+        # The current worker cannot represent that wait without changing its digest.
+        from research.persistence.object_model_feedback import work_object_model_feedback
+
+        runtime, checkpoint, queue, cursor = Mock(plan_route_id="existing-route"), Mock(), Mock(), Mock()
+        runtime.gateway.operation_digest.return_value = "c" * 64
+        _, comparison, evaluation, operation, digest, _ = _prepare(self.scope, self.context, runtime)
+        runtime.gateway.operation_digest.reset_mock()
+        job = Mock(id=uuid4(), fencing_token=7, payload={"plan_id": str(self.plan)}, operation_key=operation)
+        queue._transaction.side_effect = lambda: nullcontext(cursor)
+        queue._claim.return_value = job
+        cursor.fetchone.side_effect = [(True,), (self.context,), ({"request_sha256": digest},), (self.context,)]
+
+        pending = {"version_sha256": self.context["prior_version"], "operation": "python_syntax", "status": "queued"}
+        module = "research.persistence.object_model_feedback"
+        with (patch(module + ".PostgresJobs", return_value=queue),
+              patch(module + ".WorkspaceGuestChecks.read", side_effect=[[], [pending]]) as checks,
+              patch(module + ".ObjectiveModelCalls") as calls):
+            self.assertTrue(work_object_model_feedback(Mock(), self.scope, "test-owner", checkpoint, objective_runtime=runtime))
+
+        queued = [call.args for call in cursor.execute.call_args_list if "queue_object_model_revision(" in call.args[0]]
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued[0][1], (self.scope.workspace_id, self.scope.project_id, self.plan,
+                                        comparison, evaluation, operation, digest))
+        self.assertEqual(checks.call_count, 2)
+        runtime.gateway.operation_digest.assert_called_once()
+        queue.finish.assert_called_once_with(job.id, "test-owner", 7, "cancelled",
+                                             error_code="object_revision_late_diagnostics")
+        calls.assert_not_called()
+        checkpoint.assert_not_called()
+        queue.maintain_lease.assert_not_called()
+
     def test_real_worker_graph_and_local_admission_ledger_reach_synthetic_transport(self):
         self._exercise_real_graph()
 

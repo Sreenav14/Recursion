@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from pydantic import ValidationError
@@ -62,6 +62,53 @@ class ExperimentHistoryTests(TestCase):
         self.assertEqual((two.status, two.result, two.resource_usage.model_tokens), ("failed", None, 300))
         self.assertIsNone(two.resource_usage.cpu_time_ns)
         self.assertEqual(history.stopping_reason, "resources_unavailable")
+
+    def test_revision_failure_reason_requires_the_exact_fenced_receipts_and_terminal_job(self):
+        from research.kernel import Scope
+        from research.orchestration.object_research_revision import OBJECT_REVISION_JOB_TYPE, object_revision_operation
+        from research.persistence.experiment_history import _specific_revision_failure_reason
+
+        scope = Scope.parse(self.scope.workspace_id, self.scope.project_id)
+        comparison, evaluation = uuid4(), uuid4()
+        operation = object_revision_operation(scope, self.plan, comparison, evaluation, 1)
+        for stored, public in (("object_revision_late_diagnostics", "revision_diagnostics_arrived_after_queue"),
+                               ("object_revision_binding_unavailable", "revision_authorization_unavailable"),
+                               ("old_or_unknown", None), (None, None)):
+            with self.subTest(stored=stored):
+                cursor = Mock()
+                cursor.fetchall.side_effect = [[(evaluation,)], [(stored,)]]
+                self.assertEqual(_specific_revision_failure_reason(cursor, scope, self.plan, comparison, NUMERIC), public)
+                receipt_query, receipt_pins = cursor.execute.call_args_list[0].args
+                self.assertIn("execution.fencing_token-1", receipt_query)
+                self.assertIn("evaluation.status='succeeded'", receipt_query)
+                self.assertEqual(receipt_pins, (scope.workspace_id, scope.project_id, self.plan, comparison,
+                                                NUMERIC["baseline_receipt_sha256"], NUMERIC["candidate_receipt_sha256"]))
+                terminal_query, job_scope = cursor.execute.call_args_list[1].args
+                self.assertIn("fencing_token>1", terminal_query)
+                self.assertIn("lease_owner IS NULL AND lease_until IS NULL", terminal_query)
+                self.assertEqual(job_scope[:5], (scope.workspace_id, scope.project_id, operation,
+                                                 OBJECT_REVISION_JOB_TYPE, str(self.plan)))
+        for receipts in ([], [(evaluation,), (uuid4(),)]):
+            cursor = Mock()
+            cursor.fetchall.return_value = receipts
+            self.assertIsNone(_specific_revision_failure_reason(cursor, scope, self.plan, comparison, NUMERIC))
+            cursor.execute.assert_called_once()
+
+    def test_known_revision_failure_preserves_the_scored_round_and_legacy_fallback(self):
+        comparison = uuid4()
+        feedback = {"action": "revision_failed", "reason": "revision_request_not_completed"}
+        with (patch("research.persistence.experiment_history._object_round_history",
+                    return_value={"comparison_id": str(comparison), "candidate_version_sha256": "1"*64,
+                                  "result": NUMERIC}),
+              patch("research.persistence.experiment_history.object_feedback_history", return_value=feedback),
+              patch("research.persistence.experiment_history._specific_revision_failure_reason",
+                    side_effect=["revision_diagnostics_arrived_after_queue", None])):
+            for expected in ("revision_diagnostics_arrived_after_queue", "revision_request_not_completed"):
+                cursor = Cursor([phase(1, comparison, profile="research-python-v2")])
+                result = read_experiment_history(cursor, self.scope, self.plan)
+                self.assertEqual(result.stopping_reason, expected)
+                self.assertEqual(result.iterations[0].revision_decision.reason, expected)
+                self.assertEqual(result.iterations[0].numeric_result.candidate_score, 2)
 
     def test_exact_object_score_only(self):
         comparison = uuid4()

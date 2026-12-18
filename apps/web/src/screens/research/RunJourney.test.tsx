@@ -190,8 +190,11 @@ it.each([
   }
 });
 
-it("keeps the last verified comparison without presenting an incomplete revision as success", () => {
-  const reason = "revision_request_not_completed";
+it.each([
+  ["revision_request_not_completed", "The revision did not complete."],
+  ["revision_diagnostics_arrived_after_queue", "A workspace diagnostic changed after the revision was queued."],
+  ["revision_authorization_unavailable", "Revision authorization was unavailable when the worker picked it up."],
+])("keeps the last verified comparison without presenting %s as success", (reason, explanation) => {
   const lane = { status: "succeeded", attempt: 1, evidence: null, error: null } as const;
   const run: ResearchRun = {
     plan_id: "test", plan_sha256: "a".repeat(64), control_state: "running", control_revision: 1,
@@ -206,6 +209,7 @@ it("keeps the last verified comparison without presenting an incomplete revision
   render(<RunJourney run={run} path="/research/test" experimentRequested />);
   expect(screen.getByRole("heading", { name: "Revision did not complete" })).toBeVisible();
   expect(screen.getByText(/No revised candidate was scored/)).toBeVisible();
+  expect(screen.getByText((_, node) => node?.textContent?.startsWith("The previous comparison has a verified score. " + explanation) === true && node?.tagName === "P")).toBeVisible();
   expect(screen.getByText(/Last scored comparison.*stages complete/)).toBeVisible();
   const review = screen.getByRole("link", { name: "Review last scored comparison" });
   expect(review).toHaveAttribute("href", "/research/test?view=experiments");

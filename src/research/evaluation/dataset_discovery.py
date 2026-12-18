@@ -474,7 +474,8 @@ def public_development_source(plan, *, include_catalog=False):
                 and any(getattr(n, "kind", None) == "development_dataset" for n in needs)
                 and not re.search(r"https?://|\b(?:private|confidential|proprietary|time.series|forecasting)\b", limits)
                 and re.search(r"\b(?:public\w*|open data|uci)\b", objective)):
-            return CatalogRequest(objective, resources, tuple(constraints))
+            return CatalogRequest(objective, resources, tuple(constraints),
+                                  group_features=tuple(getattr(review.interpretation, "dataset_group_features", None) or ()))
     return matches[0] if len(matches) == 1 else None
 
 

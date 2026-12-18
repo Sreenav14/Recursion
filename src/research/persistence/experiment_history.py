@@ -1,6 +1,7 @@
 """Project-authorized experiment history. No evaluator-owned inputs or raw receipts."""
 
 import re
+from uuid import UUID
 
 from ..kernel.research_contracts import ResearchExperimentHistory, ResearchExperimentIteration
 from .object_result_transport import OBJECT_EXECUTION_PROFILE, ObjectResearchExecutions
@@ -11,6 +12,10 @@ _NUMERIC = ("metric", "k", "samples", "direction", "baseline_score", "candidate_
 _COUNTS = ("cases", "baseline_correct", "candidate_correct", "baseline_receipt_sha256", "candidate_receipt_sha256")
 _PENDING = {"queued", "running", "scoring", "reconciling"}
 _TERMINAL = {"completed", "failed", "cancelled"}
+_REVISION_FAILURE_REASONS = {
+    "object_revision_late_diagnostics": "revision_diagnostics_arrived_after_queue",
+    "object_revision_binding_unavailable": "revision_authorization_unavailable",
+}
 
 
 def _decision(action, reason, version):
@@ -55,6 +60,45 @@ def object_feedback_history(cursor, scope, plan_id, comparison):
                    (scope.workspace_id, scope.project_id, plan_id, comparison))
     row = cursor.fetchone()
     return row[0] if row else None
+
+
+def _specific_revision_failure_reason(cursor, scope, plan_id, comparison, numeric):
+    """Resolve only two known error codes for the exact independent first-round score."""
+    from ..orchestration.object_research_revision import OBJECT_REVISION_JOB_TYPE, object_revision_operation
+
+    baseline, candidate = numeric["baseline_receipt_sha256"], numeric["candidate_receipt_sha256"]
+    if not all(type(digest) is str and re.fullmatch(r"[a-f0-9]{64}", digest) for digest in (baseline, candidate)):
+        return None
+    cursor.execute("""
+        SELECT receipt.evaluation_job_id
+        FROM ar.restricted_execution_phases phase
+        JOIN ar.jobs execution
+          ON (execution.workspace_id,execution.project_id,execution.id)
+             =(phase.workspace_id,phase.project_id,phase.execution_job_id) AND execution.status='succeeded'
+        JOIN ar.restricted_execution_receipts receipt
+          ON (receipt.workspace_id,receipt.project_id,receipt.execution_job_id,receipt.execution_fence)
+             =(phase.workspace_id,phase.project_id,phase.execution_job_id,execution.fencing_token-1)
+        JOIN ar.jobs evaluation
+          ON (evaluation.workspace_id,evaluation.project_id,evaluation.id)
+             =(phase.workspace_id,phase.project_id,receipt.evaluation_job_id) AND evaluation.status='succeeded'
+        WHERE (phase.workspace_id,phase.project_id,phase.plan_id,phase.comparison_id)=(%s,%s,%s,%s)
+          AND phase.iteration=1
+          AND (receipt.baseline_receipt_sha256,receipt.candidate_receipt_sha256)=(%s,%s)
+    """, (scope.workspace_id, scope.project_id, plan_id, comparison, baseline, candidate))
+    rows = cursor.fetchall()
+    if len(rows) != 1 or type(rows[0][0]) is not UUID:
+        return None
+    operation = object_revision_operation(scope, plan_id, comparison, rows[0][0], 1)
+    cursor.execute("""
+        SELECT last_error_code FROM ar.jobs
+        WHERE (workspace_id,project_id,operation_key,job_type)=(%s,%s,%s,%s)
+          AND payload->>'plan_id'=%s AND status='cancelled' AND fencing_token>1
+          AND lease_owner IS NULL AND lease_until IS NULL
+          AND last_error_code=ANY(%s)
+    """, (scope.workspace_id, scope.project_id, operation, OBJECT_REVISION_JOB_TYPE,
+          str(plan_id), list(_REVISION_FAILURE_REASONS)))
+    rows = cursor.fetchall()
+    return _REVISION_FAILURE_REASONS.get(rows[0][0]) if len(rows) == 1 else None
 
 
 def read_experiment_history(cursor, scope, plan_id) -> ResearchExperimentHistory | None:
@@ -136,6 +180,9 @@ def read_experiment_history(cursor, scope, plan_id) -> ResearchExperimentHistory
             if isinstance(feedback, dict):
                 action, reason, next_candidate = (feedback.get("action"), feedback.get("reason"),
                                                    feedback.get("candidate_version_sha256"))
+                if (number == 1 and numeric is not None and action == "revision_failed"
+                        and reason == "revision_request_not_completed"):
+                    reason = _specific_revision_failure_reason(cursor, scope, plan_id, comparison, numeric) or reason
         decision = _decision(action, reason, next_candidate) if status == "completed" else None
         if decision is not None and decision["action"] == "stop":
             stop = reason

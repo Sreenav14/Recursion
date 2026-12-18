@@ -1,6 +1,6 @@
-import { useId } from "react";
+import { useEffect, useId, useRef, type RefObject } from "react";
 import type { ResearchExperimentHistory, ResearchExperimentIteration, ResearchNumericResult } from "../../lib/research";
-import { experimentExecutionLabel, hasIndependentExperimentResult, hasVerifiedNumericResult } from "./ObjectiveRunViews";
+import { experimentExecutionLabel, hasIndependentExperimentResult, hasVerifiedNumericResult, revisionFailureDetail } from "./ObjectiveRunViews";
 
 const executionDigest = /^[a-f0-9]{64}$/;
 const scoreFormat = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 7, useGrouping: false });
@@ -92,7 +92,8 @@ const labels = [
 const executionStatuses = new Set(["eligible", "queued", "running", "scoring", "reconciling", "completed", "failed", "cancelled", "blocked"]);
 
 function describeStopReason(reason: string) {
-  if (reason === "revision_request_not_completed") return "The revision did not complete. No revised candidate was scored.";
+  const revisionFailure = revisionFailureDetail(reason);
+  if (revisionFailure) return revisionFailure;
   if (reason === "owner_cancelled") return "The owner canceled this experiment.";
   if (reason === "no_admissible_model_revision") return "No eligible edit was proposed. The baseline was retained and no second experiment ran.";
   if (reason === "iteration_limit_without_threshold_improvement") return "The revised candidate missed the required improvement. The baseline was retained.";
@@ -135,8 +136,8 @@ function ExperimentIteration({ iteration, anchor, nextRevision, historyReason }:
   const iterationReason = iteration.stopping_reason !== historyReason ? iteration.stopping_reason : null;
   const revisionReason = revision?.reason !== historyReason && revision?.reason !== iterationReason ? revision?.reason : null;
   const revisionFailed = revision?.action === "stop" &&
-    (revision.reason ?? iteration.stopping_reason ?? historyReason) === "revision_request_not_completed";
-  return <li id={anchor} tabIndex={-1} className="grid min-w-0 scroll-mt-4 gap-3 border-t border-line py-4 text-sm">
+    Boolean(revisionFailureDetail(revision.reason ?? iteration.stopping_reason ?? historyReason));
+  return <li id={anchor} data-experiment-iteration tabIndex={-1} className="grid min-w-0 scroll-mt-4 gap-3 border-t border-line py-4 text-sm">
     <div className="flex flex-wrap items-start justify-between gap-2">
       <div className="grid gap-1">
         <h3 className="text-base font-semibold">Iteration {iteration.iteration}</h3>
@@ -179,12 +180,34 @@ function ExperimentIteration({ iteration, anchor, nextRevision, historyReason }:
   </li>;
 }
 
-export function ExperimentHistory({ history }: { history: ResearchExperimentHistory }) {
-  const prefix = "experiment-" + encodeURIComponent(useId()).replace(/%/g, "_");
+export function ExperimentHistory({ history, planId, routeHeading }: {
+  history: ResearchExperimentHistory; planId?: string; routeHeading?: RefObject<HTMLHeadingElement | null>;
+}) {
+  const localId = useId();
+  const prefix = "experiment-" + encodeURIComponent(planId ?? localId).replace(/%/g, "_");
+  const initialHash = useRef(typeof window === "undefined" ? "" : window.location.hash);
   const iterations = (Array.isArray(history.iterations) ? history.iterations : [])
     .filter(item => !!item && Number.isSafeInteger(item.iteration) && item.iteration > 0 &&
       executionStatuses.has(item.status) && recordedDigest(item.candidate_version_sha256))
     .sort((a, b) => a.iteration - b.iteration);
+  useEffect(() => {
+    // A copied hash can arrive before this plan's iteration data. Honor it once,
+    // without moving focus on subsequent polling or after the reader moves on.
+    const hash = initialHash.current;
+    if (!hash) return;
+    const focus = document.activeElement;
+    if (window.location.hash !== hash || (focus !== document.body && focus !== routeHeading?.current)) {
+      initialHash.current = "";
+      return;
+    }
+    const iteration = iterations.find(item => "#" + iterationAnchor(prefix, item) === hash);
+    if (!iteration) return;
+    const item = document.getElementById(iterationAnchor(prefix, iteration));
+    if (!item) return;
+    initialHash.current = "";
+    item.scrollIntoView?.({ block: "start" });
+    item.focus({ preventScroll: true });
+  }, [iterations, prefix, routeHeading]);
   if (!iterations.length && !history.stopping_reason) return null;
   const measured = iterations.filter(({ status, result, numeric_result }) =>
     status === "completed" && hasIndependentExperimentResult({ status, result, numeric_result })).length;
