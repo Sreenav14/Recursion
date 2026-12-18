@@ -14,7 +14,7 @@ from pydantic import Field, StringConstraints, TypeAdapter, model_validator
 
 from ..evaluation.research_metrics import ResearchMetricResult, ResearchMetricSpec
 from ..experiments.workspace import ExperimentalWorkspace, FilePath
-from ..intelligence.gateway import GatewayRequest
+from ..intelligence.gateway import GatewayRequest, PLAN_MAX_OUTPUT_TOKENS
 from ..kernel import Scope, fingerprint
 from ..kernel.contracts import Contract
 from .checkpoints import invoke_or_resume
@@ -26,15 +26,27 @@ OBJECT_REVISION_OUTPUT_TOKENS = 1800
 
 _OBJECT_REVISION_TASK = (
     "Review this independent development aggregate and exact editable parent source. "
+    "The candidate missed the improvement threshold. Compare scores in the metric's direction. "
+    "Inspect the implementation for a generalizable correction. Prefer a testable change "
+    "to the algorithm when supported. Stop if no defensible change exists. Never tune to the score, "
+    "hardcode outputs or make cosmetic edits. Preserve the entrypoint and input/output contract. "
     "Propose up to two complete replacement files, or stop; no new files, dependencies, "
     "data, evaluator code, isolation changes, or claimed results. Match each parent file digest. "
-    "Use only the supplied source and this aggregate; syntax review is not evidence of improvement."
+    "Use only the supplied source and this aggregate; syntax review is not evidence of improvement. "
+    "An aggregate gap is not a diagnosis. Test the hypothesis with training-only residuals or "
+    "validation when available; never fit or select on development inputs or identifiers. "
+    "Preserve data partitioning, deterministic seeds and resource bounds."
 )
 
 _MAX_ITERATIONS = 16
 _MAX_SOURCE_TEXT = 10_000
 _HASH = re.compile(r"[a-f0-9]{64}")
 Digest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
+
+
+class _WithoutDocumentation(ast.NodeTransformer):
+    def visit_Expr(self, node):
+        return None if isinstance(node.value, ast.Constant) else node
 
 
 class ObjectSourceEdit(Contract):
@@ -74,6 +86,11 @@ def _is_number(value):
     return type(value) in (int, float) and abs(value) <= 10**12 and isfinite(value)
 
 
+def _measured_improvement(result):
+    delta = result.candidate_score - result.baseline_score
+    return delta if result.direction == "maximize" else -delta
+
+
 def _verified_aggregate(result):
     if type(result) is not ResearchMetricResult:
         raise TypeError("Expected a verified development aggregate")
@@ -87,13 +104,14 @@ def _verified_aggregate(result):
     baseline, candidate, delta, improvement = values
     upper = 1 if spec.metric in ("recall_at_k", "ndcg_at_k") else 10**12
     computed = candidate - baseline
+    measured = _measured_improvement(result)
     if (not 0 <= baseline <= upper or not 0 <= candidate <= upper
-            or not isclose(delta, computed, abs_tol=1e-12)
-            or not isclose(improvement, computed if spec.direction == "maximize" else -computed, abs_tol=1e-12)):
+            or not isclose(delta, computed)
+            or not isclose(improvement, measured)):
         raise ValueError("Development score arithmetic does not match its metric")
     return {
         "metric": spec.metric, "k": spec.k, "direction": spec.direction, "samples": result.samples,
-        "baseline_score": baseline, "candidate_score": candidate, "improvement": improvement,
+        "baseline_score": baseline, "candidate_score": candidate, "improvement": measured,
     }
 
 
@@ -162,6 +180,26 @@ def _verified_diagnostics(items):
     return summary
 
 
+def _repair_contract(aggregate, minimum):
+    gain = aggregate["improvement"]
+    return {
+        "minimum_development_improvement": minimum,
+        "additional_gain_needed": max(0, minimum - gain),
+        "repair_focus": (
+            "Audit the data transformation and scoring direction before changing model complexity."
+            if gain < 0 else
+            "Check for a degenerate or baseline-equivalent prediction path and use informative inputs."
+            if gain == 0 else
+            "Preserve the measured gain and isolate one plausible residual error source."
+        ),
+    }
+
+
+def _revision_allowance(sources):
+    largest = sorted((len(row["content"]) for row in sources), reverse=True)[:2]
+    return min(PLAN_MAX_OUTPUT_TOKENS, max(OBJECT_REVISION_OUTPUT_TOKENS, 350 + sum(largest) // 3))
+
+
 def build_object_revision_request(*, result: ResearchMetricResult, prior_manifest: dict, prior_version: str,
                                   editable_paths: tuple[str, ...], minimum_improvement: float, workspace_diagnostics: tuple = ()) -> GatewayRequest:
     """Build the exact request for the fenced admission record, without any disclosure."""
@@ -173,7 +211,7 @@ def build_object_revision_request(*, result: ResearchMetricResult, prior_manifes
         "task": _OBJECT_REVISION_TASK,
         "aggregate": aggregate,
         "parent_entrypoint": prior.entrypoint,
-        "execution_contract": {"minimum_development_improvement": minimum_improvement},
+        "execution_contract": _repair_contract(aggregate, minimum_improvement),
         "editable_source": [{"path": path, "parent_file_sha256": editable_hashes[path], "content": editable[path].content}
                             for path in sorted(editable)],
     }
@@ -184,7 +222,7 @@ def build_object_revision_request(*, result: ResearchMetricResult, prior_manifes
     if len(prompt) > 18_000:
         raise ValueError("Object revision prompt exceeds the existing gateway context limit")
     return GatewayRequest(kind="plan", structured_input=prompt, structured_contract=ObjectRevisionResponse,
-                          max_output_tokens=OBJECT_REVISION_OUTPUT_TOKENS)
+                          max_output_tokens=_revision_allowance(outbound["editable_source"]))
 
 
 def verify_object_revision_request(request: GatewayRequest) -> None:
@@ -208,9 +246,10 @@ def verify_object_revision_request(request: GatewayRequest) -> None:
             candidate - baseline, aggregate["improvement"], "0" * 64, "1" * 64,
         ))
         contract = outbound["execution_contract"]
-        if (type(contract) is not dict or set(contract) != {"minimum_development_improvement"}
+        if (type(contract) is not dict or "minimum_development_improvement" not in contract
                 or not _is_number(contract["minimum_development_improvement"])
-                or contract["minimum_development_improvement"] < 0):
+                or contract["minimum_development_improvement"] < 0
+                or contract != _repair_contract(aggregate, contract["minimum_development_improvement"])):
             raise ValueError
         TypeAdapter(FilePath).validate_python(outbound["parent_entrypoint"], strict=True)
         sources = outbound["editable_source"]
@@ -218,7 +257,8 @@ def verify_object_revision_request(request: GatewayRequest) -> None:
             raise ValueError
         files = [ObjectSourceEdit.model_validate(item) for item in sources]
         paths = [file.path for file in files]
-        if (paths != sorted(set(paths)) or sum(len(file.content) for file in files) > _MAX_SOURCE_TEXT
+        if (request.output_allowance != _revision_allowance(sources)
+                or paths != sorted(set(paths)) or sum(len(file.content) for file in files) > _MAX_SOURCE_TEXT
                 or any(not file.path.endswith(".py") or "\x00" in file.content
                        or sha256(file.content.encode("utf-8")).hexdigest() != file.parent_file_sha256 for file in files)
                 or request.structured_input != json.dumps(outbound, ensure_ascii=False, allow_nan=False,
@@ -291,8 +331,9 @@ def checkpointed_object_research_revision(
             raise RuntimeError("Object revision lease is no longer active")
 
     require_active()
+    gain = _measured_improvement(result)
     if (iteration == iteration_limit or remaining_model_calls == 0
-            or (result.improvement > 0 and result.improvement >= minimum_improvement)):
+            or (gain > 0 and gain >= minimum_improvement)):
         return None
 
     binding = {
@@ -322,7 +363,13 @@ def checkpointed_object_research_revision(
                 if (edit.path not in editable or edit.parent_file_sha256 != editable_hashes[edit.path]
                         or edit.content == editable[edit.path].content):
                     raise ValueError("Object revision proposed an unapproved or unchanged source edit")
-                ast.parse(edit.content, filename=edit.path)
+                proposed = ast.parse(edit.content, filename=edit.path)
+                original = ast.parse(editable[edit.path].content, filename=edit.path)
+                # Editing docstrings or adding standalone literals changes the AST
+                # but not the computation. Preserve literals used in expressions.
+                strip = _WithoutDocumentation()
+                if ast.dump(strip.visit(proposed)) == ast.dump(strip.visit(original)):
+                    raise ValueError("Cosmetic changes cannot trigger another scored experiment")
                 edits.append(FileEdit(path=edit.path, old_sha256=edit.parent_file_sha256, content=edit.content))
             ide = CandidateWorkspaceIDE(prior_manifest, expected_version=prior_version,
                                         workspace_id=scope.workspace_id, project_id=scope.project_id)

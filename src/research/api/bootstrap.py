@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
 from collections.abc import Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -180,6 +181,9 @@ def build_configured_application(
     settings: RuntimeSettings,
     *,
     env: Mapping[str, str] | None = None,
+    reference_feature_store=None,
+    dataset_setup_transaction=nullcontext,
+    dataset_setup_scope_resolver=None,
 ) -> FastAPI:
     """Compose the FastAPI application from validated RuntimeSettings."""
     validate_api_settings(settings)
@@ -193,9 +197,9 @@ def build_configured_application(
     from .durable_reports import PostgresReportCatalog
     from .object_storage import MinioObjectStorage
 
-    from ..development.primary_profile import regular_knowledge_workspace
+    from ..development.primary_profile import regular_knowledge_workspaces
 
-    fresh_knowledge_workspace = regular_knowledge_workspace(source_env)
+    fresh_knowledge_workspace = regular_knowledge_workspaces(source_env)
     s3_client = None
     store = Store()
     if settings.api_mode is ApiMode.DURABLE and settings.storage.endpoint:
@@ -206,7 +210,7 @@ def build_configured_application(
         )
         store = Store(
             objects=MinioObjectStorage(s3_client),
-            fresh_knowledge_workspace=fresh_knowledge_workspace,
+            fresh_knowledge_workspaces=fresh_knowledge_workspace,
         )
 
     ranker = None
@@ -234,7 +238,8 @@ def build_configured_application(
         report_catalog = PostgresReportCatalog(
             connect_base,
             semantic_profile=local_vectors.profile_id if local_vectors else None,
-            source_store=store.objects if s3_client is not None else None,
+            source_store=reference_feature_store if reference_feature_store is not None else (
+                store.objects if s3_client is not None else None),
             research_initiation_outbox=(source_env.get("RECURSION_RESEARCH_INITIATION_OUTBOX") == "1"
                                         or source_env.get("KAFKA_ENABLED", "").strip().lower() in ("1", "true")),
         )
@@ -305,14 +310,53 @@ def build_configured_application(
                 ca_file=settings.search.ca_file or None,
             ),
             embedder,
-            fresh_knowledge_workspace=fresh_knowledge_workspace,
+            fresh_knowledge_workspaces=fresh_knowledge_workspace,
         )
+
+    setup_sweep_enabled = (
+        connect_base is not None and report_catalog is not None
+        and source_env.get("RECURSION_ENABLE_NUMERIC_IMPORT") == "1"
+        and (dataset_setup_scope_resolver is not None
+             or _python_phase1_available(source_env, objective_model_runtime, connect_base))
+    )
+
+    def reconcile_pending_dataset_setups():
+        from ..orchestration.dataset_setup import reconcile_dataset_setup
+
+        connector = build_role_connector(connect_base, "control")
+        scopes = set(active_commissioned_python_scopes(
+            connector, source_env, dsn=settings.database.report_catalog_dsn,
+        ) if dynamic_python_scope is not None else commissioned)
+        if dataset_setup_scope_resolver is not None:
+            scopes.update(dataset_setup_scope_resolver(connector))
+        for scope in sorted(scopes, key=lambda item: (str(item.workspace_id), str(item.project_id))):
+            try:
+                with dataset_setup_transaction():
+                    reconcile_dataset_setup(report_catalog, scope)
+            except Exception as error:
+                logging.warning("Dataset setup reconciliation paused (%s).", type(error).__name__)
+
+    async def poll_dataset_setups(stopped: asyncio.Event):
+        while not stopped.is_set():
+            try:
+                await asyncio.to_thread(reconcile_pending_dataset_setups)
+            except Exception as error:
+                logging.warning("Dataset setup scope discovery paused (%s).", type(error).__name__)
+            try:
+                await asyncio.wait_for(stopped.wait(), timeout=5)
+            except TimeoutError:
+                pass
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        stopped = asyncio.Event()
+        setup_task = asyncio.create_task(poll_dataset_setups(stopped)) if setup_sweep_enabled else None
         try:
             yield
         finally:
+            stopped.set()
+            if setup_task is not None:
+                await setup_task
             if s3_client is not None:
                 close = getattr(s3_client, "close", None)
                 if callable(close):
@@ -368,6 +412,7 @@ def build_configured_application(
         objective_model_runtime=objective_model_runtime,
         metered_objective_enabled=settings.models.enable_metered_objective_research,
         objective_public_references_enabled=bool(settings.models.objective_public_hosts),
+        objective_public_hosts=settings.models.objective_public_hosts,
         report_catalog=report_catalog,
         knowledge_index=knowledge_index,
         embedding_meter=embedding_meter,

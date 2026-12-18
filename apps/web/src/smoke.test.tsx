@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { type ReactNode, StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
@@ -25,6 +25,7 @@ function wrap(node: ReactNode) {
 describe("smoke renders", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -41,14 +42,15 @@ describe("smoke renders", () => {
     expect(screen.getByText(/\$1\.84/)).toBeTruthy();
   });
 
-  it("keeps history and sign out accessible from home and settings inside the drawer", () => {
+  it("keeps history and sign out accessible from home and settings inside the drawer", async () => {
     window.history.replaceState(null, "", "/");
     const { container } = wrap(<AppShell><h1>Research home</h1></AppShell>);
     const header = within(screen.getByRole("banner"));
-    const history = header.getByRole("link", { name: "Research history" });
+    const rail = within(screen.getByRole("complementary"));
+    const history = rail.getByRole("link", { name: "Research history" });
     expect(history).toBeVisible();
     expect(history).toHaveAttribute("href", "/history");
-    expect(header.getByRole("button", { name: "Sign out" })).toBeEnabled();
+    expect(rail.getByRole("button", { name: "Sign out" })).toBeEnabled();
 
     // jsdom does not implement the native modal methods.
     const dialog = container.querySelector<HTMLDialogElement>('dialog[aria-label="Navigation"]')!;
@@ -63,7 +65,18 @@ describe("smoke renders", () => {
     expect(drawer.getByRole("button", { name: "Sign out" })).toBeEnabled();
     fireEvent.click(drawer.getByRole("button", { name: "Close dialog" }));
     expect(trigger).toHaveAttribute("aria-expanded", "false");
-    expect(header.getByRole("button", { name: "Sign out" })).toBeVisible();
+    expect(rail.getByRole("button", { name: "Sign out" })).toBeVisible();
+    const desktop = Object.assign(new EventTarget(), { matches: false });
+    const media = vi.fn(() => desktop);
+    vi.stubGlobal("matchMedia", media);
+    fireEvent.click(trigger);
+    expect(media).toHaveBeenCalledWith("(min-width: 700px)");
+    await act(async () => {
+      desktop.matches = true;
+      desktop.dispatchEvent(new Event("change"));
+    });
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("dialog", { name: "Navigation" })).toBeNull();
   });
 
   it("auto-authenticates in React StrictMode when dev local session is enabled", async () => {

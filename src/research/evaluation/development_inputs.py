@@ -218,7 +218,7 @@ def prepare_development_inputs(content, *, source_sha256):
         raise ValueError("Provide source, feature_schema, features and development_cases.")
     source = data["source"]
     source_fields = {"origin", "reference", "license", "source_sha256"}
-    if type(source) is not dict or not source_fields <= source.keys() <= source_fields | {"coverage"}:
+    if type(source) is not dict or not source_fields <= source.keys() <= source_fields | {"coverage", "split"}:
         raise ValueError("Provide a source declaration and checksum.")
     if (source["origin"] not in ("upload", "public_web", "existing", "synthetic")
             or type(source["reference"]) is not str or not 1 <= len(source["reference"].strip()) <= 500
@@ -228,6 +228,9 @@ def prepare_development_inputs(content, *, source_sha256):
             or type(source["source_sha256"]) is not str
             or re.fullmatch(r"[0-9a-f]{64}", source["source_sha256"]) is None):
         raise ValueError("Invalid dataset origin, licensing declaration or checksum.")
+    if "split" in source and (source["origin"] != "public_web"
+                              or len(json.dumps(source, ensure_ascii=False).encode("utf-8")) > 1100):
+        raise ValueError("Catalog split declaration exceeds source limits.")
     if "coverage" in source:
         coverage = source["coverage"]
         # Counts are declarative provenance. They never establish eligibility
@@ -274,6 +277,10 @@ def prepare_development_inputs(content, *, source_sha256):
             feature_sha256=sha256(feature_bytes).hexdigest(), training_sha256=training_sha,
             training_count=len(training), development_count=len(development),
         ).model_dump(mode='json'))
+    if "split" in source:
+        if attestation is None:
+            raise ValueError("A grouped split requires scalar reference inputs.")
+        _validate_group_split(source, features, cases)
     case_bytes = _json(cases)
     schema_sha = fingerprint(schema)
     features_sha, cases_sha = sha256(feature_bytes).hexdigest(), sha256(case_bytes).hexdigest()
@@ -282,3 +289,38 @@ def prepare_development_inputs(content, *, source_sha256):
                             "features_sha256": features_sha, "cases_sha256": cases_sha})
     return PreparedDevelopmentInputs(feature_bytes, case_bytes, schema_sha, len(cases), manifest, features_sha,
                                      cases_sha, media_type, _json(source), attestation)
+
+
+def _validate_group_split(source, features, cases):
+    """Check released groups; a final digest is a commitment, never a scoring grant."""
+    split = source["split"]
+    if type(split) is not dict or set(split) != {
+        "policy", "features", "target", "units", "group_indices", "counts", "group_counts",
+        "duplicate_rows", "final_sha256", "sha256",
+    } or split["policy"] != "group-hash-v1":
+        raise ValueError("Invalid group split policy.")
+    names, units, keys = split["features"], split["units"], split["group_indices"]
+    if (type(names) is not list or not names or type(units) is not list or len(units) != len(names)+1
+            or any(type(s) is not str or not s.isprintable() for s in [*names, split["target"], *units])
+            or any(not s.strip() for s in [*names, split["target"]])
+            or len(set(names + [split["target"]])) != len(names)+1
+            or type(keys) is not list or not keys
+            or any(type(i) is not int or not 0 <= i < len(names) for i in keys) or keys != sorted(set(keys))):
+        raise ValueError("Invalid group columns.")
+    train, dev = features["training"], features["development"]
+    groups = []
+    for rows in (train, dev):
+        if any(type(r["features"]) is not list or len(r["features"]) != len(names) for r in rows):
+            raise ValueError("Split schema does not match predictors.")
+        groups.append({tuple(row["features"][i] for i in keys) for row in rows})
+    counts, sizes = split["counts"], split["group_counts"]
+    if (groups[0] & groups[1] or any(type(v) is not list or len(v) != 3
+            or any(type(i) is not int or i < 1 for i in v) for v in (counts, sizes))
+            or sum(counts) > 2 * MAX_DEVELOPMENT_CASES or counts[:2] != [len(train), len(dev)]
+            or sizes[:2] != list(map(len, groups)) or sizes[2] > counts[2]
+            or sizes[1:] != [max(1, round(sum(sizes)*.2))]*2
+            or type(split["duplicate_rows"]) is not int or not 0 <= split["duplicate_rows"] < sum(counts)
+            or type(split["final_sha256"]) is not str or not re.fullmatch("[a-f0-9]{64}", split["final_sha256"])
+            or split["sha256"] != fingerprint([source["source_sha256"],
+                {k:v for k,v in split.items() if k != "sha256"}, train, dev, cases])):
+        raise ValueError("Overlapping groups or incompatible partition receipt.")

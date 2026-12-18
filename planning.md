@@ -113,3 +113,8 @@ Project-scoped S3 publication and restart checks passed. Confirm the normal runt
 
 ## 2026-12-13 · Live confirmation
 Use the existing evaluator worker and advisory measurement lock for approved bundled confirmations. Pass workspace IDs from shared research discovery at startup and recheck active projects at poll time. A newly created workspace needs a scope refresh on restart. Keep independent Python and NOAA acceptance separate.
+
+### 2026-12-13 · Review to execution
+Resolve comparator intent from saved requirements, restrict artifact access to enrolled projects, and bind approval to exact inputs. Require sandbox receipts and independent scores before declaring live acceptance.
+- Bind interactive preview spend to the displayed token allowance and keep pending save available on truncation.
+2026-12-14 · Keep technology approval in the root. Move measurable boundaries to offline checks.

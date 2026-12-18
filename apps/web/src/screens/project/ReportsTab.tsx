@@ -19,8 +19,16 @@ export function ReportsTab({ scope, durable = false, archived = false }: {
 
   return (
     <div className="grid gap-8">
+      {durable && <section aria-label="Research reports" className="grid min-w-0 gap-2">
+        <h2 className="studio-heading">Research reports</h2>
+        <p className="text-sm text-muted">Open a saved plan and choose Outputs to inspect the report, evidence and files available for that revision.</p>
+        <Link className="inline-flex min-h-10 w-fit items-center gap-2 text-sm font-semibold text-brand underline underline-offset-4"
+          to={`/w/${encodeURIComponent(scope.workspaceId)}/p/${encodeURIComponent(scope.projectId)}`}>
+          Browse research plans <ArrowRight size={15} aria-hidden />
+        </Link>
+      </section>}
       <section aria-label="Campaign reports" className="studio-panel grid gap-3 p-4 sm:p-5">
-        <h2 className="text-[15px] font-semibold">Campaign reports</h2>
+        <h2 className="text-[15px] font-semibold">Retrieval campaign reports</h2>
         <p className="text-sm text-muted">Open a completed campaign to see its decision and check whether its report is ready to download.</p>
         {campaigns.isPending ? (
           <SkeletonRows rows={2} />

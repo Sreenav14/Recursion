@@ -14,6 +14,7 @@ class PythonPlanReviewRequest(Contract):
     revision: PlanRevision
     model_budget: ObjectiveModelBudget | None = None
     accept_metered_usage: bool = False
+    fetch_public_references: bool = False
 
 
 class SetupCheck(Contract):
@@ -22,7 +23,14 @@ class SetupCheck(Contract):
     detail: str
 
 
+class DatasetSetupView(Contract):
+    import_id: UUID
+    status: Literal["queued", "ready", "failed"]
+    successor_plan_id: UUID | None = None
+
+
 class PythonPlanReviewView(Contract):
+    dataset_setup: DatasetSetupView | None = None
     setup_checks: list[SetupCheck] | None = None
     status: Literal["pending", "approved", "declined", "approval_stale"]
     reason: Literal["no_approved_dataset", "no_approved_baseline", "policy_mismatch", "out_of_scope"] | None
@@ -53,13 +61,20 @@ def authorization_available(cursor):
     return cursor.fetchone() == (True,)
 
 
+def public_consent_available(cursor):
+    cursor.execute("""SELECT EXISTS(SELECT 1 FROM pg_attribute
+           WHERE attrelid=to_regclass('ar.python_plan_authorizations')
+             AND attname='public_hosts_sha256' AND NOT attisdropped)""")
+    return cursor.fetchone() == (True,)
+
+
 def read_authorization(cursor, identity, digest):
     if not authorization_available(cursor):
         return None
     cursor.execute("""
         SELECT a.model_runtime_sha256,a.model_budget,a.authorized_by,
             CASE WHEN r.plan_id IS NOT NULL THEN 'started' WHEN v.plan_id IS NOT NULL THEN 'revoked'
-                 WHEN a.expires_at<=clock_timestamp() THEN 'expired' ELSE 'authorized' END
+                 WHEN a.expires_at<=clock_timestamp() THEN 'expired' ELSE 'authorized' END, to_jsonb(a)->>'public_hosts_sha256'
         FROM ar.python_plan_authorizations a
         LEFT JOIN ar.python_plan_authorization_revocations v USING(workspace_id,project_id,plan_id,plan_sha256)
         LEFT JOIN ar.research_runs r USING(workspace_id,project_id,plan_id,plan_sha256)
@@ -68,8 +83,9 @@ def read_authorization(cursor, identity, digest):
     return cursor.fetchone()
 
 
-def validate_automatic_budget(budget):
-    if (budget.max_spend_micros != 0 or budget.max_calls is None or not 4 <= budget.max_calls <= 6
+def validate_automatic_budget(budget, *, metered_consent=False):
+    if (budget.local_aggregate_opt_out and (not metered_consent or budget.specialist_budget is not None)
+            or budget.max_spend_micros != 0 or budget.max_calls is None or not 4 <= budget.max_calls <= 6
             or budget.max_tokens > 24_000 or budget.max_iterations > 1):
         raise Problem(422, "PYTHON_AUTO_BUDGET_INVALID", "Validation Failed",
                       "Authorize local research with 4–6 calls, at most 24,000 tokens and one follow-up.")
@@ -106,13 +122,30 @@ class PythonPlanReviews:
             row = cursor.fetchone()
             return read_review(cursor, identity, row[0], include_authorization=True) if row else None
 
-    def request(self, scope, who, plan_id, request, *, model_runtime_sha256=None):
+    def automatic_consent_ready(self, scope, who, *, public=False):
+        with self._project(scope, who) as (cursor, actor):
+            cursor.execute("""SELECT EXISTS (
+                SELECT 1 FROM ar.projects p
+                JOIN ar.memberships m ON m.workspace_id=p.workspace_id
+                WHERE (p.workspace_id,p.id)=(%s,%s) AND p.status='active'
+                  AND m.user_id=%s AND m.role='owner')""", (scope.workspace_id, scope.project_id, actor))
+            return (cursor.fetchone() == (True,) and _available(cursor)
+                    and authorization_available(cursor) and (not public or public_consent_available(cursor)))
+
+    def public_consent_ready(self, scope, who):
+        return self.automatic_consent_ready(scope, who, public=True)
+
+    def request(self, scope, who, plan_id, request, *, model_runtime_sha256=None, public_hosts_sha256=None):
         from .research_intake import require_current_plan
 
         identity = (scope.workspace_id, scope.project_id, plan_id)
         budget = request.model_budget
+        if request.fetch_public_references and (budget is None or not public_hosts_sha256):
+            raise Problem(409, "PYTHON_PUBLIC_REFERENCES_UNAVAILABLE", "Conflict",
+                          "Public references require an exact bounded authorization and configured public destinations.")
+        public_hosts_sha256 = public_hosts_sha256 if request.fetch_public_references else None
         if budget is not None:
-            validate_automatic_budget(budget)
+            validate_automatic_budget(budget, metered_consent=request.accept_metered_usage)
             if not model_runtime_sha256 or not re.fullmatch(r"[a-f0-9]{64}", model_runtime_sha256):
                 raise Problem(409, "PYTHON_AUTO_MODEL_UNAVAILABLE", "Conflict",
                               "An approved local model configuration is required for automatic start.")
@@ -163,14 +196,21 @@ class PythonPlanReviews:
             import json
 
             budget_data = budget.model_dump(mode="json")
-            cursor.execute("""
+            column, placeholder, public_args = "", "", ()
+            if public_hosts_sha256:
+                if not public_consent_available(cursor):
+                    raise Problem(409, "PYTHON_PUBLIC_REFERENCES_UNAVAILABLE", "Conflict",
+                                  "Durable public reference consent is unavailable on this database version.")
+                column, placeholder, public_args = ",public_hosts_sha256", ",%s", (public_hosts_sha256,)
+
+            cursor.execute(f"""
                 INSERT INTO ar.python_plan_authorizations
-                    (workspace_id,project_id,plan_id,plan_sha256,model_runtime_sha256,authorized_by,model_budget)
-                VALUES (%s,%s,%s,%s,%s,%s,%s::jsonb)
+                    (workspace_id,project_id,plan_id,plan_sha256,model_runtime_sha256,authorized_by,model_budget{column})
+                VALUES (%s,%s,%s,%s,%s,%s,%s::jsonb{placeholder})
                 ON CONFLICT (workspace_id,project_id,plan_id) DO NOTHING
-            """, (*identity, digest, model_runtime_sha256, actor, json.dumps(budget_data)))
+            """, (*identity, digest, model_runtime_sha256, actor, json.dumps(budget_data), *public_args))
             existing = read_authorization(cursor, identity, digest)
-            if not existing or existing[:3] != (model_runtime_sha256, budget_data, actor) or existing[3] != "authorized":
+            if existing != (model_runtime_sha256, budget_data, actor, "authorized", public_hosts_sha256):
                 raise Problem(409, "PYTHON_AUTO_AUTHORIZATION_CHANGED", "Conflict",
                               "The automatic start authorization is immutable. Open a new plan revision to change it.")
             return saved.model_copy(update={"automatic_start": "authorized"})

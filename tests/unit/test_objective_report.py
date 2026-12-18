@@ -79,8 +79,8 @@ class ObjectiveReportTests(unittest.TestCase):
         self.assertIn("completed assignment", summary["next_step"])
 
     def test_quotes_and_proposed_results_cannot_prove_improvement(self):
-        study = {"specialists": [{"evidence": [{"id": "verified"}]}], "citation_audit": [{"claims": [
-            {"quote_matched": True, "evidence_id": "verified"},
+        study = {"specialists": [{"evidence": [{"id": "verified", "excerpt": "A retained source passage."}]}], "citation_audit": [{"claims": [
+            {"quote_matched": True, "evidence_id": "verified", "quote": "A retained source passage."},
             {"quote_matched": False, "evidence_id": "missing"},
         ]}], "resource_matches": [{"resource": "Coastal data", "required": True, "source_ids": []},
                                   {"resource": "Optional", "required": False}],
@@ -91,6 +91,27 @@ class ObjectiveReportTests(unittest.TestCase):
         self.assertEqual(summary["unverified_source_ids"], ["missing"])
         self.assertEqual(summary["missing_required_sources"], ["Coastal data"])
         self.assertIn("Supply", summary["next_step"])
+
+    def test_public_source_quotation_requires_current_retained_excerpt(self):
+        quote = "Transactions can read a snapshot."
+        for excerpt, recorded, matched in (
+            ("Transactions  can read a snapshot.", True, 1),
+            ("The content was replaced.", True, 0),
+            (None, True, 0),
+            (quote, False, 0),
+        ):
+            with self.subTest(excerpt=excerpt, recorded=recorded):
+                study = _conceptual_study("met")
+                source = {"id": "public", "url": "https://example.org/docs", "content_type": "text/html"}
+                if excerpt is not None:
+                    source["excerpt"] = excerpt
+                study["collected_public_sources"] = [source]
+                study["citation_audit"] = [{"claims": [
+                    {"evidence_id": "public", "quote": quote, "quote_matched": recorded},
+                ]}]
+                summary = objective_summary(study, None)
+                self.assertEqual(summary["quotation_checks"], {"matched": matched, "unverified": 1 - matched})
+                self.assertEqual(summary["status"], "answer_produced" if matched else "answer_needs_review")
 
     def test_missing_source_receipt_invalidates_previous_match(self):
         study = {"citation_audit": [{"claims": [{"quote_matched": True, "evidence_id": "removed"}]}],
@@ -125,6 +146,19 @@ class ObjectiveReportTests(unittest.TestCase):
             self.assertIn("development samples only", summary["limitations"][0])
             self.assertNotIn("private", str(summary))
             self.assertIn("holdout" if status == "improved" else "baseline", summary["next_step"])
+
+    def test_small_measured_gain_does_not_override_the_independent_stop_decision(self):
+        row = {"iteration": 2, "candidate_version_sha256": "a"*64,
+               "baseline_version_sha256": "d"*64, "status": "completed",
+               "stopping_reason": "iteration_limit_without_threshold_improvement",
+               "numeric_result": {"metric": "rmse", "samples": 20, "direction": "minimize",
+                   "baseline_score": 10.0, "candidate_score": 9.9, "candidate_minus_baseline": -0.1,
+                   "baseline_receipt_sha256": "b"*64, "candidate_receipt_sha256": "c"*64}}
+        summary = objective_summary({}, {"iterations": [row]})
+        self.assertEqual(summary["status"], "improved")
+        self.assertEqual(summary["selection"], "baseline")
+        self.assertIn("baseline was retained", summary["conclusion"])
+        self.assertNotIn("adopting", summary["next_step"])
 
     def test_newer_attempt_supersedes_earlier_development_score(self):
         first = {"iteration": 1, "candidate_version_sha256": "a"*64, "status": "completed",

@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 import unittest
 
+from research.evaluation.baseline_intent import generated_reference_intent, requires_selected_reference
 from research.evaluation.movie_ranking import synthetic_bundle
 from research.evaluation.noaa_monthly_co import package_monthly_observations
 from research.evaluation.noaa_monthly_co2 import SOURCE as MONTHLY_SOURCE
@@ -38,9 +39,6 @@ def _predictions(proposal, features):
 
 class ReferenceManifestTests(unittest.TestCase):
     def test_explicit_variable_lag_is_selected_without_dataset_specific_default(self):
-        from research.evaluation.baseline_intent import generated_reference_intent
-        from research.evaluation.reference_manifests import SEASONAL_LAG
-
         for period in (1, 6, 12, 24, 120):
             with self.subTest(period=period):
                 self.assertEqual(generated_reference_intent(
@@ -51,6 +49,129 @@ class ReferenceManifestTests(unittest.TestCase):
                 f"Compare against a {period}-month seasonal lag.", ranking=False))
         self.assertIsNone(generated_reference_intent(
             "Compare against a 6-month seasonal lag or persistence.", ranking=False))
+
+    def test_constant_persistence_uses_exact_existing_last_observation_recipe(self):
+        clause = "constant persistence using the last valid training observation"
+        negative_scope = " The evaluator owns development labels; no sandbox internet or extra dependencies."
+        self.assertEqual(generated_reference_intent(
+            f"Compare the candidate against {clause}." + negative_scope, ranking=False), (PERSISTENCE, None))
+        self.assertEqual(generated_reference_intent(
+            "Compare the candidate against the last training observation." + negative_scope, ranking=False),
+            (PERSISTENCE, None))
+        self.assertTrue(requires_selected_reference(f"Compare against {clause}."))
+        for wording in (
+            f"Compare against {clause} or a 12-month seasonal lag.",
+            f"Compare against {clause}. Compare against a 12-month seasonal lag.",
+            f"Compare against {clause}. Do not use persistence.",
+            f"Compare against {clause}. Avoid the last valid training observation.",
+            f"Compare against {clause} using only hand-selected data.",
+            "Compare against constant persistence using the last valid development observation.",
+        ):
+            with self.subTest(wording=wording):
+                self.assertIsNone(generated_reference_intent(wording, ranking=False))
+        self.assertIsNone(generated_reference_intent(f"Compare against {clause}.", ranking=True))
+
+    def test_reporting_mention_keeps_explicit_previous_year_comparator(self):
+        objective = (
+            "Forecast monthly Mauna Loa atmospheric CO2 using the public NOAA monthly average CO2 dataset. "
+            "Build a Python forecasting model using earlier monthly observations. "
+            "Compare against the same month of the previous year on the latest 12 available months. "
+            "Minimize MAE in ppm."
+        )
+        for suffix in ("", " Report the error, whether the model improved over the seasonal baseline, and limitations."):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(generated_reference_intent(objective + suffix, ranking=False), (SEASONAL_LAG, 12))
+        self.assertEqual(generated_reference_intent(
+            "Use the same month last year for the baseline.", ranking=False), (SEASONAL_LAG, 12))
+        self.assertEqual(generated_reference_intent(
+            "Benchmark the new model against a 6-month seasonal lag.", ranking=False), (SEASONAL_LAG, 6))
+
+    def test_delegated_comparison_does_not_override_named_comparators(self):
+        objective = "Compare alternatives against suitable baselines, and report findings."
+        self.assertFalse(requires_selected_reference(objective))
+        self.assertTrue(requires_selected_reference(objective, constraints=["Use a linear baseline."]))
+        self.assertTrue(requires_selected_reference("Compare against suitable baselines, including linear regression."))
+        self.assertTrue(requires_selected_reference("Compare against an existing comparator."))
+
+    def test_training_only_provenance_is_not_a_named_baseline(self):
+        self.assertFalse(requires_selected_reference(
+            "Compare a reproducible candidate with a simple training-only baseline "
+            "using independently scored MAE on unseen development records."))
+        for text in (
+            "Compare against a training-only linear regression baseline.",
+            "Compare against a training-only baseline using Ridge.",
+            "Compare against a simple training-only baseline using MAE or an asymmetric loss.",
+            "Compare against a training-only baseline with an externally pretrained model.",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(requires_selected_reference(text))
+
+
+    def test_delegated_training_comparator_preserves_group_split_tail(self):
+        text = ("Compare a reproducible candidate with a simple training-only baseline by independently "
+                "scored MAE, keeping complete entity groups separate across training and development.")
+        self.assertFalse(requires_selected_reference(text))
+        self.assertTrue(requires_selected_reference(text.replace("baseline by", "ridge baseline by")))
+        self.assertTrue(requires_selected_reference(text[:-1] + " or use Ridge."))
+
+    def test_canonical_training_target_median_only_for_compatible_explicit_loss(self):
+        objective = "Conduct reproducible experiments against appropriate baselines. Compare MAE."
+        exact = [{"answer": "Use the already approved CPU-only Python runtime, training-target median "
+                            "baseline and independent development MAE."}]
+        self.assertFalse(requires_selected_reference(objective, exact))
+        for text in (
+            "Use a conditional training-target median as the baseline.",
+            "Use a median by feature group as the baseline.",
+            "Use training-target median as the baseline. Compare RMSE.",
+            "Use training-target median as the baseline. Never use a median.",
+            "Use training-target median as the baseline. Compare against Ridge.",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(requires_selected_reference(objective, [{"answer": text}]))
+        self.assertTrue(requires_selected_reference(
+            "Use training-target median as the baseline.", [{"answer": "Compare RMSE instead."}]))
+
+    def test_training_set_median_with_exact_scoring_tail_is_not_custom(self):
+        text = ("Compare against the training-set median using independently scored MAE "
+                "on the frozen development cohort. Fit regularized polynomial models.")
+        self.assertFalse(requires_selected_reference(text))
+        for modified in (text.replace("training-set median", "conditional training-set median"),
+                         text.replace("MAE", "RMSE"),
+                         text.replace("cohort.", "cohort or use Ridge."),
+                         text + " Use Ridge for the baseline."):
+            self.assertTrue(requires_selected_reference(modified))
+
+    def test_training_set_median_accepts_scoring_the_same_bounded_count(self):
+        text = ("Compare with the training-set median by independently scoring MAE "
+                "on the same 215 development cases.")
+        self.assertFalse(requires_selected_reference(text))
+        for alternative in (
+            text.replace("215", "1001"), text.replace("development", "external"),
+            text.replace("training-set median", "groupwise training-set median"),
+            text.replace("development cases.", "development cases or validate Ridge."),
+            text.replace("MAE", "RMSE"),
+            text + " The baseline should be Ridge.",
+        ):
+            self.assertTrue(requires_selected_reference(alternative))
+
+    def test_unsupported_explicit_reference_is_never_replaced_by_popularity(self):
+        for text in (
+            "Benchmark against matrix factorization.",
+            "Use matrix factorization for the baseline.",
+            "Use a random ranker baseline.",
+            "The comparator should be a nearest-neighbor model.",
+        ):
+            for args in ((text, None, None), ("Evaluate NDCG@10.", [{"answer": text}], None),
+                         ("Evaluate NDCG@10.", None, [text])):
+                with self.subTest(args=args):
+                    self.assertTrue(requires_selected_reference(*args))
+                    self.assertIsNone(generated_reference_intent(*args, ranking=True))
+        self.assertIsNone(generated_reference_intent(
+            "Compare against item popularity. Use matrix factorization for the baseline.", ranking=True))
+        self.assertEqual(generated_reference_intent(
+            "Benchmark against item popularity. Report limitations.", ranking=True), (POPULARITY, None))
+        self.assertEqual(generated_reference_intent(
+            "Measure Recall@10 on the development observations.", ranking=True), (POPULARITY, None))
 
 
     def monthly_bundle(self):

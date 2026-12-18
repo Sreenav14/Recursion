@@ -22,8 +22,23 @@ const laneCopy: Record<ResearchLane["status"], string> = {
   succeeded: "Results saved", failed: "Worker reported a failure", cancelled: "Work canceled",
 };
 
+function modelFailureDetail(error: ResearchLane["error"]): string | undefined {
+  switch (error) {
+    case "objective_model_outcome_uncertain":
+      return "The model call's outcome and usage could not be confirmed. Check its receipt before retrying.";
+    case "objective_model_provider_configuration_rejected":
+      return "The model route could not run with the current provider configuration. Check the configured provider and account before retrying.";
+    case "objective_model_provider_request_or_response_rejected":
+      return "The model request failed or the reply was unusable. Inspect the investigation before retrying.";
+    case "objective_model_route_or_provider_failed":
+      return "The worker could not complete a usable model response. Inspect the investigation before retrying.";
+  }
+}
+
 function describeLane(lane?: ResearchLane | null): Pick<Step, "state" | "detail"> {
-  return lane ? { state: laneStatus[lane.status], detail: laneCopy[lane.status] } : { state: "waiting", detail: "No recorded activity" };
+  if (!lane) return { state: "waiting", detail: "No recorded activity" };
+  const detail = (lane.status === "failed" ? modelFailureDetail(lane.error) : undefined) ?? laneCopy[lane.status];
+  return { state: laneStatus[lane.status], detail };
 }
 
 const scoreFormat = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 7, useGrouping: false });
@@ -94,12 +109,13 @@ function executionSteps(run?: ResearchRun | null): [Step, Step] {
   const status = execution?.status;
   const result = hasIndependentExperimentResult(execution ? { ...execution, status: execution.status === "reconciling" ? "running" : execution.status } : undefined);
   const registeredPending = run?.registered_experiment_pending;
+  const cleanupPending = run?.registered_experiment_cleanup_pending === true;
   const blocker = status === "blocked" && !latest ? preSandboxBlocker(run) : undefined;
   const sandbox: Step = { label: "Sandbox run", view: "sandboxes", headline: blocker?.headline,
     state: status === "completed" || status === "scoring" ? "done" :
       status === "failed" ? "failed" : status === "blocked" ? "blocked" : status === "cancelled" ? "stopped" :
       status === "running" || status === "queued" || status === "reconciling" ? "active" : "waiting",
-    detail: status === "completed" || status === "scoring" ? "Execution recorded" :
+    detail: cleanupPending ? "Cancellation accepted; waiting for sandbox cleanup" : status === "completed" || status === "scoring" ? "Execution recorded" :
       status === "running" ? "Candidate is running" : status === "queued" ? "Waiting for a sandbox worker" :
       status === "reconciling" ? "Checking execution state" : status === "blocked" ? (blocker?.detail ?? "Execution requirements are not met") :
       status === "failed" ? "The experiment failed" : status === "cancelled" ? "Experiment canceled" :
@@ -129,6 +145,15 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
       review?.status === "pending" ? "Review request saved" : "No evaluator approval recorded",
   };
   if (review?.evaluation_package_status === "package_requested" && review.status === "pending") prep.state = "active";
+  const setup = !run && experimentRequested && review?.status === "pending" ? review.dataset_setup : null;
+  if (setup) {
+    prep.state = setup.successor_plan_id ? "done" : setup.status === "failed" ? "failed" : "active";
+    prep.label = "Dataset preparation";
+    prep.detail = setup.successor_plan_id ? "New revision saved. Open the revised plan for independent review."
+      : setup.status === "failed" ? "Check the failed import under Project resources → Benchmarks."
+        : setup.status === "ready" ? "Dataset registered. Waiting for the revised plan."
+          : "Waiting for the importer. This page checks for updates automatically.";
+  }
   const study = { label: "Investigation", view: "agents" as const, ...describeLane(run?.investigation) };
   const criteria = { label: "Criteria review", view: "experiments" as const, ...describeLane(run?.experiment) };
   const [sandbox, score] = executionSteps(run);
@@ -156,9 +181,10 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
     latestRound?.status === "completed" && /^[a-f0-9]{64}$/.test(latestRound.candidate_version_sha256) &&
     run?.registered_experiment_pending !== true &&
     Boolean(latestRound.stopping_reason || latestRound.revision_decision?.action === "stop");
-  const title = state === "cancelled" ? "Run canceled" : state === "paused" ? "Run paused" :
+  const cleanupPending = run?.registered_experiment_cleanup_pending === true;
+  const title = cleanupPending ? "Cancellation accepted; sandbox cleanup pending" : state === "cancelled" ? "Run canceled" : state === "paused" ? "Run paused" :
     current ? current.label + " in progress" : failure ? (failure.state === "failed" ? "Work stopped during " + failure.label.toLowerCase() : failure.headline ?? failure.label + " blocked") :
-    verifiedStop ? "Experiment complete" :
+    setup?.successor_plan_id ? "Revised plan available" : verifiedStop ? "Experiment complete" :
     run?.stop_reason === "stage_limit" ? "Work stage limit reached" : run?.stop_reason === "wall_time_limit" ? "Run time limit reached" :
     !run && modelBlocked ? "Execution blocked" : !run ? "Not started" :
     score.state === "done" && experimentRequested ? "Independent results available" :
@@ -180,19 +206,22 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
     ? liveReview ? ideas ? "Your team proposed " + ideas + (ideas === 1 ? " idea" : " ideas") + ". No experiment was run."
       : "Open the findings to see what the team established and what remains uncertain."
       : "The review checked the project's existing records."
+    : setup ? "Preparation does not start research or authorize model calls."
     : !run && failure === prep && review?.status === "pending" && review.automatic_setup_blocker
     ? "Your plan is saved. Investigation and experiments are waiting for independent review."
     : !run && modelBlocked
     ? "The current model route cannot start under the spending policy. Preparing the evaluation does not run code."
     : !run ? "This is a saved plan, not an execution."
       : verifiedStop ? "The latest experiment has a verified score and a recorded decision to stop."
+        : !current && !interrupted && failure === study && run && modelFailureDetail(run.investigation.error)
+          ? study.detail
         : experimentRequested ? "Planning, running code, and independently scoring it are separate steps."
         : "Reviewing criteria is not the same as measuring an experiment.";
   const focusStage = !interrupted ? current ?? failure : undefined;
   const next = finishedReview ? (liveReview ? "Check which ideas have supporting evidence." : "Review the saved findings before planning more work.")
     : state === "paused" ? "Resume from the run controls when you're ready."
-    : state === "cancelled" ? "Review the saved stages. No further work is scheduled."
-    : focusStage === prep && prep.state === "blocked" ? prep.detail
+    : cleanupPending ? "Wait for the sandbox cleanup receipt. Earlier verified results remain available." : state === "cancelled" ? "Review the saved stages. No further work is scheduled."
+    : setup || (focusStage === prep && prep.state === "blocked") ? prep.detail
       : focusStage?.view ? (current ? "Follow the stage that's active now." : "Inspect the blocked stage before requesting another run.")
         : comparison ? "Review the measured result and its receipts before drawing conclusions."
           : !run && modelBlocked ? "Review the model route requirements before starting."
@@ -203,7 +232,7 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
     <header className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,17rem)] sm:items-start">
       <div className="min-w-0">
         <p className="studio-kicker">Run at a glance</p>
-        <h2 id={titleId} className="break-words text-xl font-semibold">{title}</h2>
+        <h2 id={titleId} aria-live="polite" aria-atomic="true" className="break-words text-xl font-semibold">{title}</h2>
         <p className="mt-1 max-w-prose text-sm text-muted">{summary}</p>
       </div>
       <div className="research-next-step min-w-0">
@@ -214,7 +243,8 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
         </Link>}
         {focusStage?.view && <Link to={researchRecordPath(path, focusStage.view)}
           className="inline-flex min-h-11 items-center gap-1 text-sm font-medium underline underline-offset-2">
-          {(current ? "Follow " : "Inspect ") + focusStage.label.toLowerCase()}<ArrowRight size={13} aria-hidden="true" />
+          {focusStage === sandbox && sandbox.state === "blocked" ? "Inspect sandbox requirements" :
+            (current ? "Follow " : "Inspect ") + focusStage.label.toLowerCase()}<ArrowRight size={13} aria-hidden="true" />
         </Link>}
       </div>
     </header>

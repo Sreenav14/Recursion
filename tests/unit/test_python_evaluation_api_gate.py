@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from research.api import Hs256Verifier, create_app
 from research.api.contracts import ProjectView
 from research.api.durable_reports import PostgresReportCatalog
-from research.kernel import Scope
+from research.kernel import Problem, Scope
 from research.persistence.python_plan_review import PythonPlanReviews
 
 from .test_api import AUDIENCE, ISSUER, SECRET, _headers
@@ -34,6 +34,11 @@ class PythonEvaluationEntryPointTest(TestCase):
             if scope == self.scope and who.subject in {"alice", "viewer"} else None
         )
         self.catalog.research = Mock()
+        self.setup_cursor = Mock()
+        self.setup_cursor.fetchone.return_value = None
+        self.catalog.research._project.side_effect = lambda *args, **kwargs: nullcontext(
+            (self.setup_cursor, self.actor),
+        )
         self.catalog.research_runs = Mock()
         self.catalog.python_plan_reviews = PythonPlanReviews(
             Mock(return_value=nullcontext((self.cursor, self.actor))),
@@ -71,14 +76,109 @@ class PythonEvaluationEntryPointTest(TestCase):
         self.assertIsNone(status.json()["automatic_start"])
         self.catalog.research_runs.approve.assert_not_called()
 
+    def test_exact_metered_opt_out_records_consent_while_worker_is_temporarily_offline(self):
+        from research.persistence.python_plan_review import PythonPlanReviewView
+
+        self.catalog.research.read.return_value = SimpleNamespace(objective_review_pending=False)
+        self.catalog.research_runs.objective_worker_ready.return_value = False
+        runtime = SimpleNamespace(local_development=True)
+        review = PythonPlanReviewView(status="approved", requested_at=self.now, decided_at=self.now, reason=None,
+                                      automatic_start="authorized")
+        with (patch("research.intelligence.model_runtime.automatic_python_model_pin",
+                    return_value="b"*64), patch.object(self.catalog.python_plan_reviews, "request",
+                    return_value=review) as record,
+              TestClient(create_app(Hs256Verifier(SECRET, ISSUER, AUDIENCE), report_catalog=self.catalog,
+                                    repository_fixture_enabled=True, objective_model_runtime=runtime,
+                                    python_phase1_scopes=frozenset({self.scope}))) as client):
+            body = self.body | {"accept_metered_usage": True, "model_budget": {
+                "max_calls": 6, "max_tokens": 24000, "disable_aggregate_call_cap": True,
+                "disable_aggregate_token_cap": True,
+            }}
+            result = client.post(self.path, json=body, headers=_headers())
+            self.assertEqual(result.status_code, 202, result.text)
+            submitted = record.call_args.args[-1]
+            self.assertTrue(submitted.accept_metered_usage)
+            self.assertTrue(submitted.model_budget.disable_aggregate_call_cap)
+            self.assertTrue(submitted.model_budget.disable_aggregate_token_cap)
+            record.reset_mock()
+            refused = client.post(self.path, json=body | {"accept_metered_usage": False}, headers=_headers())
+            self.assertEqual(refused.json()["code"], "PYTHON_LOCAL_AGGREGATE_CAP_CONSENT_REQUIRED")
+            record.assert_not_called()
+        self.catalog.research_runs.approve.assert_not_called()
+
+    def test_ordinary_local_investigation_requires_exact_commissioned_scope(self):
+        from research.kernel import fingerprint
+        runtime = SimpleNamespace(local_development=True, config=Mock())
+        config = {"route": "authoritative local QA route"}
+        runtime.config.model_dump.return_value = config
+        pin = fingerprint({"type": "python-plan-metered-consent-v1", "runtime_sha256": fingerprint(config)})
+        self.catalog.research.read.return_value = SimpleNamespace(
+            objective_review_pending=False, python_evaluation_draft=False, restricted_contract=None,
+            experimental_execution_scope=SimpleNamespace(mode="investigation_only"))
+        self.catalog.research_runs.objective_worker_ready.return_value = True
+        self.catalog.research_runs.approve.side_effect = Problem(409, "EXACT_PIN_PASSED", "Conflict", "Seam")
+        self.catalog.python_plan_reviews.automatic_consent_ready = Mock(return_value=True)
+        body = self.body | {"model_execution": "local_development", "accept_local_metered_usage": True,
+                            "model_budget": {"max_calls": 6, "disable_aggregate_call_cap": True}}
+        for configured in (frozenset(), frozenset({self.scope})):
+            with (patch("research.intelligence.model_runtime.automatic_python_model_pin", return_value=pin),
+                  TestClient(create_app(Hs256Verifier(SECRET, ISSUER, AUDIENCE), report_catalog=self.catalog,
+                                        repository_fixture_enabled=True, objective_model_runtime=runtime,
+                                        python_phase1_scopes=configured)) as client):
+                response = client.post(self.path.replace("/python-review", "/approve"), json=body, headers=_headers())
+                if configured:
+                    self.assertEqual(response.json()["code"], "EXACT_PIN_PASSED")
+                    self.assertEqual(self.catalog.research_runs.approve.call_args.kwargs["_local_investigation_pin"], pin)
+                    self.assertTrue(self.catalog.research_runs.approve.call_args.args[3].accept_local_metered_usage)
+                else:
+                    self.assertEqual(response.json()["code"], "LOCAL_INVESTIGATION_CONSENT_UNAVAILABLE")
+                    self.catalog.research_runs.approve.assert_not_called()
+
+    def test_explicit_frozen_version_wins_without_catalog_or_namesake_fallback(self):
+        version = uuid4()
+        base = f"Reuse the existing frozen development dataset version {version}."
+        plan = SimpleNamespace(id=self.plan, objective=base, constraints=[], objective_understanding=None,
+                               plan_sha256=self.digest, python_evaluation_draft=True,
+                               development_dataset=None, superseded_by_id=None)
+        self.catalog.research.read.return_value = plan
+        self.catalog.content = Mock()
+        self.catalog.content.numeric_import_ready.return_value = True
+        ready = {"id": version, "dataset_id": uuid4(), "name": "Pinned dataset", "status": "ready"}
+        self.catalog.content.exact_development_import.return_value = ready
+        availability = self.path.replace("/python-review", "/public-development-source")
+        submit = self.path.split("/research/")[0] + "/datasets/development-inputs"
+        form = {"plan_id": str(self.plan), "name": "Pinned dataset", "review_plan_sha256": self.digest}
+        headers = {**_headers(), "Idempotency-Key": str(uuid4())}
+        with (patch.dict("os.environ", {"RECURSION_ENABLE_NUMERIC_IMPORT": "1"}),
+              patch("research.orchestration.dataset_setup.check_setup"),
+              patch("research.orchestration.dataset_setup.bind_ready_setup") as bind,
+              patch("research.orchestration.dataset_setup.continue_setup")):
+            self.assertIs(self.client.get(availability, headers=headers).json(), True)
+            posted = self.client.post(submit, data=form, headers=headers)
+            self.assertEqual(posted.status_code, 202, posted.text)
+            self.assertEqual(posted.json()["id"], str(version))
+            self.assertEqual(bind.call_args.args[-1], ready)
+            self.assertEqual(self.catalog.content.exact_development_import.call_args.args[-1], version)
+            bind.reset_mock()
+            self.catalog.content.exact_development_import.return_value = None
+            self.assertIs(self.client.get(availability, headers=headers).json(), False)
+            denied = self.client.post(submit, data=form, headers=headers)
+            self.assertEqual(denied.json()["code"], "DATASET_VERSION_UNAVAILABLE")
+            plan.objective = base + f" Use the existing frozen dataset version {uuid4()}."
+            denied = self.client.post(submit, data=form, headers=headers)
+            self.assertEqual(denied.json()["code"], "DATASET_VERSION_AMBIGUOUS")
+            bind.assert_not_called()
+        self.catalog.content.named_development_import.assert_not_called()
+        self.catalog.content.discover_development_inputs.assert_not_called()
+
     def test_required_project_resource_is_reused_before_network_for_arbitrary_domain(self):
         endpoint = self.path.replace("/python-review", "/public-development-source")
         self.catalog.content = Mock()
         data = dict(id=uuid4(), dataset_id=uuid4(), name="Workshop readings", status="ready")
         self.catalog.content.named_development_import.return_value = data
         review = SimpleNamespace(interpretation=SimpleNamespace(needs=[
-            SimpleNamespace(resource=data["name"], required=True),
-            SimpleNamespace(resource="Optional reference", required=False),
+            SimpleNamespace(resource=data["name"], required=True, purpose="Use the prepared readings"),
+            SimpleNamespace(resource="Optional reference", required=False, purpose="Optional context"),
         ]))
         plan = SimpleNamespace(id=self.plan, objective="Estimate machine wear", python_evaluation_draft=True,
                                development_dataset=None, superseded_by_id=None, objective_understanding=review)
@@ -117,7 +217,8 @@ class PythonEvaluationEntryPointTest(TestCase):
                                   superseded_by_id=None, development_dataset=SimpleNamespace(
                                       dataset_id=imported.dataset_id, version_id=version.id))
 
-        def save_attachment(*args):
+        def save_attachment(*args, **kwargs):
+            self.assertTrue(kwargs.get('dataset_setup'))
             plan.superseded_by_id = revised.id
             return revised
 
@@ -143,6 +244,11 @@ class PythonEvaluationEntryPointTest(TestCase):
             stale = self.client.post(path, data=form | {"review_plan_sha256": "f"*64}, headers=headers)
             self.assertEqual(stale.status_code, 409)
             self.catalog.research.revise.assert_not_called()
+            forged = self.client.post(path, data=form, headers=headers | {
+                "Idempotency-Key": f"setup-v1:{self.plan}",
+            })
+            self.assertEqual(forged.status_code, 400, forged.text)
+            self.setup_cursor.fetchone.return_value = (imported.id,)
             result = self.client.post(path, data=form, headers=headers)
             self.assertEqual(result.status_code, 202, result.text)
             resumed = self.client.post(path, data=form, headers=headers)

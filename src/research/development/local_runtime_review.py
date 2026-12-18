@@ -11,13 +11,15 @@ REVIEWER = "recursion_local_runtime_reviewer"
 _DECIDE = "ar.approve_local_python_runtime(uuid,uuid,uuid,text,text)"
 
 
-def review_local_python_runtime(scope, *, after, manifest, control_connect, review_connect, cached):
+def review_local_python_runtime(scope, *, after, manifest, control_connect, review_connect, cached, exact_scope=None):
     """One bounded attempt; a registration alone never confers approval.
 
     Caller is the existing owner supervisor, not an API or agent. Separate DB
-    credentials and the restricted SQL function are both required.
+    credentials and the restricted SQL function are both required. An
+    optional exact_scope is supervisor configuration, not approval; database
+    policy must independently explicitly allow that same project.
     """
-    if (type(scope) is not Scope or str(scope.workspace_id) != REGULAR_WORKSPACE
+    if (type(scope) is not Scope or (str(scope.workspace_id) != REGULAR_WORKSPACE and scope != exact_scope)
             or not scope.project_id.int or type(after) is not datetime or after.utcoffset() is None
             or type(manifest) is not RuntimeManifest or not RuntimeCatalog._python_eligible(manifest)
             or manifest.dependencies or manifest.dependency_roots):

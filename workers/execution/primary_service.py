@@ -17,14 +17,16 @@ def connector(key,role=None):
     return connect
 stop=worker_stop_event()
 discovery=connector('LAB_DISCOVERY_DSN','ar_control')
-from research.development.scoped_lab_python import commissioned_python_options, shared_python_options
+from research.development.scoped_lab_python import python_worker_options
 if sys.argv[1:]==['execution']:
     conn=connector('LAB_EXECUTION_DSN')
-    opts=shared_python_options(discover_connect=discovery,connect=conn,evaluating=False,environ=os.environ,dsn=os.environ['LAB_EXECUTION_DSN']) or commissioned_python_options(workspace_id=w,connect=conn,evaluating=False,environ=os.environ)
+    opts=python_worker_options(workspace_id=w,discover_connect=discovery,connect=conn,evaluating=False,
+                               environ=os.environ,dsn=os.environ['LAB_EXECUTION_DSN'])
     asyncio.run(serve_lab_execution(workspace_id=w,discover_connect=discovery,execution_connect=conn,stop=stop,**opts))
 elif sys.argv[1:]==['evaluation']:
     conn=connector('LAB_EVALUATION_DSN')
-    opts=shared_python_options(discover_connect=discovery,connect=conn,evaluating=True,environ=os.environ,dsn=os.environ['LAB_EVALUATION_DSN']) or commissioned_python_options(workspace_id=w,connect=conn,evaluating=True,environ=os.environ)
+    opts=python_worker_options(workspace_id=w,discover_connect=discovery,connect=conn,evaluating=True,
+                               environ=os.environ,dsn=os.environ['LAB_EVALUATION_DSN'])
     from research.api.settings import repo_root
     from research.development.primary_profile import private_directory
     from research.development.pilot_replay_store import OwnerPilotReplayStore, _dpapi

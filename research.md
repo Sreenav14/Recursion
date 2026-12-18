@@ -158,3 +158,8 @@ HTTP readiness and database revision alone cannot detect an older API process. C
 
 ## 2026-12-13 · Missing consumer
 The promoted evaluator ran primary_service, while only score_private polled repository confirmations. Investigation and adaptive work succeeded while confirmation stayed queued at attempt zero. After integrating the existing evaluator, the original job 6f87c6b0-228d-4a57-972c-a5c0ea5b2db5 succeeded once. The next confirmation d4b13662-c4bb-49a2-b709-cbccc9e259be completed in 4.3 seconds without restart. These measure fixture operations only.
+
+### 2026-12-13 · Generated reference validation
+The comparator name overwrote the domain on revision. Scoped enrollment also needed a versioned feature reader and API readiness after refresh. The first live study exhausted both 1,800-token planning outputs. Allocate approved package planning and implementation from the study envelope while preserving ledger checks and specialist grants.
+- Verification distinguishes development score from evidence coverage. Approved monthly references guarantee ordered, disjoint time ranges, not full source coverage. Only expose verified input properties to the planner.
+2026-12-14 · [Blind reporting replay](tests/context_audit/report.md) found 72/72 probe passes. No functional benefit from mandatory document retrieval on this task.

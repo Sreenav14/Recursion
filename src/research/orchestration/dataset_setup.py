@@ -38,7 +38,7 @@ def attach_ready_import(catalog, scope, who, plan, imported):
     # and exact payload. Its persistence guard rejects creating a new successor.
     revision = catalog.research.revise(scope, who, plan.id, ResearchRevision(
         objective=latest.objective, plan_sha256=latest.plan_sha256, dataset_version_id=version,
-    ), f"attach-{plan.id}-{version}")
+    ), f"attach-{plan.id}-{version}", dataset_setup=True)
     if (revision.supersedes_plan_id != plan.id or not revision.development_dataset
             or (latest.superseded_by_id and revision.id != latest.superseded_by_id)
             or revision.development_dataset.dataset_id != imported.dataset_id
@@ -66,13 +66,103 @@ def resume_attached_review(catalog, scope, who, plan, digest):
 
 
 async def continue_setup(catalog, scope, who, plan, imported):
-    # The importer owns the durable work. A later explicit retry can reuse its
-    # receipt after an API restart. Never loop on failed, stale or uncertain writes.
+    # Opportunistic fast path only. A committed setup request survives process loss.
     try:
-        for delay in (0, 1, 2, 4, 8, 10, 10, 10, 10, 10):
-            await asyncio.sleep(delay)
-            result = await asyncio.to_thread(attach_ready_import, catalog, scope, who, plan, imported)
-            if result != "queued":
-                return
+        await asyncio.to_thread(attach_ready_import, catalog, scope, who, plan, imported)
     except Exception as error:
         logging.warning("Dataset setup paused plan=%s error=%s", plan.id, type(error).__name__)
+
+
+def bind_ready_setup(catalog, scope, who, plan, imported):
+    """Record the explicit setup intent even when discovery reused a named input."""
+    check_setup(catalog, scope, who, plan, plan.plan_sha256)
+    with catalog.research._project(scope, who, write=True) as (cursor, actor):
+        ids = (scope.workspace_id, scope.project_id, actor, f"setup-v1:{plan.id}")
+        cursor.execute("""
+            INSERT INTO ar.content_requests
+                (workspace_id,project_id,actor_id,operation,request_key,request_sha256,result_id)
+            SELECT %s,%s,%s,'dataset_import',%s,r.request_sha256,b.id FROM ar.benchmark_imports b
+            JOIN ar.content_requests r ON (r.workspace_id,r.project_id,r.result_id)=(b.workspace_id,b.project_id,b.id)
+               AND r.operation='dataset_import'
+            WHERE (b.workspace_id,b.project_id,b.id,b.dataset_id)=(%s,%s,%s,%s)
+              AND b.status='ready' LIMIT 1
+            ON CONFLICT DO NOTHING
+        """, (*ids, *ids[:2], imported.id, imported.dataset_id))
+        cursor.execute("""
+            SELECT result_id FROM ar.content_requests
+            WHERE (workspace_id,project_id,actor_id,request_key)=(%s,%s,%s,%s) AND operation='dataset_import'
+        """, ids)
+        if cursor.fetchone() != (imported.id,):
+            raise Problem(409, "DATASET_IMPORT_CHANGED", "Dataset changed", "Refresh the current plan before continuing.")
+
+
+_SETUP = """
+    SELECT r.actor_id,i.id,b.id,b.status,s.id
+    FROM ar.research_intakes i
+    JOIN ar.content_requests r ON (r.workspace_id,r.project_id)=(i.workspace_id,i.project_id)
+        AND r.operation='dataset_import' AND r.request_key='setup-v1:' || i.id::text
+    JOIN ar.benchmark_imports b ON (b.workspace_id,b.project_id,b.id)=(r.workspace_id,r.project_id,r.result_id)
+    JOIN ar.python_plan_review_requests q ON (q.workspace_id,q.project_id,q.plan_id,q.plan_sha256,q.requested_by)
+        =(i.workspace_id,i.project_id,i.id,i.plan_sha256,r.actor_id)
+    LEFT JOIN ar.research_intakes s ON (s.workspace_id,s.project_id,s.supersedes_plan_id)
+        =(i.workspace_id,i.project_id,i.id)
+    WHERE (i.workspace_id,i.project_id)=(%s,%s)
+"""
+
+
+def dataset_setup_status(catalog, scope, who, plan_id):
+    with catalog.research._project(scope, who) as (cursor, actor):
+        cursor.execute(_SETUP + " AND i.id=%s AND r.actor_id=%s",
+                       (scope.workspace_id, scope.project_id, plan_id, actor))
+        row = cursor.fetchone()
+        if row:
+            return {"import_id": row[2], "status": row[3], "successor_plan_id": row[4]}
+    return None
+
+
+def _ready_setups(catalog, scope):
+    from ..api.auth import Principal
+
+    with catalog._connect() as connection, connection.transaction(), connection.cursor() as cursor:
+        cursor.execute("SET LOCAL ROLE ar_control")
+        cursor.execute("SELECT set_config('app.workspace_id', %s, true)", (str(scope.workspace_id),))
+        cursor.execute(_SETUP + """
+            AND b.status='ready' AND (s.id IS NULL OR (
+                s.plan->'development_dataset'->>'version_id'=b.id::text AND NOT EXISTS (
+                    SELECT FROM ar.python_plan_review_requests n
+                    WHERE (n.workspace_id,n.project_id,n.plan_id)=(s.workspace_id,s.project_id,s.id))
+                AND NOT EXISTS (SELECT FROM ar.research_intakes n
+                    WHERE (n.workspace_id,n.project_id,n.supersedes_plan_id)=(s.workspace_id,s.project_id,s.id))))
+            ORDER BY i.id
+        """, (scope.workspace_id, scope.project_id))
+        rows = cursor.fetchall()
+        if not rows:
+            return []
+        cursor.execute("SET LOCAL ROLE ar_identity")
+        cursor.execute("""
+            SELECT id,issuer,subject FROM ar.users
+            WHERE id=ANY(%s::uuid[]) AND disabled_at IS NULL
+        """, ([row[0] for row in rows],))
+        actors = {actor: Principal(subject=subject, issuer=issuer) for actor, issuer, subject in cursor.fetchall()}
+        return [(actors[actor], plan, version) for actor, plan, version, _, _ in rows if actor in actors]
+
+
+def reconcile_dataset_setup(catalog, scope):
+    """One commissioned project per sweep. Never grant execution or perform acquisition."""
+    try:
+        pending = _ready_setups(catalog, scope)
+    except Exception as error:
+        logging.warning("Dataset setup scan failed project=%s error=%s", scope.project_id, type(error).__name__)
+        return False
+    for who, plan_id, version in pending:
+        try:
+            plan = catalog.research.read(scope, who, plan_id)
+            imports = catalog.content.dataset_imports(scope, who, version)
+            if len(imports) == 1 and imports[0].id == version:
+                if attach_ready_import(catalog, scope, who, plan, imports[0]) == "review_requested":
+                    return True
+        except (Problem, OSError, ValueError) as error:
+            logging.warning("Dataset setup deferred plan=%s reason=%s", plan_id, getattr(error, "code", type(error).__name__))
+        except Exception as error:
+            logging.warning("Dataset setup failed plan=%s error=%s", plan_id, type(error).__name__)
+    return False

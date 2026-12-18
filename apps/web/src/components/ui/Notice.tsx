@@ -16,7 +16,7 @@ export function Notice({ tone, children }: { tone: Tone; children: ReactNode }) 
   return (
     <div
       role={tone === "failure" ? "alert" : "status"}
-      className={`flex items-start gap-2.5 rounded-xl border ui-notice px-3.5 py-3 text-sm ${classes}`}
+      className={`flex items-start gap-2.5 rounded-[var(--radius)] border ui-notice px-3.5 py-3 text-sm ${classes}`}
     >
       <Icon size={16} className="mt-0.5 flex-none" aria-hidden />
       <div className="min-w-0 text-ink">{children}</div>

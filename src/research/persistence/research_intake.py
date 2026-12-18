@@ -121,7 +121,8 @@ def _trusted_generated_reference(cursor, scope, selected, metric, *, method, per
 
 def _suggest_reference_setup_resources(cursor, scope, selected, generated=None):
     """Propose existing small native ceilings, never an authorization or a fallback."""
-    from ..persistence.python_evaluation_packages import _pinned_development_split
+    from ..evaluation.development_inputs import MAX_BUNDLE_BYTES
+    from .python_evaluation_packages import NumericDevelopmentFeatureReceipt, _pinned_development_split
     split = _pinned_development_split(cursor, scope, selected)
     if split is None:
         return None
@@ -133,17 +134,62 @@ def _suggest_reference_setup_resources(cursor, scope, selected, generated=None):
     if not row or type(row[0]) is not int or not 1 <= row[0] <= 1000:
         return None
     native = ExecutionBudget()
+    cursor.execute("SELECT to_regprocedure('ar.plan_development_feature_receipt(uuid,uuid,uuid,uuid,text)') IS NOT NULL")
+    if cursor.fetchone() != (True,):
+        return None
+    dataset_id, version = UUID(selected["dataset_id"]), UUID(selected["version_id"])
+    cursor.execute("SELECT ar.plan_development_feature_receipt(%s,%s,%s,%s,%s)",
+                   (scope.workspace_id, scope.project_id, dataset_id, version, selected["manifest_sha256"]))
+    feature = cursor.fetchone()
+    try:
+        receipt = NumericDevelopmentFeatureReceipt.model_validate(feature[0] if feature else None)
+    except ValueError:
+        return None
+    if (receipt.key != f"research-features/{scope.workspace_id}/{scope.project_id}/"
+                       f"{dataset_id}/{version}/{receipt.sha256}"
+            or not receipt.version_id.isprintable() or receipt.version_id.casefold() == "null"
+            or receipt.size_bytes > MAX_BUNDLE_BYTES
+            or (generated is not None and generated.dataset_bytes != receipt.size_bytes)):
+        return None
+    # Reserve ordinary scalar JSON (one finite bounded float plus separator
+    # per case, allowing up to 32 bytes per token). The runner still enforces
+    # bytes, and the independent evaluator verifies case count and values.
+    ranking = generated is not None and generated.reference.k is not None
+    prediction_bytes = native.max_file_bytes if ranking else max(native.max_capture_bytes, 2 + 32 * row[0])
+    file_bytes = max(native.max_file_bytes, receipt.size_bytes)
+    if prediction_bytes > file_bytes or receipt.size_bytes + prediction_bytes > native.overlay_bytes:
+        return None
     return ResearchResourceBudget(
         vcpus=native.vcpus, memory_bytes=native.memory_bytes, overlay_bytes=native.overlay_bytes,
         wall_seconds=native.wall_seconds, command_seconds=native.command_seconds, cpu_seconds=native.cpu_seconds,
         address_space_bytes=native.address_space_bytes, open_files=native.open_files, processes=native.processes,
-        max_file_bytes=native.max_file_bytes, max_dataset_bytes=generated.dataset_bytes if generated else native.max_input_bytes,
-        max_prediction_bytes=(native.max_file_bytes if generated and generated.reference.k is not None
-                              else native.max_capture_bytes), max_artifact_bytes=0, max_artifacts=0,
+        max_file_bytes=file_bytes, max_dataset_bytes=receipt.size_bytes,
+        max_prediction_bytes=prediction_bytes, max_artifact_bytes=0, max_artifacts=0,
         artifact_retention_seconds=0, max_log_bytes=native.max_capture_bytes,
         max_evaluation_samples=row[0], max_candidates_per_sample=generated.max_candidates if generated else 1,
         max_evaluation_bytes=native.max_file_bytes,
     )
+
+
+def experiment_setup_refresh_available(plan, *, allow_replay=False):
+    """Re-derive only the lane missed by an older server; this grants no approval."""
+    if (plan.objective_understanding is None or plan.objective_review_pending
+            or plan.requested_domain != "auto" or plan.fixture_sha256 or plan.linked_campaign_id
+            or plan.budget_authorization is not None or plan.prior_evidence is not None
+            or (plan.superseded_by_id and not allow_replay)
+            or plan.experimental_execution_scope is None
+            or plan.experimental_execution_scope.mode != "investigation_only"
+            or plan.experimental_execution_scope.requirement != "not_requested"):
+        return False
+    return reviewed_python_draft(ResearchIntake(
+        objective=plan.objective, domain="auto", objective_understanding=plan.objective_understanding,
+        snapshot_id=plan.snapshot_id, constraints=plan.constraints, external_references=plan.external_references,
+        decision_benchmark=plan.decision_benchmark,
+        restricted_contract_id=plan.restricted_contract.id if plan.restricted_contract else None,
+        python_evaluation_draft=plan.python_evaluation_draft, experiment_required=plan.experiment_required,
+        generate_workspace=plan.generate_workspace, require_objective_completeness=plan.require_objective_completeness,
+        work_limits=plan.work_limits,
+    ))
 
 
 class PostgresResearchIntake:
@@ -235,6 +281,55 @@ class PostgresResearchIntake:
                     raise Problem(403, "OBJECTIVE_PREVIEW_OWNER_REQUIRED", "Forbidden",
                                   "Only the workspace owner can use the metered interpretation approval.")
             return actor
+
+    @staticmethod
+    def _study_attachments(cursor, scope, body):
+        ids = scope.workspace_id, scope.project_id
+        metadata = {"contents_included": False}
+        if body.source_version_ids:
+            cursor.execute("""
+                SELECT v.id, s.name FROM ar.source_versions v
+                JOIN ar.sources s ON (s.workspace_id,s.project_id,s.id)=(v.workspace_id,v.project_id,v.source_id)
+                JOIN ar.artifacts a ON (a.workspace_id,a.project_id,a.id)=(v.workspace_id,v.project_id,v.parsed_artifact_id)
+                WHERE (v.workspace_id,v.project_id)=(%s,%s) AND v.id=ANY(%s::uuid[])
+                  AND s.status='active' AND v.status='ready' AND a.status='ready'
+            """, (*ids, body.source_version_ids))
+            names = dict(cursor.fetchall())
+            if set(names) != set(body.source_version_ids):
+                raise Problem(404, "DOCUMENT_NOT_AVAILABLE", "Not Found", "Choose active documents from this project.")
+            metadata["documents"] = [names[v][:120] for v in body.source_version_ids]
+        if body.repo_context_id:
+            cursor.execute("SELECT analysis FROM ar.repository_snapshots WHERE (workspace_id,project_id,id)=(%s,%s,%s)",
+                           (*ids, body.repo_context_id))
+            if not (row := cursor.fetchone()):
+                raise Problem(404, "RESOURCE_NOT_FOUND", "Not Found", "Repository attachment not found.")
+            files = row[0]["files"]
+            metadata["repository"] = {"file_count": len(files), "paths": [f["path"][:120] for f in files[:12]]}
+        return metadata
+
+    def preview_study_attachments(self, scope, who, body):
+        with self._project(scope, who) as (cursor, _):
+            metadata = self._study_attachments(cursor, scope, body)
+            if body.dataset_version_id:
+                cursor.execute("""
+                    SELECT d.name, d.id, v.manifest_sha256 FROM ar.dataset_versions v JOIN ar.datasets d
+                      ON (d.workspace_id,d.project_id,d.id)=(v.workspace_id,v.project_id,v.dataset_id)
+                    WHERE (v.workspace_id,v.project_id,v.id)=(%s,%s,%s)
+                        AND v.status='frozen' AND v.corpus_version_id IS NULL
+                """, (scope.workspace_id, scope.project_id, body.dataset_version_id))
+                if not (row := cursor.fetchone()):
+                    raise Problem(404, "DATASET_VERSION_NOT_AVAILABLE", "Not Found", "Choose a frozen development dataset.")
+                metadata["development_dataset"] = row[0][:120]
+                # Reuse the exact frozen scalar attestation. The preview only
+                # needs the presence of a binding, not its pin or comparator.
+                selected = {"dataset_id": str(row[1]), "version_id": str(body.dataset_version_id),
+                            "manifest_sha256": row[2]}
+                if _trusted_scalar_reference(cursor, scope, selected, "mae") is not None:
+                    metadata["frozen_development_binding"] = True
+            if body.reference_baseline_artifact_id is not None:
+                _pin_python_reference_baseline(cursor, scope, body.reference_baseline_artifact_id)
+                metadata["selected_reference_present"] = True
+            return metadata
 
     def preview_attachment_metadata(self, scope, who, snapshot_id):
         if snapshot_id is None:
@@ -334,7 +429,77 @@ class PostgresResearchIntake:
         return RepositoryUpload(id=job.id, status=job.status, snapshot=snapshot,
                                 error=job.last_error_code if job.status == "failed" else None)
 
-    def revise(self, scope, who, plan_id, revision, key, *, objective_understanding=None, verify_objective_review=None):
+    @staticmethod
+    def _unstarted_plan(cursor, scope, plan_id):
+        cursor.execute("""
+            SELECT NOT EXISTS (SELECT FROM ar.research_runs WHERE (workspace_id,project_id,plan_id)=(%s,%s,%s))
+        """, (scope.workspace_id, scope.project_id, plan_id))
+        return cursor.fetchone() == (True,)
+
+    @classmethod
+    def _refresh_resource_proposal(cls, cursor, scope, plan):
+        """Use immutable scalar feature receipts; never amend an existing grant."""
+        if (not plan.inferred_python_draft or not plan.development_dataset
+                or plan.budget_authorization is not None or plan.prior_evidence is not None
+                or plan.linked_campaign_id or plan.objective_review_pending
+                or not cls._unstarted_plan(cursor, scope, plan.id)):
+            return None
+        from .python_plan_review import read_authorization
+
+        authorization = read_authorization(cursor, (scope.workspace_id, scope.project_id, plan.id), plan.plan_sha256)
+        if authorization is not None and authorization[3] != "revoked":
+            return None
+        selected = plan.development_dataset.model_dump(mode="json")
+        saved = plan.python_execution_resources
+        if not plan.python_scalar_reference or not saved:
+            # Recover only an unstarted, pending draft with neither pin. Its
+            # signed objective and exact imported data, not user-supplied
+            # resource overrides, must independently yield a scalar recipe.
+            if (plan.python_scalar_reference is not None or saved is not None
+                    or plan.python_reference_baseline is not None or plan.python_generated_reference is not None
+                    or plan.objective_understanding is None or authorization is not None):
+                return None
+            from ..evaluation.baseline_intent import requires_selected_reference
+            from .python_evaluation_packages import infer_plan_development_metric
+            from .python_plan_review import read_review
+
+            review = read_review(cursor, (scope.workspace_id, scope.project_id, plan.id), plan.plan_sha256)
+            answers = plan.objective_understanding.clarification_answers
+            if review is None or review.status != "pending" or requires_selected_reference(
+                    plan.objective, answers, plan.constraints):
+                return None
+            metric, _ = infer_plan_development_metric(
+                cursor, scope, plan.objective, selected, clarification_answers=answers)
+            if metric is None or metric.k is not None or not _trusted_scalar_reference(cursor, scope, selected, metric.metric):
+                return None
+            proposed = _suggest_reference_setup_resources(cursor, scope, selected)
+            return (proposed if proposed is not None and plan.work_limits is not None
+                    and proposed.wall_seconds <= plan.work_limits.max_elapsed_seconds else None)
+
+        proposal = _suggest_reference_setup_resources(cursor, scope, selected)
+        if proposal is None or proposal.max_dataset_bytes <= min(saved.max_dataset_bytes, saved.max_file_bytes):
+            return None
+        from dataclasses import asdict
+
+        updated = asdict(saved) | {
+            field: max(getattr(saved, field), getattr(proposal, field))
+            for field in ("max_dataset_bytes", "max_file_bytes", "max_prediction_bytes")
+        }
+        if updated["max_dataset_bytes"] + updated["max_prediction_bytes"] > saved.overlay_bytes:
+            return None
+        return ResearchResourceBudget(**updated)
+
+    def can_refresh_experiment_setup(self, scope, who, plan):
+        if plan.superseded_by_id:
+            return False
+        if not experiment_setup_refresh_available(plan) and not plan.inferred_python_draft:
+            return False
+        with self._project(scope, who) as (cursor, _):
+            return ((experiment_setup_refresh_available(plan) and self._unstarted_plan(cursor, scope, plan.id))
+                    or self._refresh_resource_proposal(cursor, scope, plan) is not None)
+
+    def revise(self, scope, who, plan_id, revision, key, *, objective_understanding=None, verify_objective_review=None,
+               dataset_setup=False):
         previous = self.read(scope, who, plan_id)
         if previous.plan_sha256 != revision.plan_sha256:
             raise Problem(409, "PLAN_CHANGED", "Conflict", "Review the current plan before revising it.")
@@ -359,13 +524,25 @@ class PostgresResearchIntake:
         if revision.adopt_specialist_scope and (not same_inputs or snapshot_id is None):
             raise Problem(422, "SPECIALIST_SCOPE_INPUTS_CHANGED", "Validation Failed",
                           "Use the same objective and snapshot when adopting discovered tests.")
+        refresh_setup = False
+        refresh_resources = False
         if (same_inputs and verify_objective_review is None and not revision.adopt_specialist_scope and work_limits == previous.work_limits
             and references == previous.external_references and constraints == previous.constraints
             and generate_workspace == previous.generate_workspace
             and require_completeness == previous.require_objective_completeness and reference_id == prior_reference_id
             and resources == previous.python_execution_resources):
-            raise Problem(422, "RESEARCH_PLAN_UNCHANGED", "Validation Failed",
-                          "Change the objective, attached resources, work limits or guidance.")
+            refresh_setup = (revision.budget_authorization is None
+                             and experiment_setup_refresh_available(previous, allow_replay=True))
+            if (not refresh_setup and previous.inferred_python_draft and revision.budget_authorization is None
+                    and "python_execution_resources" not in revision.model_fields_set):
+                with self._project(scope, who) as (cursor, _):
+                    updated = self._refresh_resource_proposal(cursor, scope, previous)
+                if updated is not None:
+                    resources = updated
+                    refresh_setup = refresh_resources = True
+            if not refresh_setup:
+                raise Problem(422, "RESEARCH_PLAN_UNCHANGED", "Validation Failed",
+                              "Change the objective, attached resources, work limits or guidance.")
         domain = previous.requested_domain or previous.domain
         if domain == "repository" and snapshot_id is None:
             domain = "auto"
@@ -391,6 +568,8 @@ class PostgresResearchIntake:
                               reference_baseline_artifact_id=reference_id, python_execution_resources=resources,
                               dataset_version_id=dataset_id,
                               snapshot_id=snapshot_id, work_limits=work_limits,
+                              source_version_ids=getattr(previous, "source_version_ids", []),
+                              repo_context_id=getattr(previous, "repo_context_id", None),
                               external_references=references,
                               constraints=constraints,
                               decision_benchmark=previous.decision_benchmark,
@@ -404,7 +583,7 @@ class PostgresResearchIntake:
         if verify_objective_review is not None:
             verify_objective_review(body)
         return self._save_plan(scope, who, body, key, previous=previous,
-                               objective_changed=not same_objective_inputs,
+                               objective_changed=not same_objective_inputs, dataset_setup=dataset_setup, refresh_setup=refresh_setup, refresh_resources=refresh_resources,
                                adopt_scope=revision.adopt_specialist_scope,
                                require_python_plan_review=previous.python_plan_review_required and not reset_inferred)
 
@@ -444,7 +623,7 @@ class PostgresResearchIntake:
         return ResearchPlan.model_validate_json(json.dumps(saved[1]))
 
     def _save_plan(self, scope, who, body, key, *, previous=None, adopt_scope=False,
-                   require_python_plan_review=False, objective_changed=False):
+                   require_python_plan_review=False, objective_changed=False, dataset_setup=False, refresh_setup=False, refresh_resources=False):
         review_pending = (body.objective_understanding is None and body.fixture is None and
                           (previous is None or previous.objective_review_pending or objective_changed))
         requested_limits = body.work_limits
@@ -480,7 +659,7 @@ class PostgresResearchIntake:
             # execution remains independently reviewed and deployment-scoped.
             if (resolve_method(body) not in OBJECTIVE_METHODS
                     or body.snapshot_id or body.fixture or body.decision_benchmark or body.restricted_contract_id
-                    or body.external_references or not body.generate_workspace or not body.require_objective_completeness
+                    or not body.generate_workspace or not body.require_objective_completeness
                     or (body.work_limits is not None and (body.work_limits.max_stages != 4
                                                           or body.work_limits.max_elapsed_seconds > 900))):
                 raise Problem(422, "PYTHON_EVALUATION_DRAFT_SCOPE_INVALID", "Validation Failed",
@@ -491,6 +670,10 @@ class PostgresResearchIntake:
         data_in.update(objective=body.objective, domain=body.domain,
                        snapshot_id=str(body.snapshot_id) if body.snapshot_id else None)
         method = resolve_method(body)
+        if (body.source_version_ids or body.repo_context_id) and (
+                body.fixture or body.snapshot_id or body.restricted_contract_id or method not in OBJECTIVE_METHODS):
+            raise Problem(422, "ATTACHMENT_SCOPE_INVALID", "Validation Failed",
+                          "Use an objective study for attached documents and read-only repository context.")
         generate_workspace = body.generate_workspace
         former_method = legacy_keyword_method(body.objective) if body.domain == "auto" else body.domain
         # The oldest saved requests included a synthetic draft flag in their digest.
@@ -570,10 +753,18 @@ class PostgresResearchIntake:
                 if not records:
                     raise Problem(404, "RESOURCE_NOT_FOUND", "Not Found", "Completed research evidence not found.")
                 prior = records[0]
+            if body.source_version_ids or body.repo_context_id:
+                attachments = self._study_attachments(cursor, scope, body)
+                if "repository" in attachments:
+                    data_in["repo_context"] = attachments["repository"]
             selected_dataset = None
             if body.dataset_version_id is not None:
                 cursor.execute("""
-                    SELECT d.id,v.id,d.name,v.manifest_sha256
+                    SELECT d.id,v.id,d.name,v.manifest_sha256,
+                      (SELECT r.request_sha256 FROM ar.content_requests r JOIN ar.benchmark_imports b
+                         ON (b.workspace_id,b.project_id,b.id)=(r.workspace_id,r.project_id,r.result_id)
+                       WHERE (b.workspace_id,b.project_id,b.id,b.dataset_id)=(v.workspace_id,v.project_id,v.id,v.dataset_id)
+                         AND r.operation='dataset_import' AND b.status='ready' LIMIT 1), v.development_source
                     FROM ar.dataset_versions v JOIN ar.datasets d
                      ON (v.workspace_id,v.project_id,v.dataset_id)=(d.workspace_id,d.project_id,d.id)
                     WHERE (v.workspace_id,v.project_id,v.id)=(%s,%s,%s)
@@ -585,6 +776,11 @@ class PostgresResearchIntake:
                                   "The prepared development dataset is not available in this project.")
                 selected_dataset = {"dataset_id": str(row[0]), "version_id": str(row[1]),
                                     "name": row[2], "manifest_sha256": row[3]}
+                from ..evaluation.dataset_discovery import verified_dataset_label
+                label = verified_dataset_label(row[4], declaration=row[5] if len(row) > 5 else None,
+                                               title=row[2]) if len(row) > 4 else None
+                if label:
+                    selected_dataset["verified_source"] = label
             chosen_reference = (_pin_python_reference_baseline(cursor, scope, body.reference_baseline_artifact_id)
                                 if body.reference_baseline_artifact_id is not None else None)
             suggested_resources = None
@@ -602,9 +798,9 @@ class PostgresResearchIntake:
                         choice = generated_reference_intent(
                             body.objective, answers, body.constraints, ranking=metric.k is not None)
                         if choice is not None:
-                            method, period = choice
+                            reference_method, period = choice
                             generated_reference = _trusted_generated_reference(
-                                cursor, scope, selected_dataset, metric, method=method, period=period,
+                                cursor, scope, selected_dataset, metric, method=reference_method, period=period,
                                 source_store=self._source_store)
                     if (chosen_reference is None and generated_reference is None and metric.k is None
                             and not requires_selected_reference(body.objective, answers, body.constraints)):
@@ -748,6 +944,31 @@ class PostgresResearchIntake:
                 if (saved := self._replay_plan(cursor, identity, request_sha, legacy_request_sha)) is not None:
                     return saved
                 self._check_revision(cursor, scope, previous)
+                if refresh_setup and not self._unstarted_plan(cursor, scope, previous.id):
+                    raise Problem(409, "RESEARCH_PLAN_ALREADY_STARTED", "Conflict",
+                                  "Evaluation setup cannot be refreshed after research has started.")
+                if refresh_resources and self._refresh_resource_proposal(cursor, scope, previous) != body.python_execution_resources:
+                    raise Problem(409, "RESEARCH_RESOURCE_REFRESH_CHANGED", "Conflict",
+                                  "The exact resource proposal or authorization changed. Reopen the current plan.")
+                if (refresh_resources and previous.python_scalar_reference is None
+                        and (scalar_reference is None or selected_dataset is None
+                             or selected_dataset["manifest_sha256"] != previous.development_dataset.manifest_sha256)):
+                    raise Problem(409, "RESEARCH_RESOURCE_REFRESH_CHANGED", "Conflict",
+                                  "The exact baseline proposal changed. Reopen the current plan.")
+                if dataset_setup:
+                    # The import may finish after an owner revokes consent. Recheck
+                    # in the same project lock as revocation and revision insertion.
+                    from .python_plan_review import read_review
+
+                    original = (*scoped, previous.id)
+                    review = read_review(cursor, original, previous.plan_sha256, include_authorization=True)
+                    cursor.execute("""
+                        SELECT role FROM ar.memberships WHERE (workspace_id,user_id)=(%s,%s)
+                    """, (scope.workspace_id, actor))
+                    if (cursor.fetchone() != ("owner",) or not review or review.status != "pending"
+                            or review.automatic_start not in (None, "authorized")):
+                        raise Problem(409, "DATASET_SETUP_INACTIVE", "Review inactive",
+                                      "Open the current plan and review its authorization before preparing data.")
             cursor.execute("""
                 INSERT INTO ar.research_intakes
                     (workspace_id, project_id, id, created_by, snapshot_id, request_sha256, plan_sha256, supersedes_plan_id, plan)

@@ -36,10 +36,11 @@ class PendingReference:
     recipe: PlannedScalarReference | PlannedGeneratedReference | None = field(default=None, repr=False)
 
 
-def pending_python_reference(control_connect, scope):
+def pending_python_reference(control_connect, scope, *, approved_scopes=frozenset()):
     """Read one current owner-requested plan through the existing control identity."""
-    if type(scope) is not Scope or str(scope.workspace_id) != REGULAR_WORKSPACE or not scope.project_id.int:
-        raise PermissionError("First-baseline setup requires the selected regular project")
+    if (type(scope) is not Scope or not scope.workspace_id.int or not scope.project_id.int
+            or (str(scope.workspace_id) != REGULAR_WORKSPACE and scope not in approved_scopes)):
+        raise PermissionError("First-baseline setup requires a commissioned project")
     ids = (scope.workspace_id, scope.project_id)
     with control_connect() as conn, conn.transaction(), conn.cursor() as cursor:
         cursor.execute("SELECT set_config('app.workspace_id',%s,true)", (str(scope.workspace_id),))
@@ -125,9 +126,10 @@ def pending_python_reference(control_connect, scope):
     return PendingReference(plan, plan_sha, dataset, proposal, limits, ref, recipe)
 
 
-def prepare_owner_python_reference(control_connect, evaluator_connect, scope, *, source_store, cached):
+def prepare_owner_python_reference(control_connect, evaluator_connect, scope, *, source_store, cached,
+                                   approved_scopes=frozenset(), reference_source_reader=None):
     """Use separate role sessions and exact source reads; never see protected scoring cases."""
-    request = pending_python_reference(control_connect, scope)
+    request = pending_python_reference(control_connect, scope, approved_scopes=approved_scopes)
     if request is None:
         return None
     discovery = ObjectResultTransport(evaluator_connect, scope)
@@ -145,7 +147,8 @@ def prepare_owner_python_reference(control_connect, evaluator_connect, scope, *,
     try:
         if request.recipe is None:
             manifest, version = read_python_baseline_source(scope, ref=request.source, media_type="application/json",
-                                                             source_store=source_store)
+                                                             source_store=source_store,
+                                                             reference_source_reader=reference_source_reader)
             reference_sha = request.source.sha256
         else:
             recipe = request.recipe
@@ -162,7 +165,7 @@ def prepare_owner_python_reference(control_connect, evaluator_connect, scope, *,
                 )
             if (built.method, built.workspace_version_sha256, built.manifest_sha256) != (
                     recipe.method, recipe.workspace_version_sha256, recipe.manifest_sha256):
-                return None
+                raise ValueError("The requested reference no longer matches its canonical manifest")
             manifest, version, reference_sha = (json.loads(built.manifest_bytes), built.workspace_version_sha256,
                                                 built.manifest_sha256)
     except ValueError:

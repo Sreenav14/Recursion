@@ -19,6 +19,8 @@ export interface ResearchWorkLimits {
 }
 
 export interface ObjectiveModelBudget {
+  disable_aggregate_token_cap?: boolean;
+  disable_aggregate_call_cap?: boolean;
   max_spend_micros: number;
   max_tokens: number;
   max_calls: number | null;
@@ -54,12 +56,17 @@ export interface ResearchCapabilities {
   metered_objective_enabled?: boolean;
   local_objective_models?: boolean;
   objective_public_references_enabled?: boolean;
+  python_public_reference_consent_available?: boolean;
+  local_python_aggregate_token_cap_optional?: boolean;
+  local_python_aggregate_call_cap_optional?: boolean;
+  local_investigation_aggregate_caps_optional?: boolean;
   reference_storage_enabled?: boolean;
   python_experiment_available?: boolean;
   automatic_python_model_available?: boolean;
   automatic_python_metered_model_available?: boolean;
   objective_preview_available?: boolean;
   objective_preview_max_output_tokens?: number | null;
+  objective_preview_accepts_token_cap?: boolean;
   registered_restricted_contracts?: RegisteredRestrictedContract[];
   model_readiness?: { execution_mode: string; summary: string } | null;
 }
@@ -69,7 +76,14 @@ export interface ObjectiveClarificationAnswer {
   answer: string;
 }
 
-export interface ObjectiveInterpretationInput {
+interface StudyAttachments {
+  source_version_ids?: string[];
+  repo_context_id?: string;
+  dataset_version_id?: string;
+}
+
+export interface ObjectiveInterpretationInput extends StudyAttachments {
+  reference_baseline_artifact_id?: string;
   objective: string;
   constraints: string[];
   requested_method: ResearchDomain;
@@ -118,10 +132,9 @@ export interface RepositoryUpload {
   error?: string | null;
 }
 
-export interface ResearchIntakeInput {
+export interface ResearchIntakeInput extends StudyAttachments {
   objective_understanding?: ReviewedObjective;
   interpretation_receipt?: string;
-  dataset_version_id?: string;
   reference_baseline_artifact_id?: string;
   objective: string;
   domain: ResearchDomain;
@@ -145,6 +158,8 @@ export type AutomaticSetupBlocker =
   | "approved_baseline_required" | "exact_profile_compatibility_unverified";
 
 export interface PythonPlanReview {
+
+  dataset_setup?: { import_id: string; status: "queued" | "ready" | "failed"; successor_plan_id: string | null } | null;
   automatic_setup_blocker?: AutomaticSetupBlocker | null;
   status: "pending" | "approved" | "declined" | "approval_stale";
   reason: "no_approved_dataset" | "no_approved_baseline" | "policy_mismatch" | "out_of_scope" | null;
@@ -182,9 +197,18 @@ export interface ResearchResourceBudget {
 }
 
 export interface ResearchPlan extends ResearchIntakeInput {
+  can_refresh_experiment_setup?: boolean;
   objective_review_pending?: boolean;
   requested_domain?: ResearchDomain;
   python_execution_resources?: ResearchResourceBudget | null;
+  python_generated_reference?: {
+    method: string;
+    metric: string;
+    k: number | null;
+    period: number | null;
+    manifest_sha256: string;
+    workspace_version_sha256: string;
+  } | null;
   python_scalar_reference?: {
     format: "supervised-scalar-development-v1";
     method: "constant-training-median-v1" | "constant-training-mean-v1";
@@ -198,7 +222,7 @@ export interface ResearchPlan extends ResearchIntakeInput {
   } | null;
   python_reference_baseline?: { artifact_id: string; object_version: string; artifact_sha256: string;
     size_bytes: number; media_type: "application/json" } | null;
-  development_dataset?: { dataset_id: string; version_id: string; name: string; manifest_sha256: string };
+  development_dataset?: { dataset_id: string; version_id: string; name: string; manifest_sha256: string; verified_source?: string };
   experimental_execution_scope?: {
     mode: "investigation_only" | "reviewed_python" | "registered_development" | "bundled_fixture" | "unsupported";
     requirement: "required" | "not_requested";
@@ -351,6 +375,8 @@ export interface ResearchRun {
   mode?: "fixture" | "static_review" | "objective_review";
   control_state: "running" | "paused" | "cancelled";
   control_revision: number;
+  can_cancel_registered_experiment?: boolean;
+  registered_experiment_cleanup_pending?: boolean;
   computation_report_ready?: boolean;
   work_deadline?: string | null;
   stop_reason?: "wall_time_limit" | "stage_limit" | null;

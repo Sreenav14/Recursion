@@ -1055,6 +1055,43 @@
         "title": "DatasetImportView",
         "type": "object"
       },
+      "DatasetSetupView": {
+        "additionalProperties": false,
+        "properties": {
+          "import_id": {
+            "format": "uuid",
+            "title": "Import Id",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "queued",
+              "ready",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "successor_plan_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Successor Plan Id"
+          }
+        },
+        "required": [
+          "import_id",
+          "status"
+        ],
+        "title": "DatasetSetupView",
+        "type": "object"
+      },
       "DatasetVersionView": {
         "additionalProperties": false,
         "properties": {
@@ -2591,7 +2628,7 @@
               "minLength": 1,
               "type": "string"
             },
-            "maxItems": 6,
+            "maxItems": 24,
             "title": "Explicit Constraint Quotes",
             "type": "array"
           },
@@ -2673,6 +2710,30 @@
       "ObjectiveModelBudget": {
         "additionalProperties": false,
         "properties": {
+          "disable_aggregate_call_cap": {
+            "anyOf": [
+              {
+                "const": true,
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disable Aggregate Call Cap"
+          },
+          "disable_aggregate_token_cap": {
+            "anyOf": [
+              {
+                "const": true,
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disable Aggregate Token Cap"
+          },
           "max_calls": {
             "anyOf": [
               {
@@ -2780,7 +2841,7 @@
               "minLength": 1,
               "type": "string"
             },
-            "maxItems": 6,
+            "maxItems": 24,
             "title": "Explicit Constraint Quotes",
             "type": "array"
           },
@@ -2873,6 +2934,18 @@
             "title": "Accept Metered Usage",
             "type": "boolean"
           },
+          "approved_max_output_tokens": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approved Max Output Tokens"
+          },
           "clarification_answers": {
             "items": {
               "$ref": "#/components/schemas/ClarificationAnswer"
@@ -2891,6 +2964,18 @@
             "title": "Constraints",
             "type": "array"
           },
+          "dataset_version_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dataset Version Id"
+          },
           "draft_code": {
             "title": "Draft Code",
             "type": "boolean"
@@ -2905,6 +2990,30 @@
             "default": false,
             "title": "Python Evaluation Draft",
             "type": "boolean"
+          },
+          "reference_baseline_artifact_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reference Baseline Artifact Id"
+          },
+          "repo_context_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repo Context Id"
           },
           "requested_method": {
             "enum": [
@@ -2949,6 +3058,15 @@
               }
             ],
             "title": "Snapshot Id"
+          },
+          "source_version_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 10,
+            "title": "Source Version Ids",
+            "type": "array"
           },
           "supplied_references": {
             "items": {
@@ -3454,6 +3572,17 @@
             "title": "Name",
             "type": "string"
           },
+          "verified_source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Verified Source"
+          },
           "version_id": {
             "format": "uuid",
             "title": "Version Id",
@@ -3481,8 +3610,8 @@
           "k": {
             "anyOf": [
               {
-                "maximum": 100,
-                "minimum": 1,
+                "maximum": 100.0,
+                "minimum": 1.0,
                 "type": "integer"
               },
               {
@@ -3518,7 +3647,7 @@
           "period": {
             "anyOf": [
               {
-                "minimum": 1,
+                "minimum": 1.0,
                 "type": "integer"
               },
               {
@@ -4421,6 +4550,11 @@
             "title": "Accept Metered Usage",
             "type": "boolean"
           },
+          "fetch_public_references": {
+            "default": false,
+            "title": "Fetch Public References",
+            "type": "boolean"
+          },
           "model_budget": {
             "anyOf": [
               {
@@ -4491,6 +4625,16 @@
               }
             ],
             "title": "Automatic Start"
+          },
+          "dataset_setup": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DatasetSetupView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "decided_at": {
             "anyOf": [
@@ -5103,6 +5247,18 @@
       "ResearchApproval": {
         "additionalProperties": false,
         "properties": {
+          "accept_local_metered_usage": {
+            "anyOf": [
+              {
+                "const": true,
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Accept Local Metered Usage"
+          },
           "automatic_restricted_execution": {
             "default": false,
             "title": "Automatic Restricted Execution",
@@ -5226,9 +5382,24 @@
             "title": "Inventory Fixture",
             "type": "boolean"
           },
+          "local_investigation_aggregate_caps_optional": {
+            "default": false,
+            "title": "Local Investigation Aggregate Caps Optional",
+            "type": "boolean"
+          },
           "local_objective_models": {
             "default": false,
             "title": "Local Objective Models",
+            "type": "boolean"
+          },
+          "local_python_aggregate_call_cap_optional": {
+            "default": false,
+            "title": "Local Python Aggregate Call Cap Optional",
+            "type": "boolean"
+          },
+          "local_python_aggregate_token_cap_optional": {
+            "default": false,
+            "title": "Local Python Aggregate Token Cap Optional",
             "type": "boolean"
           },
           "metered_objective_enabled": {
@@ -5249,6 +5420,11 @@
           "objective_model_worker_ready": {
             "default": false,
             "title": "Objective Model Worker Ready",
+            "type": "boolean"
+          },
+          "objective_preview_accepts_token_cap": {
+            "default": false,
+            "title": "Objective Preview Accepts Token Cap",
             "type": "boolean"
           },
           "objective_preview_available": {
@@ -5285,6 +5461,11 @@
           "python_experiment_available": {
             "default": false,
             "title": "Python Experiment Available",
+            "type": "boolean"
+          },
+          "python_public_reference_consent_available": {
+            "default": false,
+            "title": "Python Public Reference Consent Available",
             "type": "boolean"
           },
           "queued_repository_intake": {
@@ -5792,6 +5973,18 @@
             ],
             "title": "Reference Baseline Artifact Id"
           },
+          "repo_context_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repo Context Id"
+          },
           "require_objective_completeness": {
             "default": false,
             "title": "Require Objective Completeness",
@@ -5820,6 +6013,15 @@
               }
             ],
             "title": "Snapshot Id"
+          },
+          "source_version_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 10,
+            "title": "Source Version Ids",
+            "type": "array"
           },
           "work_limits": {
             "anyOf": [
@@ -6189,6 +6391,11 @@
             ],
             "title": "Budget Authorization"
           },
+          "can_refresh_experiment_setup": {
+            "default": false,
+            "title": "Can Refresh Experiment Setup",
+            "type": "boolean"
+          },
           "constraints": {
             "items": {
               "type": "string"
@@ -6453,11 +6660,6 @@
               }
             ]
           },
-          "python_plan_review_required": {
-            "default": false,
-            "title": "Python Plan Review Required",
-            "type": "boolean"
-          },
           "python_generated_reference": {
             "anyOf": [
               {
@@ -6467,6 +6669,11 @@
                 "type": "null"
               }
             ]
+          },
+          "python_plan_review_required": {
+            "default": false,
+            "title": "Python Plan Review Required",
+            "type": "boolean"
           },
           "python_reference_baseline": {
             "anyOf": [
@@ -6487,6 +6694,30 @@
                 "type": "null"
               }
             ]
+          },
+          "repo_context": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repo Context"
+          },
+          "repo_context_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repo Context Id"
           },
           "requested_domain": {
             "anyOf": [
@@ -6565,6 +6796,15 @@
               }
             ],
             "title": "Snapshot Id"
+          },
+          "source_version_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 10,
+            "title": "Source Version Ids",
+            "type": "array"
           },
           "state": {
             "enum": [
@@ -6919,6 +7159,11 @@
             "title": "Agent Activity",
             "type": "array"
           },
+          "can_cancel_registered_experiment": {
+            "default": false,
+            "title": "Can Cancel Registered Experiment",
+            "type": "boolean"
+          },
           "computation_report_ready": {
             "default": false,
             "title": "Computation Report Ready",
@@ -7023,6 +7268,11 @@
             "title": "Plan Sha256",
             "type": "string"
           },
+          "registered_experiment_cleanup_pending": {
+            "default": false,
+            "title": "Registered Experiment Cleanup Pending",
+            "type": "boolean"
+          },
           "registered_experiment_pending": {
             "anyOf": [
               {
@@ -7121,16 +7371,41 @@
             "enum": [
               "pause",
               "resume",
-              "cancel"
+              "cancel",
+              "cancel_registered_experiment"
             ],
             "title": "Action",
             "type": "string"
+          },
+          "comparison_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Comparison Id"
           },
           "control_revision": {
             "exclusiveMaximum": 9007199254740992.0,
             "minimum": 0.0,
             "title": "Control Revision",
             "type": "integer"
+          },
+          "plan_sha256": {
+            "anyOf": [
+              {
+                "pattern": "^[a-f0-9]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Plan Sha256"
           }
         },
         "required": [

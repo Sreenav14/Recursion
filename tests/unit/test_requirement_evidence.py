@@ -39,6 +39,149 @@ class AcquisitionTests(unittest.TestCase):
         reader.assert_called_once()
         self.assertEqual(result["resource_matches"][0]["source_ids"], ["public"])
 
+    def test_explicit_user_objective_url_uses_approved_direct_read_only(self):
+        approved = "https://docs.example/guide"
+        study = plan(("MVCC", True)) | {"objective": f"Read the MVCC documentation ({approved})."}
+        study["objective_understanding"]["interpretation"]["needs"][0]["kind"] = "public_reference"
+        study["objective_understanding"]["interpretation"]["needs"][0]["resource"] = "https://docs.example/model-only"
+        search = Mock()
+        reader = ApprovedReferenceReader(study, frozenset({"docs.example"}), lambda: True, search)
+        with patch("research.knowledge.public_references._fetch", return_value=("MVCC documentation", [])) as fetch:
+            result = acquire_evidence(study, lambda *_: [], reader, lambda: True, adaptive=True)
+        self.assertEqual(result["public_sources"][0]["url"], approved)
+        self.assertEqual(fetch.call_args.args[0], approved)
+        search.assert_not_called()
+        self.assertNotIn("external_references", study)
+
+    def test_exclusive_user_link_disallows_attachments_search_and_same_host_followups(self):
+        url = "https://docs.example/v2/guide"
+        other = "https://docs.example/v1/guide"
+        study = plan(("Recovery", True), ("Locking", True)) | {
+            "objective": f"Using only the official manual at {url}, explain recovery and locking.",
+            "external_references": [other],
+        }
+        for need in study["objective_understanding"]["interpretation"]["needs"]:
+            need["kind"] = "public_reference"
+        search = Mock()
+        reader = ApprovedReferenceReader(study, frozenset({"docs.example"}), lambda: True, search)
+        with patch("research.knowledge.public_references._fetch",
+                   return_value=(("Recovery passage", "Locking passage"), [(other, "Recovery Locking")])) as fetch:
+            result = acquire_evidence(study, lambda *_: [], reader, lambda: True, adaptive=True)
+            self.assertEqual([source["url"] for source in result["public_sources"]], [url, url])
+            fetch.assert_called_once()
+            self.assertEqual(fetch.call_args.args[0], url)
+        with patch("research.knowledge.public_references._fetch", side_effect=TimeoutError) as fetch:
+            self.assertEqual(reader()[0], [])
+            fetch.assert_called_once()
+            self.assertEqual(fetch.call_args.args[0], url)
+        search.assert_not_called()
+
+    def test_single_pinned_reviewed_resource_uses_distinct_local_criteria_for_passages(self):
+        from research.knowledge.public_references import _html_passages
+
+        url = "https://docs.example/manual"
+        sibling = "https://docs.example/old"
+        study = plan(("Recovery and locking manual", True)) | {
+            "objective": f"Using only the manual at {url}, explain recovery and locking.",
+        }
+        review = study["objective_understanding"]["interpretation"]
+        review["needs"][0]["kind"] = "public_reference"
+        review["success_criteria"] = [
+            "Provide clear citations and exact excerpts.",
+            "Explain archive recovery.",
+            "Distinguish advisory locking.",
+        ]
+        first = "Archive recovery replays durable records."
+        second = "Advisory locking coordinates session work."
+        filler = " neutral prose" * 105
+        html = f"{filler} {first} {filler * 2} {second} {filler}".strip()
+        search = Mock()
+
+        def fetch_body(url, hosts, *, objective, passage_goals=()):
+            self.assertEqual(passage_goals, ("archive recovery", "advisory locking"))
+            return _html_passages(html, objective, passage_goals), [(sibling, "recovery locking")]
+
+        reader = ApprovedReferenceReader(study, frozenset({"docs.example"}), lambda: True, search)
+        with patch("research.knowledge.public_references._fetch", side_effect=fetch_body) as fetch:
+            result = acquire_evidence(study, lambda *_: [], reader, lambda: True, adaptive=True)
+        fetch.assert_called_once()
+        search.assert_not_called()
+        sources = result["public_sources"]
+        self.assertEqual([source["url"] for source in sources], [url, url])
+        self.assertIn(first, sources[0]["excerpt"])
+        self.assertIn(second, sources[1]["excerpt"])
+        self.assertLessEqual(sum(len(source["excerpt"]) for source in sources), 2200)
+        for source in sources:
+            self.assertEqual(source["excerpt_sha256"], sha256(source["excerpt"].encode()).hexdigest())
+
+        study["objective"] = (
+            f"Using only the manual at {url}, explain two topics. "
+            "First, explain archive recovery. Second, distinguish advisory locking."
+        )
+        review["success_criteria"] = [
+            "Both are addressed and supported by a short passage from the page.",
+            "Each check has a brief exact quotation from the specified documentation.",
+            "Any unsupported item is clearly marked.",
+            "The memo uses only the specified page.",
+        ]
+        with patch("research.knowledge.public_references._fetch", side_effect=fetch_body) as fetch:
+            result = acquire_evidence(study, lambda *_: [], reader, lambda: True, adaptive=True)
+        fetch.assert_called_once()
+        search.assert_not_called()
+        self.assertEqual(result["public_sources"], [
+            old | {"retrieved_at": new["retrieved_at"]}
+            for old, new in zip(sources, result["public_sources"], strict=True)
+        ])
+
+    def test_negated_and_unsafe_urls_do_not_trigger_direct_fetch(self):
+        for objective in (
+            "Do not fetch https://docs.example/private",
+            "https://docs.example/private must not be fetched",
+            "Read https://localhost/private",
+            "Read https://docs.example/guide?unsafe=1",
+            "Read https://user@docs.example/guide",
+            "Read https://docs.example/guide#section",
+            "Read https://docs.example/guide. Work offline.",
+        ):
+            study = plan(("https://docs.example/model-only", True)) | {"objective": objective}
+            study["objective_understanding"]["interpretation"]["needs"][0]["kind"] = "public_reference"
+            search = Mock()
+            reader = ApprovedReferenceReader(study, frozenset({"docs.example"}), lambda: True, search)
+            with patch("research.knowledge.public_references._fetch") as fetch:
+                denied = acquire_evidence(study, lambda *_: [], reader, lambda: True, adaptive=True)
+                fetch.assert_not_called()
+            self.assertFalse(denied["public_sources"])
+            search.assert_not_called()
+        study["objective"] = "Read https://docs.example/guide"
+        with patch("research.knowledge.public_references._fetch") as fetch:
+            disabled = acquire_evidence(study, lambda *_: [], None, lambda: True, adaptive=True)
+            fetch.assert_not_called()
+        self.assertEqual(disabled["public_lookup"], "not_authorized")
+
+    def test_synthetic_literature_match_does_not_suppress_authorized_reader(self):
+        study = plan(("Orbital dynamics", True)) | {"objective": "Review orbital dynamics"}
+        study["objective_understanding"]["interpretation"]["needs"][0]["kind"] = "literature"
+        synthetic = passage("Orbital dynamics depends on orbital stability.")
+        approved = synthetic | {
+            "id": "abstract", "version_id": None, "source_kind": "publisher_deposited_abstract",
+            "doi": "10.1234/example", "url": "https://api.crossref.org/works/10.1234/example",
+            "retrieved_at": "2026-12-13",
+        }
+        reader = Mock(return_value=([approved], []))
+        result = acquire_evidence(study, lambda *_: [synthetic], reader, lambda: True)
+        reader.assert_called_once()
+        self.assertEqual(result["project_sources"], [synthetic])
+        self.assertEqual(result["resource_matches"][0]["source_ids"], ["abstract"])
+        disabled = acquire_evidence(study, lambda *_: [synthetic], None, lambda: True)
+        self.assertEqual(disabled["public_lookup"], "not_authorized")
+        self.assertEqual(disabled["resource_matches"][0]["status"], "no_match")
+        self.assertEqual(disabled["project_sources"], [synthetic])
+        scoped_approved = approved | {"version_id": "trusted-index-version"}
+        reused = acquire_evidence(study, lambda *_: [scoped_approved], reader, lambda: True)
+        self.assertEqual(reused["public_lookup"], "not_needed")
+        self.assertEqual(reused["resource_matches"][0]["source_ids"], ["abstract"])
+        reader.assert_called_once()
+
     def test_non_document_inputs_are_not_fulfilled_by_descriptive_passages(self):
         study = plan(("Training observations", True), ("Final observations", True), ("Prior results", True))
         for need, kind in zip(study["objective_understanding"]["interpretation"]["needs"],

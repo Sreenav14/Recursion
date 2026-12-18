@@ -110,6 +110,31 @@ def plan_requirements(review, *, objective="", constraints=(), python_draft=Fals
     return [row.model_dump(mode="json") for row in rows]
 
 
+def prepared_dataset_needs(needs, plan):
+    dataset = plan.get("development_dataset") or {}
+    label = dataset.get("verified_source")
+    if not label or not dataset.get("version_id") or not plan.get("approved_python_package_selector"):
+        return set()
+    generic = set("the a an public development training dataset datasets data set for of from average".split())
+    def terms(value):
+        return set(re.findall(r"[^\W_]+", value.casefold())) - generic
+
+    available = terms(label)
+    bound = set()
+    for i, need in enumerate(needs or ()):
+        if need.kind not in (None, "development_dataset"):
+            continue
+        if need.kind is None and not re.search(r"\bdata(?:set)?\b", need.resource, re.I):
+            continue
+        if re.search(r"\b(test|holdout|validation|citation|literature|license|documentation|latest)\b",
+                     f"{need.resource} {need.purpose}", re.I):
+            continue
+        requested = terms(need.resource)
+        if len(requested) >= 2 and requested <= available:
+            bound.add(i)
+    return bound
+
+
 def evaluator_needs(needs, benchmark):
     """Recognize explicitly supplied decision cohorts, never unrelated external datasets."""
     if not benchmark or not needs:

@@ -72,6 +72,35 @@ class RestrictedNativeWorkerTests(IsolatedAsyncioTestCase):
         self.store.finish_execution.assert_called_once_with(self.job_id, "native-test", 2,
             receipts=None, error="resources_unavailable")
 
+    async def test_object_pair_interrupt_cleans_both_attempts_before_fenced_handoff(self):
+        started, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def held_object_operation(active):
+            self.assertTrue(active())
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        def handoff(receipts, error):
+            self.assertTrue(cancelled.is_set())
+            self.assertEqual([call.args[0] for call in self.provider.destroy.await_args_list],
+                             [self.approval.attempt_id(lane) for lane in ("baseline", "candidate")])
+            self.assertIsNone(receipts)
+            self.assertEqual(error, "worker_interrupted")
+            return True
+
+        publish = Mock(side_effect=handoff)
+        with patch("research.experiments.restricted_worker.POLL_SECONDS", 0.001):
+            task = asyncio.create_task(self.process(operation_factory=held_object_operation, finish_result=publish))
+            await asyncio.wait_for(started.wait(), timeout=1)
+            self.store.execution_active.return_value = False
+            self.assertTrue(await asyncio.wait_for(task, timeout=1))
+        publish.assert_called_once()
+        self.store.finish_execution.assert_not_called()
+        self.provider.run_restricted_workspace.assert_not_awaited()
+
     async def test_lost_lease_interrupts_active_guest_and_forbids_result(self):
         async def running(*_args, **_kwargs):
             self.store.execution_active.return_value = False
@@ -130,6 +159,56 @@ class RestrictedNativeWorkerTests(IsolatedAsyncioTestCase):
         self.assertNotIn("private-host-path", " ".join(log.output))
         self.store.finish_execution.assert_called_once_with(self.job_id, "native-test", 2,
             receipts=None, error="windows_access_denied")
+
+    async def test_object_only_cleanup_retries_without_dispatch_and_respects_fencing(self):
+        def claim(fence):
+            return {
+                "id": str(self.job_id), "fence": fence,
+                "plan_id": str(self.approval.plan_id),
+                "comparison_id": str(self.approval.evaluation_id),
+                "execution_profile": "research-python-v2",
+            }
+
+        class ObjectOnlyTransport:
+            scope = self.approval.scope
+            claim_execution_cleanup = Mock(side_effect=[claim(7), claim(8), claim(9)])
+            execution_cleanup_active = Mock(side_effect=[True, True, True, False, True, True])
+            finish_execution_cleanup = Mock()
+            claim_execution = Mock()
+            handoff_results = Mock()
+
+        store = ObjectOnlyTransport()
+        runtime_idle = AsyncMock(return_value=False)
+        options = dict(object_only=True, objects=store, object_store=Mock(),
+                       object_readiness=AsyncMock(), object_image_ref="approved-test-digest")
+        self.provider.destroy.side_effect = [RuntimeError("transient"), None, None, None, None]
+        with self.assertLogs(level="WARNING"):
+            self.assertTrue(await sandbox_fixtures.run_restricted_once(
+                store, self.provider, Path("unused"), "native-test", runtime_idle, **options,
+            ))
+        store.finish_execution_cleanup.assert_called_once_with(
+            self.job_id, "native-test", 7, destroyed=False,
+        )
+        self.assertTrue(await sandbox_fixtures.run_restricted_once(
+            store, self.provider, Path("unused"), "native-test", runtime_idle, **options,
+        ))
+        self.assertEqual(store.finish_execution_cleanup.call_count, 1)
+        self.assertTrue(await sandbox_fixtures.run_restricted_once(
+            store, self.provider, Path("unused"), "native-test", runtime_idle, **options,
+        ))
+        store.finish_execution_cleanup.assert_called_with(self.job_id, "native-test", 9, destroyed=True)
+        self.assertEqual(store.finish_execution_cleanup.call_count, 2)
+        approval = RestrictedCandidateApproval(
+            store.scope, self.approval.plan_id, self.approval.evaluation_id,
+            "", "", (), "", "", "", claim(7)["execution_profile"],
+        )
+        baseline, candidate = (approval.attempt_id(lane) for lane in ("baseline", "candidate"))
+        self.assertEqual([c.args[0] for c in self.provider.destroy.await_args_list],
+                         [baseline, candidate, baseline, baseline, candidate])
+        runtime_idle.assert_not_awaited()
+        store.claim_execution.assert_not_called()
+        store.handoff_results.assert_not_called()
+        self.provider.run_restricted_workspace.assert_not_awaited()
 
     async def test_opt_in_transport_bridge_does_not_claim_nonidle_runtime(self):
         with patch.object(sandbox_fixtures, "resources_available", return_value=True):

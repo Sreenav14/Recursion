@@ -18,12 +18,13 @@ import { Link, navigate } from "../../lib/router";
 import type { ProjectScope } from "../../lib/types";
 import { CampaignsTab } from "../project/CampaignsTab";
 import { ResearchRunHeader } from "./ResearchRunHeader";
+import { SavedStudyInputs } from "./StudyInputs";
 import { PublicDatasetSetup } from "./PublicDatasetSetup";
 import { pendingSetupChecks, SetupReadiness } from "./SetupReadiness";
 import { RunJourney } from "./RunJourney";
 import { ExperimentActivitySummary, ResearchAgentActivity, ResearchOutputs, ResearchSynthesis } from "./ResearchWorkPanels";
 import { ExperimentHistory, NumericExecutionResult } from "./ExperimentHistory";
-import { awaitingAutomaticExperiment, awaitingRegisteredRevision, decisionConfirmed, experimentExecutionLabel, ExperimentalCode, pythonEvaluationProposal, hasIndependentExperimentResult, modelLimitMessages, ObjectiveEvidence, ObjectiveOverview, ObjectiveResourceReadiness, objectiveAgents, objectiveSources, objectiveOutcome, record, records, text } from "./ObjectiveRunViews";
+import { awaitingAutomaticExperiment, awaitingRegisteredRevision, decisionConfirmed, experimentExecutionLabel, ExperimentalCode, pythonEvaluationProposal, hasIndependentExperimentResult, independentlyScoredVersions, modelLimitMessages, ObjectiveEvidence, ObjectiveOverview, ObjectiveResourceReadiness, objectiveAgents, objectiveSources, sourceReference, objectiveOutcome, record, records, text } from "./ObjectiveRunViews";
 import { researchHistoryKey } from "./ResearchHistory";
 import { RepositoryAttachment, useRepositoryAttachment } from "./RepositoryAttachment";
 
@@ -320,12 +321,21 @@ function PlannedPythonSetup({ plan }: { plan: ResearchPlan }) {
   const reference = plan.python_reference_baseline;
   const scalar = !reference ? plan.python_scalar_reference : null;
   const limits = plan.python_execution_resources;
-  if (!reference && !scalar && !limits) return null;
+  const generated = !reference && !scalar ? plan.python_generated_reference : null;
+  if (!reference && !scalar && !generated && !limits) return null;
   return <section className="grid gap-2 text-sm" aria-label="Proposed Python setup">
     {reference && <p>
       <strong>Selected reference workspace:</strong> SHA-256 <code>{reference.artifact_sha256.slice(0, 12)}</code>.
       {" "}This source is not an evaluation approval.
     </p>}
+    {generated && <div className="break-words">
+      <p><strong>Proposed reference:</strong>{" "}
+        {generated.method.replace(/-v\d+$/, "").replaceAll("-", " ")}
+        {generated.period != null && " (lag " + generated.period + ")"}
+        {" · "}{generated.metric.replace(/_at_k$/, "").toUpperCase()}{generated.k != null && "@" + generated.k}</p>
+      <p className="text-muted">Manifest SHA-256 <code>{generated.manifest_sha256.slice(0, 12)}</code>.
+        {" "}This proposal is not a score or execution approval.</p>
+    </div>}
     {scalar && <div>
       <p><strong>Proposed reference:</strong>{" "}
         {scalar.method === "constant-training-median-v1" ? "Training-set median" : "Training-set mean"} ({scalar.metric.toUpperCase()})</p>
@@ -377,7 +387,7 @@ function usd(micros: number) {
   return `$${(micros / 1_000_000).toFixed(6).replace(/0{1,4}$/, "")}`;
 }
 
-export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canControl, archived = false, backgroundIntake = false, modelReadiness, objectiveWorkerReady, objectiveModelReady, modelRequiresBudget, canAuthorizeBudget, publicReferencesEnabled, referenceStorageEnabled, localObjectiveModels, pythonExperimentAvailable, restrictedExperimentAvailable, automaticPythonModelAvailable, automaticPythonMeteredModelAvailable }: {
+export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canControl, archived = false, backgroundIntake = false, modelReadiness, objectiveWorkerReady, objectiveModelReady, modelRequiresBudget, canAuthorizeBudget, publicReferencesEnabled, pythonPublicReferenceConsentAvailable, localPythonAggregateTokenCapOptional, localPythonAggregateCallCapOptional, localInvestigationAggregateCapsOptional, referenceStorageEnabled, localObjectiveModels, pythonExperimentAvailable, restrictedExperimentAvailable, automaticPythonModelAvailable, automaticPythonMeteredModelAvailable }: {
   scope: ProjectScope; plan: ResearchPlan; fixtureTitle?: string; canApprove: boolean; canControl?: boolean; archived?: boolean; backgroundIntake?: boolean;
   modelReadiness?: string;
   objectiveWorkerReady?: boolean;
@@ -385,6 +395,10 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
   modelRequiresBudget?: boolean;
   canAuthorizeBudget?: boolean;
   publicReferencesEnabled?: boolean;
+  localPythonAggregateTokenCapOptional?: boolean;
+  localPythonAggregateCallCapOptional?: boolean;
+  localInvestigationAggregateCapsOptional?: boolean;
+  pythonPublicReferenceConsentAvailable?: boolean;
   referenceStorageEnabled?: boolean;
   localObjectiveModels?: boolean;
   restrictedExperimentAvailable?: boolean;
@@ -407,6 +421,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
   const [searchTerm, setSearchTerm] = useState("");
   const [inspecting, setInspecting] = useState(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
+  const [confirmRegisteredCancel, setConfirmRegisteredCancel] = useState<string>();
   const [revisionDraft, setRevisionDraft] = useState<string | null>(null);
   const [guidanceConstraint, setGuidanceConstraint] = useState("");
   const [guidanceReference, setGuidanceReference] = useState("");
@@ -442,6 +457,10 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
   const spendParts = /^(\d{1,2})(?:\.(\d{1,2}))?$/.exec(spend.trim());
   const spendMicros = spendParts ? Number(spendParts[1]) * 1_000_000 + Number((spendParts[2] ?? "").padEnd(2, "0")) * 10_000 : 0;
   const meteredConsent = automaticPythonModelAvailable !== true && automaticPythonMeteredModelAvailable === true;
+  const noAggregateTokenCap = pythonEvaluation && meteredConsent &&
+    localPythonAggregateTokenCapOptional === true && !plan.fixture_sha256 && !plan.restricted_contract;
+  const noAggregateCallCap = pythonEvaluation && meteredConsent &&
+    localPythonAggregateCallCapOptional === true && !plan.fixture_sha256 && !plan.restricted_contract;
   const automaticConsentAvailable = automaticPythonModelAvailable === true || meteredConsent;
   const canPreparePython = (canControl ?? canApprove) && canAuthorizeBudget;
   const reviewKey = ["python-plan-review", scope.workspaceId, scope.projectId, plan.id] as const;
@@ -449,13 +468,33 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
     queryKey: reviewKey,
     queryFn: ({ signal }) => client.getPythonPlanReview(scope, plan.id, signal),
     enabled: pythonEvaluation && !archived && !plan.superseded_by_id,
-    refetchInterval: query => query.state.data?.status === "pending" ||
+    refetchInterval: query => query.state.data?.dataset_setup?.successor_plan_id ? false :
+      query.state.data?.status === "pending" ||
       query.state.data?.automatic_start === "authorized" ? 5000 : false,
   });
+  const [pythonPublicConsent, setPythonPublicConsent] = useState("");
+  const pythonPublicKey = JSON.stringify([scope.workspaceId, scope.projectId, plan.id, plan.revision, plan.plan_sha256]);
+  const canReadPythonReferences = canApprove && !pythonReview.isError && pythonPublicReferenceConsentAvailable === true && publicReferencesEnabled === true && !plan.restricted_contract &&
+    !plan.fixture_sha256 && !archived && !plan.superseded_by_id;
+  useEffect(() => { setPythonPublicConsent(""); }, [pythonPublicKey, canReadPythonReferences]);
+  const [localInvestigationConsent, setLocalInvestigationConsent] = useState("");
+  const canOptOutInvestigation = localInvestigationAggregateCapsOptional === true && localObjectiveModels === true &&
+    canApprove && canAuthorizeBudget && !archived && !plan.superseded_by_id && !plan.snapshot_id &&
+    plan.experimental_execution_scope?.mode === "investigation_only" &&
+    !pythonEvaluation && !plan.fixture_sha256 && !plan.restricted_contract && !plan.generate_workspace && !plan.experiment_required;
+  useEffect(() => { setLocalInvestigationConsent(""); }, [pythonPublicKey, canOptOutInvestigation, allowModel]);
+  const uncappedInvestigation = canOptOutInvestigation && localInvestigationConsent === pythonPublicKey && allowModel;
+  const readPythonReferences = canReadPythonReferences && pythonPublicConsent === pythonPublicKey;
   const requestReview = useMutation({
     mutationFn: (start: boolean) => {
       if (!start) return client.requestPythonPlanReview(scope, plan);
-      return meteredConsent ? client.requestPythonPlanReview(scope, plan, modelBudget, true)
+      const budget = {
+        ...modelBudget,
+        ...(noAggregateTokenCap ? { disable_aggregate_token_cap: true } : {}),
+        ...(noAggregateCallCap ? { disable_aggregate_call_cap: true } : {}),
+      };
+      if (readPythonReferences) return client.requestPythonPlanReview(scope, plan, budget, meteredConsent || undefined, true);
+      return meteredConsent ? client.requestPythonPlanReview(scope, plan, budget, true)
         : client.requestPythonPlanReview(scope, plan, modelBudget);
     },
     onSuccess: result => cache.setQueryData(reviewKey, result),
@@ -473,13 +512,18 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
   const automaticStart = pythonReview.data?.automatic_start;
   const setupBlocker = pythonReview.data?.automatic_setup_blocker;
   const setupChecks = pendingSetupChecks(pythonReview.data);
-  const importer = useDevelopmentInputAvailability(scope, setupBlocker === "select_development_dataset");
+  const savedSetup = pythonReview.data?.status === "pending" && !pythonReview.isError ? pythonReview.data.dataset_setup : null;
+  const importer = useDevelopmentInputAvailability(scope, !savedSetup && setupBlocker === "select_development_dataset");
+  const managedDatasetSetup = setupChecks.some(item => item.key === "dataset_source");
+  // Managed preparation is a separate, owner-only request, not execution approval.
+  // Keep the legacy automatic path's existing capability gate.
+  const canCheckDatasetSource = managedDatasetSetup ? canPreparePython && pythonReview.data?.status === "pending" : canApprove;
   const publicSource = useDevelopmentInputAvailability(scope,
-    canApprove && !archived && !plan.superseded_by_id && setupBlocker === "select_development_dataset" &&
+    !savedSetup && canCheckDatasetSource && !archived && !plan.superseded_by_id && setupBlocker === "select_development_dataset" &&
     importer.data === true && !importer.isError, plan.id);
   const setupExplanation = setupBlocker && Object.hasOwn(setupBlockerCopy, setupBlocker)
     ? setupBlockerCopy[setupBlocker] : undefined;
-  const acquiringDataset = canPreparePython && !archived && !plan.superseded_by_id &&
+  const acquiringDataset = !savedSetup && !pythonReview.isError && canPreparePython && !archived && !plan.superseded_by_id &&
     (!automaticStart || automaticStart === "authorized") && setupBlocker === "select_development_dataset" && importer.data === true &&
     publicSource.data === true && !publicSource.isError && !importer.isError;
   const datasetGuidance = setupBlocker === "select_development_dataset" && importer.data !== undefined
@@ -487,8 +531,9 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
       : "Dataset upload requires a ready importer for this project."
     : undefined;
   const blockedCheck = setupChecks.find(check => check.state === "blocked");
-  const setupDetail = acquiringDataset
-    ? "A compatible source is available. Review the dataset request above to prepare it for this plan."
+  const setupDetail = acquiringDataset && managedDatasetSetup
+    ? "Select Prepare dataset and request review in Independent plan review."
+    : acquiringDataset ? "Check dataset preparation in Independent plan review."
     : [blockedCheck?.detail || setupExplanation, datasetGuidance].filter(Boolean).join(" ");
   const reviewBlocks = Boolean(automaticStart || ((plan.python_plan_review_required || pythonReview.data) && !routeApproved))
     || pythonReview.isError || pythonReview.isPending;
@@ -533,6 +578,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
       if (deniedScopedRead(query.state.error)) return false;
       const result = query.state.data;
       if (!result && (automaticStart === "authorized" || automaticStart === "started")) return 2000;
+      if (result?.registered_experiment_cleanup_pending === true) return 2000;
       const executionStatus = result?.restricted_execution?.status;
       if (result?.workspace_checks?.some(check => active.includes(check.status))) return 2000;
       if (executionStatus === "queued" || executionStatus === "running" || executionStatus === "scoring") return 2000;
@@ -552,6 +598,9 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
       }
       if (!allowModel) return client.approveResearchPlan(scope, plan);
       const readPublic = publicReferencesEnabled === true && allowPublic && !boundedLocalBudget;
+      if (uncappedInvestigation) return client.approveResearchPlan(scope, plan, "local_development",
+        { ...modelBudget, max_calls: 6, max_tokens: 24000, disable_aggregate_token_cap: true, disable_aggregate_call_cap: true }, readPublic, false,
+        Boolean(readPublic && referenceStorageEnabled && saveForPlan === plan.id), true);
       if (readPublic && referenceStorageEnabled && saveForPlan === plan.id) {
         const mode = localObjectiveModels ? "local_development" : modelRequiresBudget ? "approved_budget" : "verified_free";
         const budget = modelRequiresBudget && !localObjectiveModels
@@ -609,6 +658,11 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
     },
     onError: () => { void cache.invalidateQueries({ queryKey: key, exact: true }); },
   });
+  const cancelRegistered = useMutation({
+    mutationFn: (pins: { control_revision: number; plan_sha256: string; comparison_id: string }) =>
+      client.cancelRegisteredExperiment(scope, plan.id, pins),
+    onSettled: () => cache.invalidateQueries({ queryKey: key, exact: true }),
+  });
   const startExecution = useMutation({
     mutationFn: (workspaceSha: string) => client.startResearchExecution(scope, plan.id, workspaceSha),
     onSuccess: async result => {
@@ -618,9 +672,26 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
     onSettled: () => { void cache.invalidateQueries({ queryKey: key, exact: true }); },
   });
   const currentRun = run.data;
-  const execution = currentRun?.restricted_execution;
+  const recordedExecution = currentRun?.restricted_execution;
+  const sourceOnlyReview = experimentScope?.mode === "investigation_only" &&
+    experimentScope.requirement === "not_requested" && plan.generate_workspace === true &&
+    !plan.experiment_required && !pythonEvaluation && !plan.restricted_contract && !plan.decision_benchmark &&
+    recordedExecution?.status === "blocked" && recordedExecution.reason_code === "evaluator_binding_missing" &&
+    !recordedExecution.comparison_id && !currentRun?.experiment_history?.iterations.length &&
+    !currentRun?.sandbox_attempts?.length && !currentRun?.registered_experiment_pending;
+  const execution = sourceOnlyReview ? undefined : recordedExecution;
   const recordedIterations = currentRun?.experiment_history?.iterations.length ?? 0;
+  const scoredVersions = independentlyScoredVersions(currentRun);
   const executionSha = execution?.workspace_version_sha256;
+  const registeredCancelPins = currentRun?.can_cancel_registered_experiment === true && !run.isError && canApprove &&
+    !archived && !plan.superseded_by_id && currentRun.plan_id === plan.id && currentRun.plan_sha256 === plan.plan_sha256 &&
+    currentRun.control_state !== "cancelled" && /^[a-f0-9]{64}$/.test(plan.plan_sha256) &&
+    Number.isSafeInteger(currentRun.control_revision) && currentRun.control_revision >= 0 &&
+    execution?.comparison_id && (execution.status === "queued" || execution.status === "running" || execution.status === "scoring")
+    ? { comparison_id: execution.comparison_id, plan_sha256: plan.plan_sha256, control_revision: currentRun.control_revision } : undefined;
+  const registeredCancelKey = registeredCancelPins ? JSON.stringify([scope, plan.id, registeredCancelPins]) : undefined;
+  const registeredCleanupPending = currentRun?.registered_experiment_cleanup_pending === true;
+  const executionCancelled = execution?.status === "cancelled";
   const executionResult = execution?.result;
   const independentlyMeasured = hasIndependentExperimentResult(execution);
   const hasMeasuredHistory = independentlyMeasured || (currentRun?.experiment_history?.iterations ?? []).some(iteration =>
@@ -632,7 +703,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
   const decisionMeasured = execution && hasIndependentExperimentResult({ ...execution, numeric_result: undefined });
   const numericMeasured = execution && hasIndependentExperimentResult({ ...execution, result: undefined });
   const numericResult = execution?.numeric_result;
-  const numericAlreadyInHistory = view === "experiments" && objectiveReview && numericMeasured && numericResult &&
+  const matchingNumericHistory = objectiveReview && numericMeasured && numericResult &&
     (currentRun?.experiment_history?.iterations ?? []).some(iteration =>
       iteration.status === "completed" && iteration.candidate_version_sha256 === executionSha && /^[a-f0-9]{64}$/.test(iteration.candidate_version_sha256) &&
       hasIndependentExperimentResult({ status: iteration.status, numeric_result: iteration.numeric_result }) &&
@@ -644,8 +715,10 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
   const lanes = [currentRun?.investigation, currentRun?.experiment, currentRun?.confirmation,
     currentRun?.specialist_followup, currentRun?.adaptive_followup];
   const hasActiveLane = lanes.some(lane => lane && active.includes(lane.status));
+  const canControlActiveRun = Boolean(currentRun && hasActiveLane && currentRun.control_state !== "cancelled" &&
+    (canControl ?? canApprove) && !archived);
   const issueCommand = (action: ResearchRunAction) => {
-    if (currentRun) command.mutate({ action, revision: currentRun.control_revision });
+    if (currentRun && canControlActiveRun && !command.isPending && !run.isError) command.mutate({ action, revision: currentRun.control_revision });
   };
   const development = currentRun?.experiment.evidence;
   const study = currentRun?.investigation.evidence?.review_kind === "live_objective_study"
@@ -727,14 +800,20 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
     external_references: guidanceReference.trim() ? [guidanceReference.trim()] : undefined,
     generate_workspace: guidanceWorkspace || undefined,
   } : undefined;
+  const refreshSavedSetup = plan.can_refresh_experiment_setup === true && run.data === null &&
+    !run.isError && !plan.superseded_by_id && !guidance && !revisionAttachment.archive &&
+    !revisedSnapshot && revisedObjective === plan.objective;
   const canSaveRevision = canRevise && revisedObjective && !revise.isPending &&
-    (!revisionAttachment.archive || revisedSnapshot) && (guidance || revisedObjective !== plan.objective || (revisedSnapshot && revisedSnapshot !== plan.snapshot_id));
+    (!revisionAttachment.archive || revisedSnapshot) && (refreshSavedSetup || guidance || revisedObjective !== plan.objective || (revisedSnapshot && revisedSnapshot !== plan.snapshot_id));
   const limits = records(study?.model_limits);
+  const canContinueResearch = canRevise && currentRun?.control_state !== "cancelled";
+  const missingCandidateAtLimit = execution?.reason_code === "object_candidate_missing" && !executionSha &&
+    limits.some(limit => limit.reason === "model_budget_reached");
   const usage = currentRun?.model_steps ?? [];
   const approved = currentRun?.model_budget;
   const usedTokens = usage.reduce((total, step) => total + (step.tokens ?? 0), 0);
-  const nearTokenLimit = approved && usedTokens >= approved.max_tokens * 0.8;
-  const nearCallLimit = approved?.max_calls != null && usage.length >= approved.max_calls - 1;
+  const nearTokenLimit = approved && approved.disable_aggregate_token_cap !== true && usedTokens >= approved.max_tokens * 0.8;
+  const nearCallLimit = approved?.disable_aggregate_call_cap !== true && approved?.max_calls != null && usage.length >= approved.max_calls - 1;
   const beginGuidance = (constraint = "") => {
     revise.reset();
     revisionAttachment.select();
@@ -746,19 +825,37 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
 
   const domainLabel = plan.fixture_sha256 ? fixtureTitle ?? "Bundled repository" : plan.domain === "rag_retrieval" ? "Retrieval" : "Research";
   const planPath = researchPath(scope, plan.id);
+  const methodologyRationale = plan.inferred_python_draft && plan.objective_understanding &&
+    plan.methodology_rationale?.startsWith("No method has been selected.")
+    ? "The saved interpretation proposes an independently evaluated Python experiment. Runtime and evaluation inputs still require verification; this proposal does not authorize execution."
+    : plan.methodology_rationale;
   const outcome = objectiveOutcome(plan, currentRun);
+  const requiresExecution = Boolean(needsExperimentConsent || experimentScope?.requirement === "required" || pythonEvaluation || execution ||
+    currentRun?.sandbox_attempts?.length ||
+    currentRun?.experiment_history || plan.restricted_contract || plan.generate_workspace || plan.decision_benchmark ||
+    records(study?.experimental_workspaces).length || records(study?.citation_audit).some(item => item.experiment_executed === true));
+  const researchOnly = plan.domain === "exploratory_research" && !requiresExecution;
   const studyReport = Boolean(study && currentRun?.investigation.status === "succeeded" && currentRun.control_state !== "cancelled");
-  const approachCount = studyApproaches(study).length;
+  const audits = records(study?.citation_audit);
+  const citedClaims = audits.flatMap(item => records(item.claims));
+  const sources = objectiveSources(study);
+  const sourceTitles = new Map(sources.map(source => [source.id, sourceReference(source).title]));
+  const showCitations = !researchOnly || sources.length > 0 || citedClaims.length > 0;
+  const reviewChecks = researchOnly ? audits.filter(item => records(item.claims).length > 0 || record(item.experiment)) : audits;
+  const approaches = studyApproaches(study);
   const currentTabs = tabs.map(tab => ({
-    ...tab, count: tab.id === "experiments" && objectiveReview ? approachCount :
-      tab.id === "resources" && objectiveReview ? objectiveSources(study).length :
+    ...tab, count: tab.id === "experiments" && objectiveReview ? recordedIterations :
+      tab.id === "resources" && objectiveReview ? sources.length :
       tab.id === "agents" && objectiveReview ? objectiveAgents(study, currentRun).length : undefined,
+    countLabel: tab.id === "experiments" ? ["recorded iteration", "recorded iterations"] as const :
+      tab.id === "resources" ? ["source receipt", "source receipts"] as const :
+      tab.id === "agents" ? ["agent", "agents"] as const : undefined,
   }));
   const search = [
     ...tabs.map(tab => ({ label: tab.label, group: "Section", link: researchRecordPath(planPath, tab.id) })),
-    ...studyApproaches(study).map(item => ({ label: item.title, group: "Approach", link: researchRecordPath(planPath, "experiments", item.id) })),
+    ...approaches.map(item => ({ label: item.title, group: "Approach", link: researchRecordPath(planPath, "experiments", item.id) })),
     ...objectiveAgents(study, currentRun).map(item => ({ label: text(item.role) ?? "Specialist", group: "Agent", link: researchRecordPath(planPath, "agents", text(item.id)) })),
-    ...objectiveSources(study).map(source => ({ label: text(source.name) ?? "Source receipt", group: "Evidence", link: researchRecordPath(planPath, "resources", text(source.id)) })),
+    ...sources.map(source => ({ label: sourceTitles.get(source.id) ?? "Source receipt", group: "Evidence", link: researchRecordPath(planPath, "resources", text(source.id)) })),
     ...records(study?.experimental_workspaces).map(version => ({ label: text(version.title) ?? "Workspace version", group: "Output", link: researchRecordPath(planPath, "code", text(version.version_sha256)) })),
   ].filter(item => (item.label + " " + item.group).toLowerCase().includes(searchTerm.trim().toLowerCase()));
   const nextAction = pythonEvaluation && !currentRun && pythonReview.data?.status === "pending"
@@ -798,7 +895,12 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           <p>{plan.restricted_contract.title} ({plan.restricted_contract.metric})</p>
           <p className="text-muted">Evaluator labels are kept separate from research agents. Experiments require the approved plan and admission checks.</p>
         </section>}
-        {plan.plan_steps?.map(step => <p key={step.id} className="py-1 text-sm"><strong>{step.title}.</strong> {step.description}</p>)}
+        {Boolean(plan.plan_steps?.length) && <ol aria-label="Proposed research stages" className="plan-stages">
+          {plan.plan_steps?.map(step => <li key={step.id}>
+            <strong>{step.title}</strong>
+            <p className="text-sm text-muted">{step.description}</p>
+          </li>)}
+        </ol>}
         {plan.research_questions?.length ? <><h2 className="mt-2 text-sm font-semibold">Research questions</h2>
           <ul className="list-disc pl-5 text-sm">{plan.research_questions.map(question => <li key={question}>{question}</li>)}</ul></> : null}
         {plan.evaluation_criteria?.length ? <><h2 className="mt-2 text-sm font-semibold">Evaluation criteria</h2>
@@ -828,12 +930,12 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
         {canDraftGuidance && <Button onClick={() => beginGuidance()}>Draft next-run guidance</Button>}
         {currentRun && <Button onClick={() => setPlanOpen(true)}><FileText size={15} aria-hidden /> Research plan</Button>}
         <Button aria-label="Search this research" title="Search this research (Ctrl or Cmd + K)" aria-keyshortcuts="Control+K Meta+K" onClick={() => setSearchOpen(true)}><Search size={16} aria-hidden /></Button>
-        {studyReport && <Button aria-label="Download investigation report" title="Download investigation report" disabled={downloadObjective.isPending}
+        {studyReport && <Button aria-label="Download research report" title="Download research report" disabled={downloadObjective.isPending}
           onClick={() => downloadObjective.mutate()}><Download size={16} aria-hidden /></Button>}
       </>}>
-      {plan.development_dataset && <p className="text-sm text-muted">
-        Development dataset: {plan.development_dataset.name} (version {plan.development_dataset.version_id.slice(0, 8)})
-      </p>}
+      {currentRun && study?.proposal_origin === "approved_package_builder_fallback" &&
+        <p className="line-clamp-2 max-w-prose text-sm">{plan.objective_understanding?.interpretation.intent || plan.objective}</p>}
+      <SavedStudyInputs plan={plan} />
       {plan.development_dataset?.name.startsWith("MovieLens 100K ·") && <p className="text-sm text-muted">
         This ranking subset uses historical ratings from GroupLens at the University of Minnesota.
         Acknowledge GroupLens in publications. Commercial use and redistribution require separate permission.
@@ -845,11 +947,18 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
         execution lane from those requirements. No execution or spending is authorized by the proposal.
       </p>}
       {pythonEvaluation && !currentRun && <PlannedPythonSetup plan={plan} />}
-      {execution && <section aria-label="Experiment execution" className="grid gap-2 rounded-md border border-line p-3 text-sm">
+      {sourceOnlyReview && <section aria-label="Code review only" className="grid gap-1 text-sm">
+        <h2 className="font-semibold">Code review only</h2>
+        <p>Code is available to inspect. This plan did not request an independently scored experiment.</p>
+      </section>}
+      {execution && <section aria-label="Experiment execution" className="execution-summary grid min-w-0 gap-2 border-t border-line pt-2 text-sm">
         <h2 className="font-semibold">Experiment execution</h2>
-        <p role="status">{(execution.reason_code === "object_evaluation_review_required" || execution.reason_code?.startsWith("object_review_")) ? "Independent approval required"
+        <p role="status">{registeredCleanupPending ? "Sandbox cleanup pending" : (execution.reason_code === "object_evaluation_review_required" || execution.reason_code?.startsWith("object_review_")) ? "Independent approval required"
           : awaitingAdmission ? "Awaiting automatic admission" : experimentExecutionLabel(execution)}</p>
-        {execution.reason && <p className="break-words">{execution.reason}</p>}
+        {registeredCleanupPending ? null : executionCancelled
+          ? <p>No further execution or scoring is pending for this phase. Earlier verified evidence remains available.</p>
+          : missingCandidateAtLimit ? <p>No executable candidate was produced. The run recorded an approved model limit before sandbox execution.</p>
+          : execution.reason && <p className="break-words">{execution.reason}</p>}
         {(executionSha || execution.comparison_id) && <details><summary>Run identifiers</summary>
         {executionSha && <p className="break-all text-muted">Pinned workspace SHA-256: <code>{executionSha}</code></p>}
         {execution.comparison_id && <p className="break-all text-muted">Comparison: <code>{execution.comparison_id}</code></p>}
@@ -866,8 +975,8 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           {executionResult.baseline_receipt_sha256 && <p className="break-all text-muted">Baseline receipt SHA-256: <code>{executionResult.baseline_receipt_sha256}</code></p>}
           {executionResult.candidate_receipt_sha256 && <p className="break-all text-muted">Candidate receipt SHA-256: <code>{executionResult.candidate_receipt_sha256}</code></p>}
         </div>}
-        {numericMeasured && execution.numeric_result && !numericAlreadyInHistory &&
-          <NumericExecutionResult result={execution.numeric_result} />}
+        {numericMeasured && execution.numeric_result && !(view === "experiments" && matchingNumericHistory) &&
+          <NumericExecutionResult result={execution.numeric_result} summary={Boolean(matchingNumericHistory)} />}
         {startExecution.error && <ProblemNotice error={startExecution.error} />}
       </section>}
       {downloadObjective.error && <ProblemNotice error={downloadObjective.error} />}
@@ -904,7 +1013,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
             <p key={question}><strong>{question}</strong> {answer}</p>)}
         </details>
       </section></details>}
-      {!currentRun && plan.methodology_rationale && <p className="text-sm text-muted">{plan.methodology_rationale}</p>}
+      {!currentRun && methodologyRationale && <p className="text-sm text-muted">{methodologyRationale}</p>}
       {!currentRun && objectiveReview && <details>
         <summary className="cursor-pointer font-medium">Research plan</summary>
         {planContents}
@@ -913,7 +1022,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
         {planOpen && <div className="grid gap-3">
           <section><h3 className="font-semibold">Original objective</h3>
             <p className="whitespace-pre-wrap break-words text-sm">{plan.objective}</p></section>
-          {plan.methodology_rationale && <p className="text-sm">{plan.methodology_rationale}</p>}
+          {methodologyRationale && <p className="text-sm">{methodologyRationale}</p>}
           {planContents}
           {modelPlan && <details><summary className="cursor-pointer font-semibold">Model research plan</summary>
         <p className="py-1 text-sm">{text(modelPlan.interpretation)}</p>
@@ -948,8 +1057,9 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
         <ul className="mt-1 list-disc pl-5">{limits.map((limit, index) => <li key={index}>
           {text(limit.role) ?? "Planning"} · {modelLimitMessages[text(limit.reason) ?? ""] ?? "The model could not complete this assignment."}
         </li>)}</ul>
+        {canContinueResearch && missingCandidateAtLimit && <p className="mt-2">Continue research opens a revision only. Starting a new run can use more model calls and may incur charges.</p>}
         {canRevise && <div className="mt-2 flex flex-wrap gap-2">
-          <Button onClick={() => beginGuidance("Focus on the remaining research questions and ask for concise responses.")}>Continue research</Button>
+          {canContinueResearch && <Button onClick={() => beginGuidance("Focus on the remaining research questions and ask for concise responses.")}>Continue research</Button>}
           {view !== "findings" && <Link className={buttonClass()} to={`${researchPath(scope, plan.id)}?view=findings`}>Keep current findings</Link>}
         </div>}
       </Notice>}
@@ -967,6 +1077,9 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           {revisionDraft !== null && hasActiveLane && <Notice tone="info">
             This draft stays in this tab. You can save a new plan revision once the current run ends.
           </Notice>}
+          {canRevise && refreshSavedSetup && <p className="text-sm text-muted">
+            Save this unchanged objective to update experiment setup using its saved interpretation. This does not call a model or start research.
+          </p>}
           <Field label="Research objective" htmlFor="revised-objective"
             hint="This saves a new plan revision. Your earlier plan and its source snapshot remain in history.">
             <Textarea id="revised-objective" rows={4} maxLength={1000} required disabled={revise.isPending}
@@ -994,16 +1107,28 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
       {currentRun?.control_state === "running" && lanes.some(lane => lane?.status === "queued") &&
         <p role="status" className="text-sm text-muted">Queued work is waiting for a worker to claim it.</p>}
       {currentRun?.control_state === "paused" && hasActiveLane && <Notice tone="info">Paused. Already-running work can finish.</Notice>}
-      {currentRun?.control_state === "cancelled" && <Notice tone="info">Run canceled. Completed lane evidence remains available.</Notice>}
-      {currentRun && hasActiveLane && currentRun.control_state !== "cancelled" && (canControl ?? canApprove) && !archived && <div className="flex flex-wrap gap-2">
+      {registeredCleanupPending ? <Notice tone="info">Cancellation accepted. Sandbox cleanup is pending. Earlier verified evidence remains available.</Notice>
+        : currentRun?.control_state === "cancelled" && <Notice tone="info">Run canceled. Evidence from completed stages remains available.</Notice>}
+      {registeredCancelKey && !cancelRegistered.isSuccess && <Button disabled={cancelRegistered.isPending}
+        onClick={() => setConfirmRegisteredCancel(registeredCancelKey)}>Cancel sandbox experiment</Button>}
+      <Dialog open={Boolean(registeredCancelKey && registeredCancelKey === confirmRegisteredCancel)}
+        title="Cancel sandbox experiment?" onClose={() => setConfirmRegisteredCancel(undefined)} footer={
+          <Button disabled={!registeredCancelPins || cancelRegistered.isPending} onClick={() => {
+            if (!registeredCancelPins || registeredCancelKey !== confirmRegisteredCancel || cancelRegistered.isPending) return;
+            setConfirmRegisteredCancel(undefined);
+            cancelRegistered.mutate(registeredCancelPins);
+          }}>Confirm sandbox cancellation</Button>
+        }><p>Queued execution will stop. If the sandbox already started, cleanup must finish before cancellation is complete. Earlier verified results stay available.</p></Dialog>
+      {cancelRegistered.error && <ProblemNotice error={cancelRegistered.error} />}
+      {currentRun && canControlActiveRun && <div className="flex flex-wrap gap-2">
         <Button disabled={command.isPending || run.isError || (currentRun.control_state === "paused" && !canApprove)}
           onClick={() => issueCommand(currentRun.control_state === "paused" ? "resume" : "pause")}>
           {currentRun.control_state === "paused" ? "Resume run" : "Pause run"}
         </Button>
         <Button disabled={command.isPending || run.isError} onClick={() => setConfirmCancel(true)}>Cancel run</Button>
       </div>}
-      <Dialog open={confirmCancel} title="Cancel research run?" onClose={() => setConfirmCancel(false)} footer={
-        <Button disabled={command.isPending || run.isError || !hasActiveLane} onClick={() => {
+      <Dialog open={confirmCancel && canControlActiveRun} title="Cancel research run?" onClose={() => setConfirmCancel(false)} footer={
+        <Button disabled={command.isPending || run.isError || !canControlActiveRun} onClick={() => {
           setConfirmCancel(false);
           issueCommand("cancel");
         }}>Confirm cancellation</Button>
@@ -1011,32 +1136,40 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
       {command.error && <ProblemNotice error={command.error} />}
       {pythonEvaluation && !approvalConflict && !archived && !plan.superseded_by_id && run.data === null && (
         <section aria-label="Independent plan review" className="grid gap-2 py-2 text-sm">
-          <SetupReadiness checks={setupChecks} />
-          {!setupChecks.length && pythonReview.data?.status === "pending" && <p role="status">Independent review requested for this exact plan. Nothing runs until the evaluator validates the setup and the plan is approved to start.</p>}
+          {savedSetup ? <div className="grid gap-1 text-sm" role="status">
+            {savedSetup.successor_plan_id
+              ? <Link className="underline" to={researchPath(scope, savedSetup.successor_plan_id)}>Open the revised plan and check independent review</Link>
+              : savedSetup.status === "failed"
+                ? <p>Dataset preparation failed. Check the import under Project resources → Benchmarks.</p>
+                : <p>{savedSetup.status === "ready" ? "Dataset registered. Waiting for the revised plan." : "Dataset preparation queued. Waiting for the importer."}</p>}
+            <p className="text-muted break-all">Import <code>{savedSetup.import_id}</code></p>
+          </div> : <SetupReadiness checks={setupChecks} review={pythonReview.data}
+            hasProposedBaseline={Boolean(plan.python_scalar_reference || plan.python_generated_reference || plan.python_reference_baseline)} />}
+          {!savedSetup && !setupChecks.length && pythonReview.data?.status === "pending" && <p role="status">Independent review requested for this exact plan. Nothing runs until the evaluator validates the setup and the plan is approved to start.</p>}
           {acquiringDataset && <PublicDatasetSetup key={plan.id} scope={scope} plan={plan}
-            managed={setupChecks.some(item => item.key === "dataset_source")} />}
-          {!acquiringDataset && (!blockedCheck || datasetGuidance) && pythonReview.data?.status === "pending" && setupExplanation && <p role="status">{setupDetail}</p>}
-          {pythonReview.data?.status === "pending" && pythonReview.data.suggested_evaluation_metric && <p role="status">
+            managed={managedDatasetSetup} />}
+          {!savedSetup && !acquiringDataset && (!blockedCheck || datasetGuidance) && pythonReview.data?.status === "pending" && setupExplanation && <p role="status">{setupDetail}</p>}
+          {!savedSetup && pythonReview.data?.status === "pending" && pythonReview.data.suggested_evaluation_metric && <p role="status">
             Suggested scoring rule: {pythonReview.data.suggested_evaluation_metric.replace(/_at_k$/, '').toUpperCase()}
             {pythonReview.data.suggested_evaluation_k ? "@" + pythonReview.data.suggested_evaluation_k : ""}.
             {pythonReview.data.suggested_evaluation_metric_reason === "verified_scalar_typical_error" &&
               " The verified dataset has one numeric target. MAE is the default for comparing typical error in the target's units. RMSE remains requested for reporting."}
             The independent evaluator must validate it before execution.
           </p>}
-          {!setupChecks.length && !setupExplanation && pythonReview.data?.status === "pending" &&
+          {!savedSetup && !setupChecks.length && !setupExplanation && pythonReview.data?.status === "pending" &&
             pythonReview.data.evaluation_package_status === "missing_assets" &&
             !pythonReview.data.suggested_evaluation_metric && <p role="status">
             A scoring rule could not be inferred confidently. Clarify what would count as a better result in the research objective.
           </p>}
-          {pythonReview.data?.status === "pending" &&
+          {!savedSetup && pythonReview.data?.status === "pending" &&
             pythonReview.data.evaluation_package_status === "package_requested" && <p role="status">
             The proposed evaluation package is waiting for the independent evaluator. No experiment will start before the decision.
           </p>}
-          {pythonReview.data?.status === "pending" &&
+          {!savedSetup && pythonReview.data?.status === "pending" &&
             pythonReview.data.evaluation_package_status === "existing_profile_needs_package" && <p role="status">
             Approved evaluation resources exist in this project. They still need to be checked against this exact research plan.
           </p>}
-          {!setupChecks.length && !(setupExplanation && pythonReview.data?.status === "pending") && pythonReview.data?.project_has_review_profile === false &&
+          {!savedSetup && !setupChecks.length && !(setupExplanation && pythonReview.data?.status === "pending") && pythonReview.data?.project_has_review_profile === false &&
             pythonReview.data.evaluation_package_status !== "package_requested" && <p className="text-muted">
             This project has no active independently approved Python evaluation profile. An evaluator must approve a reference baseline and development dataset before this plan can start.
           </p>}
@@ -1051,14 +1184,27 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
             out_of_scope: "objective is outside the approved scope",
           }[pythonReview.data.reason ?? "policy_mismatch"]}. Revise the plan before requesting another review.</p>}
           {pythonReview.data?.status === "approval_stale" && <p role="status">The evaluator's exact profile approval is no longer active. Revise the plan before requesting another review.</p>}
-          {canPreparePython && !automaticStart && !pythonReview.isPending &&
+          {canPreparePython && !savedSetup && !automaticStart && !pythonReview.isPending &&
             !pythonReview.isError && (!pythonReview.data || ["pending", "approved"].includes(pythonReview.data.status)) && <>
             {automaticConsentAvailable ? <>
-              <p className="text-muted">Approving this plan authorizes up to {modelBudget.max_calls} model calls,
-                {" "}{modelBudget.max_tokens.toLocaleString()} tokens and {modelBudget.max_iterations} follow-up.
-                Recursion checks the evaluation profile before any execution. No public reference reads are authorized.</p>
+              <p className="text-muted">
+                This approval applies only to revision {plan.revision}. Recursion checks the evaluation profile before execution.
+                {" "}{noAggregateCallCap || modelBudget.max_calls === null ? "No separate call-count cap." : "Up to " + modelBudget.max_calls + " model calls."}
+                {" "}{noAggregateTokenCap ? "This run has no aggregate token cap." : "Up to " + modelBudget.max_tokens.toLocaleString() + " tokens across the run."}
+                {" "}Up to {modelBudget.max_iterations} {modelBudget.max_iterations === 1 ? "follow-up" : "follow-ups"}.
+                {!readPythonReferences && (canReadPythonReferences
+                  ? " External reads are off by default."
+                  : pythonPublicReferenceConsentAvailable === undefined && publicReferencesEnabled !== false
+                    ? " Public reference availability is not confirmed."
+                    : " Live public reference lookup is unavailable for this plan.")}</p>
+              {canReadPythonReferences && <label className="flex items-start gap-2 text-sm">
+                <input type="checkbox" checked={readPythonReferences} disabled={requestReview.isPending}
+                  onChange={event => setPythonPublicConsent(event.target.checked ? pythonPublicKey : "")} />
+                Allow bounded public reference lookup for this revision. Recursion may send reviewed search topics and
+                excerpts from approved public sources to the configured providers. This does not authorize sandbox internet access.
+              </label>}
               {meteredConsent ? <p role="note">Your model provider may charge for this run. No dollar cap applies.
-                The model-call, token, time and sandbox limits still apply.</p>
+                {noAggregateCallCap ? "Provider, per-call output, time and sandbox limits still apply. Model calls and token use are still recorded." : noAggregateTokenCap ? "Per-call output, call-count, time and sandbox limits still apply. Token use is still recorded." : "The model-call, token, time and sandbox limits still apply."}</p>
                 : <p className="text-muted">No paid model calls are authorized.</p>}
               <Button variant="primary" disabled={requestReview.isPending || !validBudget}
                 onClick={() => requestReview.mutate(true)}>{meteredConsent ? "Approve and start with paid model usage" : "Approve and start"}</Button>
@@ -1079,7 +1225,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           {automaticStart === "authorized" && canAuthorizeBudget && <Button
             disabled={revokeAutomaticStart.isPending} onClick={() => revokeAutomaticStart.mutate()}>Cancel automatic start</Button>}
           {revokeAutomaticStart.error && <ProblemNotice error={revokeAutomaticStart.error} />}
-          {pythonReview.error && <ProblemNotice error={pythonReview.error} />}
+          {pythonReview.error && <><ProblemNotice error={pythonReview.error} /><Button disabled={pythonReview.isFetching} onClick={() => void pythonReview.refetch()}>Retry review status</Button></>}
           {requestReview.error && <ProblemNotice error={requestReview.error} />}
         </section>
       )}
@@ -1110,7 +1256,14 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
         {objectiveReview && modelRequiresBudget && !canAuthorizeBudget &&
           <p className="mb-3 text-sm text-muted">A workspace owner must approve the budget for the configured metered routes.</p>}
         {allowModel && <div className="mb-3 grid gap-2 sm:grid-cols-2">
-          {boundedLocalBudget ? <p className="text-sm text-muted sm:col-span-2">
+          {canOptOutInvestigation && <label className="flex items-start gap-2 text-sm sm:col-span-2">
+            <input type="checkbox" checked={uncappedInvestigation} disabled={approve.isPending}
+              onChange={event => setLocalInvestigationConsent(event.target.checked ? pythonPublicKey : "")} />
+            Allow paid model use for this local investigation without aggregate call or token caps. No verified dollar cap applies.
+            Per-call output, provider limits and plan time limits still apply.
+          </label>}
+          {uncappedInvestigation ? <p className="text-sm text-muted">Model calls and token use will still be recorded.</p>
+            : boundedLocalBudget ? <p className="text-sm text-muted sm:col-span-2">
             Experiment limits apply separately. Up to 24,000 tokens, 1 follow-up and 6 calls.
           </p> : <div className="grid gap-2 sm:col-span-2">
             <div className="flex flex-wrap gap-2">
@@ -1128,18 +1281,18 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           {modelRequiresBudget && <Field label="Authorized spend (USD)" htmlFor="model-spend" hint="Up to $10.">
             <Input id="model-spend" inputMode="decimal" value={spend} onChange={event => setSpend(event.target.value)} />
           </Field>}
-          {([{ key: "max_tokens", label: "Token limit", min: 512, max: maximumTokens },
+          {!uncappedInvestigation && ([{ key: "max_tokens", label: "Token limit", min: 512, max: maximumTokens },
             { key: "max_iterations", label: "Follow-up iterations", min: 0, max: maximumIterations }] as const).map(field =>
             <Field key={field.key} label={field.label} htmlFor={field.key}
               hint={"Allowed: " + field.min.toLocaleString() + " to " + field.max.toLocaleString() + "."}>
               <Input id={field.key} type="number" min={field.min} max={field.max} value={modelBudget[field.key]}
                 onChange={event => updateLimits({ [field.key]: Number(event.target.value) })} />
             </Field>)}
-          <Field label="Model call limit" htmlFor="model-call-limit" hint={requiresCallCap ? "Required for automatic experiments. Choose " + minimumCalls + " to 6 calls." : "Optional. Leave empty for no fixed call-count cap."}>
+          {!uncappedInvestigation && <Field label="Model call limit" htmlFor="model-call-limit" hint={requiresCallCap ? "Required for automatic experiments. Choose " + minimumCalls + " to 6 calls." : "Optional. Leave empty for no fixed call-count cap."}>
             <Input id="model-call-limit" type="number" min={minimumCalls} max={requiresCallCap ? 6 : undefined} required={requiresCallCap} value={modelBudget.max_calls ?? ""}
               onChange={event => updateLimits({
                 max_calls: event.target.value === "" ? null : event.target.valueAsNumber })} />
-          </Field>
+          </Field>}
           {!modelRequiresBudget && <p className="text-sm text-muted">
             {localObjectiveModels ? "Local development · Your provider may charge for model calls." : "Authorized spend · $0"}
           </p>}
@@ -1150,6 +1303,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
                 if (!event.target.checked) setSaveForPlan(null);
               }} />
               Read up to three public HTTPS pages from approved hosts and follow relevant links on those hosts.
+              If web search is configured, this also sends up to three reviewed public research topics to the search provider.
               Send their excerpts to the approved model provider.
             </label>}
           {referenceStorageEnabled && publicReferencesEnabled && allowPublic && !boundedLocalBudget &&
@@ -1206,21 +1360,23 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
         </details>}
       </Notice> : approve.error && <ProblemNotice error={approve.error} />}
       {canRunPlan && run.error && <ProblemNotice error={run.error} />}
-      {canRunPlan && run.isPending && <p role="status" className="text-sm text-muted">Loading research run status…</p>}
     </ResearchRunHeader>
+    {canRunPlan && run.data === undefined && (run.isPending
+      ? <p role="status" className="studio-panel studio-content text-sm text-muted">Loading research run status…</p>
+      : <div><Button disabled={run.isFetching} onClick={() => void run.refetch()}>Retry loading research</Button></div>)}
     <Tabs tabs={currentTabs} active={view} label="Research workspace" appearance="studio" manualActivation
       onChange={next => navigate(researchRecordPath(planPath, next))}>
       {view === "activity" && objectiveReview && <ResearchSynthesis study={study} />}
       {view === "activity" && objectiveReview && run.data !== undefined && !plan.superseded_by_id &&
-        <RunJourney run={run.data} review={pythonReview.data} setupDetail={setupDetail} path={planPath} modelBlocked={pythonEvaluation && !automaticConsentAvailable && automaticPythonModelAvailable === false}
+        <RunJourney run={run.data} review={pythonReview.isError ? null : pythonReview.data} setupDetail={setupDetail} path={planPath} modelBlocked={pythonEvaluation && !automaticConsentAvailable && automaticPythonModelAvailable === false}
           experimentRequested={needsExperimentConsent || pythonEvaluation || Boolean(execution || run.data?.experiment_history || plan.restricted_contract)} />}
       {view === "activity" && (run.data ? <div className="grid gap-4">
         {objectiveReview && <AgentBrief study={study} run={run.data} path={planPath} />}
         {objectiveReview && <details className="study-disclosure surface-card p-4" open={awaitingAdmission || independentlyMeasured || undefined}>
           <summary>Outcome and measurement details</summary>
-          <ResearchOutcome study={study} path={planPath} state={outcome} nextAction={nextAction}
+          <ResearchOutcome study={study} execution={execution} scoredVersions={scoredVersions} path={planPath} state={outcome} nextAction={nextAction}
           independentMeasurement={independentlyMeasured} awaitingAdmission={awaitingAdmission}
-          researchOnly={plan.domain === "exploratory_research" && !plan.generate_workspace && !plan.decision_benchmark} /></details>}
+          researchOnly={researchOnly} /></details>}
         {!objectiveReview && <FixtureOutcome confirmation={confirmation} metric={evidence?.metric} path={planPath} />}
         {objectiveReview && <details className="study-disclosure surface-card p-4" open={run.data.investigation.status === "failed" || (independentlyMeasured && texts(study?.resource_gaps).length > 0) || undefined}>
           <summary>Research activity and source checks</summary>
@@ -1238,7 +1394,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           <h2 className="font-semibold">Proposed Python evaluation</h2>
           {proposedPythonEvaluation ? <>
             <p className="text-sm text-muted">These are research-agent proposals, not approved evaluator inputs.</p>
-            <dl className="grid gap-1 break-words text-sm sm:grid-cols-[auto_1fr]">
+            <dl className="grid grid-cols-1 gap-x-4 gap-y-1 text-sm [overflow-wrap:anywhere] sm:grid-cols-[auto_minmax(0,1fr)]">
               <dt>Workload</dt><dd>{proposedPythonEvaluation.workload}</dd>
               <dt>Dataset requested</dt><dd>{proposedPythonEvaluation.dataset}</dd>
               <dt>Baseline requested</dt><dd>{proposedPythonEvaluation.baseline}</dd>
@@ -1286,7 +1442,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           </p>}
         {objectiveReview && Boolean(run.data.model_steps?.length) && <section className="mt-2 border-t border-line pt-2">
           <h2 className="font-semibold">Model operations</h2>
-          {run.data.model_budget && <p className="text-sm text-muted">Approved limits · {!localObjectiveModels && `${usd(run.data.model_budget.max_spend_micros)} · `}{run.data.model_budget.max_tokens} tokens · {run.data.model_budget.max_calls === null ? "No call-count cap" : `${run.data.model_budget.max_calls} calls`}</p>}
+          {run.data.model_budget && <p className="text-sm text-muted">Approved limits · {!localObjectiveModels && `${usd(run.data.model_budget.max_spend_micros)} · `}{run.data.model_budget.disable_aggregate_token_cap === true ? "No aggregate token cap" : run.data.model_budget.max_tokens + " tokens"} · {run.data.model_budget.disable_aggregate_call_cap === true || run.data.model_budget.max_calls === null ? "No call-count cap" : `${run.data.model_budget.max_calls} calls`}</p>}
           <ul className="text-sm">{run.data.model_steps?.map((step, index) => <li key={step.id}>
             {step.id.startsWith("plan") ? "Objective planning" : `Specialist operation ${index}`}{step.id.endsWith(":concise") ? " (shorter response)" : ""} · {step.status}
             {step.tokens !== null && ` · ${step.tokens} ${step.usage_source === "reserved" ? "estimated" : "recorded"} tokens`}
@@ -1318,17 +1474,36 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
       {view === "experiments" && objectiveReview && run.data && <ExperimentActivitySummary study={study} run={run.data} />}
       {view === "experiments" && objectiveReview && run.data?.experiment_history &&
         <ExperimentHistory history={run.data.experiment_history} />}
-      {view === "experiments" && (objectiveReview ? <ExperimentLaboratory study={study} execution={execution} path={planPath} recordId={recordId}
+      {view === "experiments" && (!canRunPlan || run.data !== undefined) && (objectiveReview ? <ExperimentLaboratory study={study} execution={execution} scoredVersions={scoredVersions} path={planPath} recordId={recordId}
         selected={selectedApproaches} setSelected={setSelectedApproaches} />
         : staticReview ? <StaticDependencies review={currentRun?.experiment} /> : <Experiments evidence={evidence} />)}
       {view === "experiments" && Boolean(run.data?.sandbox_attempts?.length) &&
         <Link className="text-sm text-brand underline" to={researchRecordPath(planPath, "sandboxes")}>View trusted sandbox fixture attempts</Link>}
       {view === "sandboxes" && <>
-        {(execution || recordedIterations > 0) && <section className="studio-panel studio-content grid gap-1" aria-label="Generated-code execution">
-          <p className="studio-kicker">Candidate execution</p><h2 className="studio-heading">Generated-code experiments</h2>
-          <p className="text-sm text-muted">{recordedIterations > 0
-            ? recordedIterations + (recordedIterations === 1 ? " recorded iteration." : " recorded iterations.")
-            : execution && experimentExecutionLabel(execution)}</p>
+        {(execution || recordedIterations > 0) && <section className="studio-panel studio-content grid min-w-0 gap-2" aria-label="Generated-code sandbox runs">
+          <p className="studio-kicker">Candidate execution</p><h2 className="studio-heading">Generated-code sandbox runs</h2>
+          {recordedIterations > 0 ? <ol aria-label="Recorded sandbox rounds" className="divide-y divide-line">
+            {currentRun?.experiment_history?.iterations.map(round => {
+              const result = round.numeric_result ?? round.result;
+              const usage = round.resource_usage;
+              return <li key={round.iteration} className="grid min-w-0 gap-1 py-2">
+                <p className="text-sm"><strong>Iteration {round.iteration}</strong> · {round.status === "reconciling"
+                  ? "Checking execution state" : experimentExecutionLabel({ ...round, status: round.status })}</p>
+                <p className="break-all text-xs text-muted">Candidate SHA-256: <code>{round.candidate_version_sha256}</code></p>
+                {(result?.baseline_receipt_sha256 || result?.candidate_receipt_sha256) && <details className="text-xs">
+                  <summary>Execution receipts</summary>
+                  {result.baseline_receipt_sha256 && <p className="break-all">Baseline receipt SHA-256: <code>{result.baseline_receipt_sha256}</code></p>}
+                  {result.candidate_receipt_sha256 && <p className="break-all">Candidate receipt SHA-256: <code>{result.candidate_receipt_sha256}</code></p>}
+                </details>}
+                {usage && <div className="text-xs text-muted">
+                  {usage.elapsed_seconds != null && <p>Elapsed time: {usage.elapsed_seconds} s</p>}
+                  {usage.cpu_time_ns != null && <p>CPU time: {usage.cpu_time_ns} ns</p>}
+                  {usage.memory_bytes != null && <p>Recorded memory: {usage.memory_bytes} bytes</p>}
+                  {usage.storage_bytes != null && <p>Recorded storage: {usage.storage_bytes} bytes</p>}
+                </div>}
+              </li>;
+            })}
+          </ol> : execution && <p className="text-sm text-muted">{experimentExecutionLabel(execution)}</p>}
           <Link className="text-sm text-brand underline" to={researchRecordPath(planPath, "experiments")}>View experiment execution and scores</Link>
         </section>}
         {Boolean(run.data?.workspace_checks?.length) && <section className="studio-panel studio-content grid min-w-0 gap-2" aria-label="Workspace development checks">
@@ -1409,14 +1584,17 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
             })}
             {publishReference.data && <p role="status" className="text-sm text-positive">
               Reference proposal saved. It remains subject to independent review.</p>}
-            {publishReference.error && <ProblemNotice error={publishReference.error} />}
+            {publishReference.error instanceof ApiError && publishReference.error.status === 403 &&
+              ["LAB_SCOPE_DENIED", "LAB_ACTION_DISABLED"].includes(publishReference.error.code)
+              ? <Notice tone="failure">Saving reference proposals is not enabled in this local setup. Your generated workspace is unchanged. You can still inspect its files under Outputs.</Notice>
+              : publishReference.error && <ProblemNotice error={publishReference.error} />}
           </section>}
         {objectiveReview
-          ? <ResearchOutputs key={recordId ?? "versions"} study={study} run={currentRun}
-              recordId={recordId} path={planPath} reportAvailable={Boolean(studyReport)} />
+          ? <ResearchOutputs key={recordId ?? "versions"} study={study} run={sourceOnlyReview && currentRun ? { ...currentRun, restricted_execution: undefined } : currentRun}
+              recordId={recordId} path={planPath} researchOnly={researchOnly} reportAvailable={Boolean(studyReport)} />
           : (plan.generate_workspace || records(study?.experimental_workspaces).length > 0) &&
               <ExperimentalCode key={recordId ?? "versions"} study={study} recordId={recordId} />}
-        {(!plan.generate_workspace || plan.scope.length > 0) && <CodePanel scope={scope} plan={plan} />}
+        {(plan.scope.length > 0 || (!researchOnly && !plan.generate_workspace)) && <CodePanel scope={scope} plan={plan} />}
         {verifiedPatch && text(patch?.diff) && <section className={panel}>
           <h2 className="mb-2 text-lg font-semibold">Verified fixture difference</h2>
           <pre tabIndex={0} aria-label="Unified diff" className="max-h-96 overflow-auto rounded-md border border-line bg-bg p-3 text-xs">
@@ -1447,7 +1625,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           <h2 className="studio-heading">{study ? "What the research found" : "Project evidence"}</h2>
         </header>
         {study && <div className="grid gap-2">
-          <div className="grid min-w-0 gap-1 border-l-2 border-line pl-3">
+          {!researchOnly && <div className="grid min-w-0 gap-1 border-l-2 border-line pl-3">
             <h3 className="text-base font-semibold">{decisionConfirmed(selection) ? "Separately confirmed result" :
               hasMeasuredHistory ? "Independent result recorded" : "No independent result recorded"}</h3>
             <p className="max-w-prose text-sm text-muted">{decisionConfirmed(selection)
@@ -1460,11 +1638,11 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
             </p>}
             {(hasMeasuredHistory || decisionConfirmed(selection)) && <Link className="w-fit text-sm text-brand underline"
               to={researchRecordPath(planPath, "experiments")}>View measured comparison</Link>}
-          </div>
+          </div>}
           <dl aria-label="Findings coverage" className="grid grid-cols-2 gap-3 border-y border-line py-2">
             {([
               ["Proposed hypotheses", records(study.hypotheses).length],
-              ["Recorded source receipts", objectiveSources(study).length],
+              ["Recorded source receipts", sources.length],
             ] as const).map(([label, value]) => <div key={label} className="min-w-0">
               <dt className="text-xs text-muted">{label}</dt><dd className="text-lg font-semibold tabular-nums">{value}</dd>
             </div>)}
@@ -1483,7 +1661,11 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           return id && <p key={id} className="text-sm"><Link className="text-brand underline" to={researchPath(scope, id)}>{text(ref.objective)}</Link>
             {" · "}{text(ref.outcome)?.replaceAll("_", " ")}</p>;
         })}
-        <p className="text-sm">{text(currentRun?.experiment.evidence?.observation)}</p>
+        {text(currentRun?.experiment.evidence?.observation) && (researchOnly
+          ? <details className="study-disclosure text-sm"><summary>Criteria review record</summary>
+              <p>{text(currentRun?.experiment.evidence?.observation)}</p>
+            </details>
+          : <p className="text-sm">{text(currentRun?.experiment.evidence?.observation)}</p>)}
         {study && <>
           {studyReport && <div><Button disabled={downloadObjective.isPending}
             onClick={() => downloadObjective.mutate()}>{downloadObjective.isPending ? "Downloading…" : "Download research evidence"}</Button></div>}
@@ -1492,13 +1674,17 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
             {text(failure.role)} could not finish. Completed results are shown below.
           </p>)}
           <p className="text-sm">{text(record(study.proposal)?.interpretation)}</p>
-          <h3 className="studio-kicker border-t border-line pt-3">Evidence and citation coverage</h3>
-          <p className="text-sm text-muted">{objectiveSources(study).length} source receipts · {records(study.citation_audit).flatMap(item => records(item.claims)).filter(claim => claim.quote_matched === true).length} quotations matched source text.</p>
-          <Link className="text-sm text-brand underline" to={`${researchPath(scope, plan.id)}?view=resources`}>Inspect sources and citations</Link>
-          <h3 className="studio-kicker border-t border-line pt-3">Unverified hypotheses and proposed experiments</h3>
-          {records(study.hypotheses).map((item, index) => <details key={index} className="study-disclosure rounded-xl bg-bg p-4 text-sm" open={index === 0 || undefined}>
-            <summary>{text(item.title)}</summary><p>{text(item.hypothesis)}</p><p>Proposed test · {text(item.proposed_test)}</p>
-            <p className="text-muted">Priority {index + 1} · {count(item.matching_quotes) === undefined ? "Quotation count not recorded" : count(item.matching_quotes) + " matched quotations"} · {item.measurable ? "Candidate specified" : "Candidate needed"}</p>
+          {showCitations && <>
+            <h3 className="studio-kicker border-t border-line pt-3">Evidence and citation coverage</h3>
+            <p className="text-sm text-muted">{sources.length} source receipts · {citedClaims.filter(claim => claim.quote_matched === true).length} quotations matched source text.</p>
+            <Link className="text-sm text-brand underline" to={`${researchPath(scope, plan.id)}?view=resources`}>Inspect sources and citations</Link>
+          </>}
+          {(records(study.hypotheses).length > 0 || approaches.length > 0) &&
+            <h3 className="studio-kicker border-t border-line pt-3">{researchOnly ? "Proposed arguments and checks" : "Unverified hypotheses and proposed experiments"}</h3>}
+          {records(study.hypotheses).map((item, index) => <details key={index} className="study-disclosure rounded-xl bg-bg p-4 text-sm" open={(!researchOnly && index === 0) || undefined}>
+            <summary>{text(item.title)}</summary><p>{text(item.hypothesis)}</p>
+            {text(item.proposed_test) && <p>{researchOnly ? "Suggested check" : "Proposed test"} · {text(item.proposed_test)}</p>}
+            {!researchOnly && <p className="text-muted">Proposal {index + 1} · {count(item.matching_quotes) === undefined ? "Quotation count not recorded" : count(item.matching_quotes) + " matched quotations"} · {item.measurable ? "Candidate specified" : "No candidate specified in the proposal"}</p>}
             {texts(item.variant_titles).length > 0 && <p className="text-muted">Related proposals · {texts(item.variant_titles).join(", ")}</p>}
           </details>)}
           {!records(study.hypotheses).length &&
@@ -1506,21 +1692,25 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
             <details key={`${text(specialist.id)}-${index}`} className="border-t border-line pt-2">
               <summary className="cursor-pointer font-medium">{text(approach.title)}</summary>
               <p className="text-sm">{text(approach.hypothesis)}</p>
-              <p className="text-sm text-muted">Proposed test · {text(approach.proposed_test)}</p>
+              {text(approach.proposed_test) && <p className="text-sm text-muted">{researchOnly ? "Suggested check" : "Proposed test"} · {text(approach.proposed_test)}</p>}
               {text(approach.decision_expression) && <pre className="overflow-auto whitespace-pre-wrap rounded bg-bg p-3 text-xs">{text(approach.decision_expression)}</pre>}
               {text(approach.prototype) && <>
                 <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded bg-bg p-3 text-xs">{text(approach.prototype)}</pre>
                 <p className="break-all text-xs text-muted">Prototype SHA-256 · {text(approach.prototype_sha256)}</p>
               </>}
             </details>))}
-          <h3 className="studio-kicker border-t border-line pt-3">Evaluation record</h3>
+          {(reviewChecks.length > 0 || selection) && <h3 className="studio-kicker border-t border-line pt-3">Evaluation record</h3>}
           {selection && !hasMeasuredHistory && !decisionConfirmed(selection) && <Link className="text-sm text-brand underline"
             to={researchRecordPath(planPath, "experiments")}>Inspect evaluation record</Link>}
           {records(study.citation_audit).filter(item => ["no_development_gain", "invalid_feature", "invalid_expression", "missing_recipe"].includes(text(record(item.experiment)?.status) ?? "")).map((item, index) => <p key={index} className="text-sm">Unsuccessful approach · {text(item.approach)}</p>)}
-          {records(study.citation_audit).map((item, index) => <details key={index} className="text-sm">
+          {reviewChecks.map((item, index) => <details key={index} className="text-sm">
             <summary className="cursor-pointer">{text(item.approach)} · {count(item.matching_quotes)} matched quotations</summary>
             {records(item.claims).map((claim, claimIndex) => <p key={claimIndex} className="py-1">
-              {claim.quote_matched === true ? "Quote found" : "Quote unverified"} · {text(claim.claim)} · {text(claim.evidence_id)}
+              {claim.quote_matched === true ? "Quote found" : "Quote unverified"} · {text(claim.claim)}
+              {sourceTitles.has(claim.evidence_id) ? <Link className="block w-fit max-w-full text-brand underline [overflow-wrap:anywhere]"
+                to={researchRecordPath(planPath, "resources", text(claim.evidence_id))}>
+                Inspect source: {sourceTitles.get(claim.evidence_id)}
+              </Link> : <span className="block text-muted">No linked source receipt</span>}
             </p>)}
           </details>)}
           {text(record(study.adaptive_decision)?.reason) && <p className="text-sm">{text(record(study.adaptive_decision)?.reason)}</p>}

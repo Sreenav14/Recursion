@@ -35,6 +35,20 @@ it("shows the answer with its limitations and labels criterion verdicts as model
   expect(within(disclosure).getByText("Met · Explain recovery")).toBeInTheDocument();
 });
 
+it("keeps historical planning issues distinct from the completed investigation", () => {
+  const recorded = { ...run, model_steps: [{ id: "plan", status: "rejected", tokens: 12 }] };
+  const study = { review_kind: "live_objective_study", proposal: { title: "Review" },
+    specialists: [{ id: "p1", role: "Analyst", status: "investigated", assigned_resources: ["Observation record"] }] };
+  const { rerender } = render(<ResearchAgentActivity path={path} study={study} run={recorded} />);
+  expect(screen.getByText("Investigation findings recorded")).toBeVisible();
+  expect(screen.getByText("Planning record")).toBeVisible();
+  expect(screen.queryByText("The investigation needs attention.")).toBeNull();
+  expect(screen.getByText(/Research focus · 1 input/)).toBeVisible();
+  rerender(<ResearchAgentActivity path={path} study={study} run={{ ...recorded, investigation: lane("failed") }} />);
+  expect(screen.getByText("The investigation needs attention.")).toBeVisible();
+  expect(screen.queryByText("Planning record")).toBeNull();
+});
+
 it("counts proposed approaches, fixture attempts and scored versions independently", () => {
   const study = { specialists: [{ id: "s1", approaches: [{ title: "Shared notebook" }, { title: "Event log" }] }] };
   const outcome = { cases: 3, baseline_correct: 2, candidate_correct: 2,
@@ -54,7 +68,7 @@ it("counts proposed approaches, fixture attempts and scored versions independent
     ] },
   }} />);
   expect(entry("Sandbox fixture attempts").getByText("1")).toBeVisible();
-  expect(entry("Sandbox fixture attempts").getByText("0 with an execution receipt.")).toBeVisible();
+  expect(entry("Sandbox fixture attempts").getByText(/0 with an execution receipt\. Fixture checks are separate/)).toBeVisible();
   expect(entry("Independently scored candidate versions").getByText("1")).toBeVisible();
 });
 
@@ -194,6 +208,15 @@ it("counts recorded specialists once and distinguishes investigation from measur
   expect(screen.getByRole("heading", { name: "Methods" })).toBeVisible();
 });
 
+it("keeps an investigation deliverable free of invented code and evaluation requirements", () => {
+  render(<ResearchOutputs study={null} run={run} path={path} researchOnly reportAvailable />);
+  const output = within(screen.getByRole("region", { name: "Output evidence summary" }));
+  expect(output.getByText("Investigation report ready")).toBeVisible();
+  expect(output.queryByText("No workspace retained")).toBeNull();
+  expect(output.queryByText("Not independently measured")).toBeNull();
+  expect(output.getByRole("link", { name: "Open findings" })).toHaveAttribute("href", path + "?view=findings");
+});
+
 it("never calls generated code or a completed status alone independently measured", () => {
   render(<ResearchOutputs study={{
     experimental_workspaces: [{ version_sha256: alpha, title: "Candidate model", files: [] }],
@@ -219,9 +242,11 @@ it("counts only receipts bound to distinct exact versions and links to the exist
       { iteration: 3, status: "completed", candidate_version_sha256: gamma,
         result: { ...outcome, candidate_receipt_sha256: beta } },
     ] },
-  }} path={path} />);
+  }} path={path}  reportAvailable/>);
   const summary = screen.getByRole("region", { name: "Output evidence summary" });
   expect(within(summary).getByText("1 independently measured")).toBeVisible();
+  expect(within(summary).getByText("Research report includes verified scores")).toBeVisible();
+  expect(within(summary).getByText("1 scored candidate version included.")).toBeVisible();
   expect(within(summary).getByRole("link", { name: "View independent evaluation" })).toHaveAttribute("href", `${path}?view=experiments`);
 });
 
@@ -296,4 +321,15 @@ it("links to actual team members and distinguishes offline history", () => {
   }} />);
   expect(screen.getByRole("link", { name: /Coverage reviewer/ })).toHaveAttribute("href", path + "?view=agents&record=reviewer");
   expect(screen.getByRole("link", { name: /Review disagreements/ })).toHaveAttribute("href", path + "?view=code");
+});
+
+it("distinguishes linked development data from evaluator-only cases", () => {
+  const study = { resource_matches: [{ status: "evaluator_input", required: true,
+    resource: "Measurements", dataset_version_id: "immutable-v2", verified_source: "Field records" }] };
+  render(<>
+    <AgentBrief study={study} run={run} path={path} />
+    <ObjectiveOverview study={study} run={run} />
+  </>);
+  expect(screen.getByText(/Development dataset Field records .* version immutable-v2/)).toBeVisible();
+  expect(screen.queryByText(/reserved for the evaluator|only to the evaluator/)).toBeNull();
 });

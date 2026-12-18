@@ -76,6 +76,35 @@ class ObjectiveResearchTests(unittest.TestCase):
         gather.assert_called_once_with("0", "What evidence is in the source?")
         self.assertEqual(validate.call_count, 3)
 
+    def test_source_only_specialist_does_not_gather_or_receive_project_evidence(self):
+        from research.orchestration.objective_research import InvestigationProposal
+        pinned = {"id": "pinned", "url": "https://manual.example/current", "excerpt": "Exact passage"}
+        plan = {"objective": "Using only https://manual.example/current, explain behavior.",
+                "domain": "exploratory_research", "source_version_ids": [str(uuid4())],
+                "prior_evidence": {"findings": ["Old project evidence"]}}
+        runtime = SimpleNamespace(plan_route_id="planner", model_profiles={"research": "research"},
+                                  specialist_route_by_logical_model={"research": "specialist"})
+        ask = Mock(side_effect=[
+            InvestigationProposal.model_validate({
+                "title": "Review", "interpretation": "Explain behavior.", "methodology": "Read the manual.",
+                "needs": [], "questions": ["What is documented?"], "success_criteria": ["Explain behavior."],
+                "specialists": [{"role": "Reader", "question": "Review the manual.", "profile": "research"}],
+            }),
+            SpecialistResult.model_validate({"open_questions": [], "approaches": [{
+                "title": "Interpretation", "hypothesis": "Explain the behavior.",
+                "proposed_test": "Check against the manual.", "claims": [],
+            }]}),
+        ])
+        gather = Mock(return_value=[{"id": "internal", "excerpt": "Old project evidence"}])
+        conduct_objective_study(plan_id=uuid4(), plan=plan, runtime=runtime, call=ask, gather=gather,
+                                alive=lambda: True, collect_public=Mock(return_value=([pinned], [])),
+                                budget=SimpleNamespace(max_calls=2, max_iterations=0))
+        gather.assert_not_called()
+        planner, specialist = [json.loads(entry.args[2].structured_input) for entry in ask.call_args_list]
+        self.assertIsNone(planner["prior_outcome"])
+        self.assertIn("Exact passage", json.dumps(specialist["evidence"]))
+        self.assertNotIn("Old project evidence", json.dumps(specialist))
+
     def test_saved_understanding_drives_planner_and_specialist_inputs(self):
         objective = "Compare persistent agent memory architectures without writing code."
         criteria = ["Retain important memory across restarts.", "Explain how to measure communication latency."]
@@ -228,6 +257,88 @@ class ObjectiveResearchTests(unittest.TestCase):
         self.assertNotIn("synthesis", receipt)
         self.assertIn({"stage": "synthesis", "reason": "synthesis_criterion_mismatch"}, receipt["model_limits"])
         self.assertTrue(receipt["hypotheses"])
+
+        for reason, max_calls, should_retry in (("output_truncated", 4, True),
+                                                ("output_truncated", 3, False),
+                                                ("invalid_structure", 4, False)):
+            with self.subTest(reason=reason, max_calls=max_calls):
+                synthesis_attempts = []
+
+                def interrupted_synthesis(route, operation, request):
+                    if operation not in ("synthesis", "synthesis:concise"):
+                        return reuse(route, operation, request)
+                    body = json.loads(request.structured_input)
+                    synthesis_attempts.append((operation, body, request.output_allowance))
+                    if operation == "synthesis":
+                        raise RejectedModelResponse(reason)
+                    return reuse(route, "synthesis", request)
+
+                completed = conduct_objective_study(
+                    plan_id=uuid4(), plan=plan, runtime=runtime, call=interrupted_synthesis,
+                    gather=Mock(), alive=lambda: True,
+                    budget=SimpleNamespace(max_calls=max_calls, max_iterations=0))
+                self.assertEqual([item[0] for item in synthesis_attempts],
+                                 ["synthesis", "synthesis:concise"] if should_retry else ["synthesis"])
+                if should_retry:
+                    _, first, cap = synthesis_attempts[0]
+                    _, concise, retry_cap = synthesis_attempts[1]
+                    self.assertLessEqual(retry_cap, cap)
+                    self.assertEqual({k: v for k, v in concise.items() if k != "response_instruction"}, first)
+                    self.assertIn("every supplied criterion index", concise["response_instruction"])
+                    self.assertNotIn("Assign just one specialist", concise["task"])
+                    self.assertIn("synthesis", completed)
+                else:
+                    self.assertNotIn("synthesis", completed)
+                    self.assertIn({"stage": "synthesis", "reason": reason}, completed["model_limits"])
+
+        # Each specialist request fits individually, but combined evidence
+        # would exceed the gateway's hard structured-request limit.
+        review["interpretation"]["needs"] = [need.model_dump() for need in proposal.needs]
+        prompts.clear()
+
+        def per_specialist_sources(index, _question):
+            return [{"id": f"{index}-{i}", "name": "Synthetic fixture", "excerpt": "x" * 5200}
+                    for i in range(2)] if index in {"0", "1"} else []
+
+        receipt = conduct_objective_study(
+            plan_id=uuid4(), plan=plan, runtime=runtime, call=three_call_study,
+            gather=per_specialist_sources, alive=lambda: True,
+            budget=SimpleNamespace(max_calls=4, max_iterations=0))
+        self.assertEqual(sum(len(row["evidence"]) for row in receipt["specialists"]), 4)
+        self.assertEqual(prompts[-1]["objective"], objective)
+        self.assertEqual(prompts[-1]["constraints"], plan["constraints"])
+        self.assertEqual([row["criterion"] for row in prompts[-1]["criteria"]], criteria)
+        self.assertGreater(len(prompts[-1]["evidence"]), 0)
+        self.assertLess(len(prompts[-1]["evidence"]), 4)
+        self.assertIn("synthesis", receipt)
+        review["interpretation"]["needs"] = []
+
+        runtime.local_development = True
+        runtime.config = SimpleNamespace(routes=[
+            SimpleNamespace(route_id="planner", charge_class="metered", model="example/model", feature="plan"),
+        ])
+        for opt_out, charge_class, local, expected in (
+            (True, "metered", True, 2400),
+            (False, "metered", True, 1200),
+            (True, "verified_zero", True, 1200),
+            (True, "metered", False, 1200),
+        ):
+            runtime.local_development = local
+            runtime.config.routes[0].charge_class = charge_class
+            synthesis_caps = []
+
+            def capture_cap(route, operation, request):
+                if operation == "synthesis":
+                    synthesis_caps.append(request.output_allowance)
+                return reuse(route, operation, request)
+
+            sized = conduct_objective_study(
+                plan_id=uuid4(), plan=plan, runtime=runtime, call=capture_cap, gather=Mock(),
+                alive=lambda: True,
+                budget=SimpleNamespace(max_calls=3, max_iterations=0, disable_aggregate_token_cap=opt_out),
+            )
+            self.assertEqual(synthesis_caps, [expected])
+            self.assertIn("synthesis", sized)
 
         from research.intelligence.gateway_errors import ObjectiveModelBudgetExceeded
 
@@ -394,6 +505,38 @@ class ObjectiveResearchTests(unittest.TestCase):
         self.assertIsNone(result["experiment_selection"])
         call.assert_called_once()
 
+    def test_source_planner_advertises_real_limits_even_after_truncation(self):
+        from pydantic import ValidationError
+
+        attempts = []
+        def call(_route, operation, request):
+            attempts.append(operation)
+            payload = json.loads(request.structured_input)
+            contract = request.structured_contract
+            fields = contract.model_json_schema()["properties"]
+            limit = fields["success_criteria"]["items"]["maxLength"]
+            self.assertEqual(payload["max_characters_per_field"]["success_criteria[]"], limit)
+            self.assertIn("remain authoritative", payload["response_instruction"])
+            self.assertIn("optional ones", payload["source_interface_instruction"])
+            if operation == "plan":
+                raise RejectedModelResponse("output_truncated")
+            self.assertIn("omit optional details", payload["response_instruction"])
+            draft = {"title": "Draft a tool", "interpretation": "Draft source only.", "questions": ["What interface?"],
+                     "success_criteria": ["a" * (limit + 1)],
+                     "specialists": [{"role": "Developer", "question": "Write the requested source.", "profile": "research"}]}
+            with self.assertRaises(ValidationError) as invalid:
+                contract.model_validate(draft)
+            self.assertEqual(invalid.exception.errors()[0]["type"], "string_too_long")
+            raise RejectedModelResponse("invalid_structure")
+
+        receipt = conduct_objective_study(plan_id=uuid4(), plan={"objective": "Draft code without running it.",
+            "generate_workspace": True}, runtime=SimpleNamespace(plan_route_id="planner"), call=call,
+            gather=lambda *_: [], alive=lambda: True)
+        self.assertEqual(attempts, ["plan", "plan:concise"])
+        self.assertIsNone(receipt["proposal"])
+        self.assertEqual(receipt["model_limits"][0]["reason"], "invalid_structure")
+        self.assertIsNone(receipt["experiment_selection"])
+
     def test_repeated_planner_rejection_stops_and_unknown_outcome_is_never_retried(self):
         runtime = SimpleNamespace(plan_route_id="planner")
         args = {"plan_id": uuid4(), "plan": {"objective": "Compare cost"}, "runtime": runtime,
@@ -460,9 +603,20 @@ class ObjectiveResearchTests(unittest.TestCase):
         runtime = SimpleNamespace(plan_route_id="planner", model_profiles={"research": "review"},
                                   specialist_route_by_logical_model={"review": "specialist"})
         parents = []
+        objective = "Draft a stream merge tool. Its entrypoint takes an input path, an output path, and an optional artifact path."
+        constraints = ["Write JSONL records in input order."]
 
         def call(route, operation, request):
             payload = json.loads(request.structured_input)
+            self.assertEqual(payload["objective"], objective)
+            self.assertEqual(payload["constraints"], constraints)
+            self.assertNotIn("approved_python_package_selector", payload)
+            self.assertNotIn("guest_contract", payload)
+            instruction = payload["source_interface_instruction" if route == "planner" else "workspace_request"]
+            self.assertIn("including optional ones", instruction)
+            self.assertIn("output serialization", instruction)
+            self.assertIn("State any unspecified or conflicting interface detail", instruction)
+            self.assertIn("authorize no execution", instruction)
             if route == "planner":
                 return ObjectiveProposal.model_validate({"title": "Deduplicate logs", "interpretation": "Compare merge behavior",
                     "questions": ["How should runs be merged?"], "success_criteria": ["Keep duplicate counts exact"],
@@ -479,8 +633,8 @@ class ObjectiveResearchTests(unittest.TestCase):
                     "acceptance_criterion": "No missing rows", "representative_inputs": "Empty and multi-run inputs",
                     "files": [{"path": "merge.py", "kind": "source", "content": "# version " + str(len(parents))}]}}]})
 
-        receipt = conduct_objective_study(plan_id=uuid4(), plan={"objective": "Compare stream merge implementations",
-            "generate_workspace": True}, runtime=runtime, call=call, gather=lambda *_: [], alive=lambda: True)
+        receipt = conduct_objective_study(plan_id=uuid4(), plan={"objective": objective,
+            "constraints": constraints, "generate_workspace": True}, runtime=runtime, call=call, gather=lambda *_: [], alive=lambda: True)
         first, followup = receipt["experimental_workspaces"]
         self.assertIsNone(parents[0])
         self.assertEqual(parents[1], first)
@@ -650,6 +804,52 @@ class ObjectiveResearchTests(unittest.TestCase):
         self.assertIn("Durable memory protects agent history.", excerpt)
         self.assertIn(excerpt, text)
         self.assertLessEqual(len(excerpt), 2200)
+
+    def test_one_bounded_html_read_has_distinct_exact_distant_passages(self):
+        from hashlib import sha256
+
+        claims = (
+            "Readers see committed rows without competing for writers' row locks.",
+            "Advisory locks depend on cooperating clients and release at transaction end.",
+            "Consistent ordering helps prevent deadlocks between competing writers.",
+        )
+        filler = "<p>" + "neutral filler " * 130 + "</p>"
+        page = "<article>" + filler + filler.join(f"<p>{claim}</p>" for claim in claims) + filler + "</article>"
+        response = Mock(status=200)
+        response.headers.get_content_type.return_value = "text/html"
+        response.getheader.return_value = "identity"
+        response.read.return_value = page.encode()
+        host = "docs.example.com"
+        url = f"https://{host}/page"
+        with (
+            patch("research.knowledge.public_references.socket.getaddrinfo",
+                  return_value=[(None, None, None, None, ("8.8.8.8", 443))]),
+            patch("research.knowledge.public_references._PinnedConnection") as connection,
+        ):
+            connection.return_value.getresponse.return_value = response
+            evidence, issues = collect_public_references([url], {host}, objective="Compare locking",
+                passage_goals=("Readers committed rows", "Advisory cooperating clients", "Prevent deadlocks ordering"))
+        self.assertEqual(issues, [])
+        self.assertEqual(len(evidence), 3)
+        self.assertEqual(len({item["id"] for item in evidence}), 3)
+        self.assertTrue(all(item["url"] == url for item in evidence))
+        self.assertEqual([sum(claim in row["excerpt"] for row in evidence) for claim in claims], [1, 1, 1])
+        self.assertTrue(all(item["excerpt_sha256"] == sha256(item["excerpt"].encode()).hexdigest()
+                            for item in evidence))
+        self.assertLessEqual(sum(len(item["excerpt"]) for item in evidence), 2200)
+        response.read.assert_called_once_with(131072)
+        connection.assert_called_once()
+
+    def test_additional_passages_do_not_displace_other_approved_pages(self):
+        host = "docs.example.com"
+        urls = [f"https://{host}/{part}" for part in ("first", "second", "third")]
+        with patch("research.knowledge.public_references._fetch", side_effect=[
+            (("first", "second passage", "third passage"), []), ("second page", []), ("third page", []),
+        ]) as fetch:
+            evidence, issues = collect_public_references(urls, {host}, passage_goals=("first", "second"))
+        self.assertEqual(issues, [])
+        self.assertEqual([row["url"] for row in evidence], urls)
+        self.assertEqual(fetch.call_count, 3)
 
     def test_unreadable_reference_does_not_turn_navigation_into_evidence(self):
         with patch("research.knowledge.public_references._fetch", return_value=("", [])):

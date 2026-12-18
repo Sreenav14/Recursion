@@ -1,6 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, FlaskConical, GitBranch, Layers3, Plus, Sparkles } from "lucide-react";
-import { ResearchSky } from "./ResearchSky";
 import "./dashboard.css";
 import { useState } from "react";
 import { refreshAfterMutation, useMe, useRemovedWorkspaces, useWorkspaces } from "../api/queries";
@@ -86,10 +85,9 @@ export function Home({ projectsOnly = false, onContinue }: {
           <header className="discovery-banner">
             <div className="min-w-0">
               <p className="eyebrow flex items-center gap-2"><Sparkles size={16} aria-hidden /> Research assistant</p>
-              <h1>What do you want to discover?</h1>
+              <h1 className="workspace-title">What do you want to discover?</h1>
               <p className="max-w-lg text-sm leading-relaxed">Describe your goal. Review a proposed plan and any available cost estimates before your agents start work.</p>
             </div>
-            <ResearchSky />
           </header>
           {(!catalog.data || !me.data || writable.length > 0) && <form className="grid gap-4 p-5 sm:px-7 sm:py-6" onSubmit={event => {
             event.preventDefault();

@@ -119,7 +119,7 @@ it.each([
   expect(screen.getByRole("heading", { name: heading })).toBeVisible();
   expect(screen.getByText("Evaluator approved this plan")).toBeVisible();
   expect(screen.getByText(detail)).toBeVisible();
-  expect(screen.getByRole("link", { name: "Inspect sandbox run" })).toHaveAttribute("href", "/research/test?view=sandboxes");
+  expect(screen.getByRole("link", { name: "Inspect sandbox requirements" })).toHaveAttribute("href", "/research/test?view=sandboxes");
   expect(screen.getByText("No verified score yet")).toBeVisible();
   expect(screen.queryByText(/recorded an approved model limit/)).not.toBeInTheDocument();
 });
@@ -150,4 +150,40 @@ it("shows the verified terminal experiment instead of a later wall limit, but no
     path="/research/test" experimentRequested />);
   expect(screen.getByRole("heading", { name: "Independent score in progress" })).toBeVisible();
   expect(screen.queryByRole("heading", { name: "Experiment complete" })).toBeNull();
+});
+
+it("keeps the outcome heading mounted as a polite announcement through a run transition", () => {
+  const path = "/research/test";
+  const { rerender } = render(<RunJourney run={null} path={path} experimentRequested={false} />);
+  const outcome = screen.getByRole("heading", { name: "Not started" });
+  expect(outcome).toHaveAttribute("aria-live", "polite");
+  expect(outcome).toHaveAttribute("aria-atomic", "true");
+  const lane = { status: "running", attempt: 1, evidence: null, error: null } as const;
+  const run: ResearchRun = { plan_id: "test", plan_sha256: "a".repeat(64), control_state: "cancelled",
+    control_revision: 2, investigation: lane, experiment: lane };
+  rerender(<RunJourney run={run} path={path} experimentRequested={false} />);
+  expect(screen.getByRole("heading", { name: "Run canceled" })).toBe(outcome);
+});
+
+it.each([
+  ["objective_model_route_or_provider_failed", "The worker could not complete a usable model response. Inspect the investigation before retrying."],
+  ["objective_model_outcome_uncertain", "The model call's outcome and usage could not be confirmed. Check its receipt before retrying."],
+  ["objective_model_provider_configuration_rejected", "The model route could not run with the current provider configuration. Check the configured provider and account before retrying."],
+  ["objective_model_provider_request_or_response_rejected", "The model request failed or the reply was unusable. Inspect the investigation before retrying."],
+  ["internal private provider text", "Worker reported a failure"],
+])("shows a safe investigation failure description for %s", (error, detail) => {
+  const run: ResearchRun = {
+    plan_id: "test", plan_sha256: "a".repeat(64), control_state: "running", control_revision: 1,
+    investigation: { status: "failed", attempt: 1, evidence: null, error },
+    experiment: { status: "succeeded", attempt: 1, evidence: null, error: null },
+  };
+  render(<RunJourney run={run} path="/research/test" experimentRequested={false} />);
+  expect(screen.getByRole("heading", { name: "Work stopped during investigation" })).toBeVisible();
+  expect(within(screen.getByRole("list", { name: "Research stages" })).getByText(detail)).toBeVisible();
+  expect(screen.getByRole("link", { name: "Inspect investigation" })).toHaveAttribute("href", "/research/test?view=agents");
+  expect(screen.queryByText(error)).not.toBeInTheDocument();
+  if (error.startsWith("objective_model_")) {
+    expect(screen.getAllByText(detail)).toHaveLength(2);
+    expect(screen.queryByText(/Reviewing criteria is not/)).not.toBeInTheDocument();
+  }
 });

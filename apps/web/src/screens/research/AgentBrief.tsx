@@ -1,5 +1,4 @@
 import { ArrowRight, ArrowUpRight, BookOpen, Lightbulb, MessagesSquare } from "lucide-react";
-import { AgentFace } from "../../components/ui/AgentFace";
 import type { ResearchRun } from "../../lib/research";
 import { Link } from "../../lib/router";
 import { objectiveAgents, objectiveSources, records, record, text } from "./ObjectiveRunViews";
@@ -38,6 +37,7 @@ export function AgentBrief({ study, run, path }: {
   }).sort((a, b) => a.priority - b.priority || a.index - b.index);
   const returned = assignments.filter(item => completed.has(item.status)).length;
   const offline = !study && !people.length && run.investigation.status === "succeeded" && !run.model_steps?.length;
+  const developmentInput = matches.some(match => match.status === "evaluator_input" && text(match.dataset_version_id));
   const evaluatorOnly = !sources.length && !missing.length && !claims.length &&
     matches.some(match => match.status === "evaluator_input");
   const review = idea || sources.length || missing.length || claims.length || evaluatorOnly;
@@ -45,6 +45,7 @@ export function AgentBrief({ study, run, path }: {
     : unverified.length ? `Check ${unverified.length} unmatched ${unverified.length === 1 ? "quotation" : "quotations"} against the original text.`
     : claims.length ? `${claims.length === 1 ? "One quotation matched" : "All " + claims.length + " quotations matched"}. Check the claims in context.`
     : sources.length ? "Check which statements these sources support."
+    : evaluatorOnly && developmentInput ? "Development inputs are linked. Check Experiments for measured results."
     : evaluatorOnly ? "The supplied cases are reserved for the evaluator. Check Experiments for measured results."
     : "Add a reference before relying on this hypothesis.";
   return <section className="agent-brief surface-card" aria-label="Team overview">
@@ -76,7 +77,7 @@ export function AgentBrief({ study, run, path }: {
         const contribution = text(result?.title) ?? text(person.question);
         return <Link key={text(person.id)} className="agent-tile"
           to={researchRecordPath(path, "agents", text(person.id))}>
-          <AgentFace index={index} size={44}/>
+          <span aria-hidden className="assignment-number">{String(index + 1).padStart(2, "0")}</span>
           <div className="min-w-0">
             <strong className="block break-words">{text(person.role) ?? "Specialist"}</strong>
             <p className={"team-status " + tone}>{state}</p>
@@ -89,7 +90,7 @@ export function AgentBrief({ study, run, path }: {
         See all {people.length} specialists
       </Link>}
       {!people.length && <div className="agent-tile">
-        {offline ? <BookOpen size={24} aria-hidden/> : <AgentFace/>}
+        {offline && <BookOpen size={20} aria-hidden/>}
         <p className="text-sm">{offline ? "This review only used saved project records. No specialists ran." :
           "No specialist assignments recorded."}</p>
       </div>}
@@ -103,7 +104,7 @@ export function AgentBrief({ study, run, path }: {
         <ArrowUpRight size={16} aria-hidden /></Link>}
       <Link className="brief-source" to={evaluatorOnly ? researchRecordPath(path, "experiments") :
         researchRecordPath(path, "resources", missingName ? undefined : text(source?.id))}><BookOpen aria-hidden size={20}/>
-        <span><strong>{evaluatorOnly ? "Evaluator inputs supplied" : `${sources.length} ${sources.length === 1 ? "source" : "sources"} recorded`}
+        <span><strong>{evaluatorOnly ? "Evaluator inputs supplied" : `${sources.length} ${sources.length === 1 ? "source receipt" : "source receipts"} recorded`}
           {!!missing.length && ` · ${missing.length} required ${missing.length === 1 ? "resource" : "resources"} missing`}</strong>
           <span className="line-clamp-2">{evidenceCheck}</span></span>
         <ArrowUpRight size={16} aria-hidden /></Link>

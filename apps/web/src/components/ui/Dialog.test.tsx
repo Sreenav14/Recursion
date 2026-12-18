@@ -44,6 +44,29 @@ describe("Dialog dismissal", () => {
     expect(dialog).not.toHaveAttribute("open");
   });
 
+  it("wraps Tab at both ends without including disabled or nonrendered controls", () => {
+    render(<Dialog open title="Research plan" onClose={vi.fn()} footer={<button disabled>Continue</button>}>
+      <input aria-label="Search terms" />
+      <input aria-label="Hidden field" hidden />
+    </Dialog>);
+    const first = screen.getByRole("button", { name: "Close dialog" });
+    const last = screen.getByRole("textbox", { name: "Search terms" });
+    const hidden = screen.getByLabelText("Hidden field");
+    const rendered = vi.spyOn(HTMLElement.prototype, "getClientRects").mockImplementation(function (this: HTMLElement) {
+      return (this === hidden ? [] : [{}]) as unknown as DOMRectList;
+    });
+    try {
+      first.focus();
+      expect(fireEvent.keyDown(first, { key: "Tab", shiftKey: true })).toBe(false);
+      expect(last).toHaveFocus();
+      expect(fireEvent.keyDown(last, { key: "Tab" })).toBe(false);
+      expect(first).toHaveFocus();
+      expect(fireEvent.keyDown(first, { key: "Tab" })).toBe(true);
+    } finally {
+      rendered.mockRestore();
+    }
+  });
+
   it("handles Escape through the controlled dismissal rather than closing twice", () => {
     const { dialog, dismissed } = renderDialog();
     const cancel = new Event("cancel", { cancelable: true });

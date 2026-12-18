@@ -137,6 +137,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const landing = pathname === "/";
   const [drawerOpen, setDrawerOpen] = useState(false);
   const focusObjectiveAfterDrawer = useRef(false);
+  const sidebarToggle = useRef<HTMLButtonElement>(null);
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("recursion-rail") === "collapsed");
   const [theme, toggleTheme] = useTheme();
   const [searchOpen, setSearchOpen] = useState(false);
@@ -161,6 +162,17 @@ export function AppShell({ children }: { children: ReactNode }) {
     setDrawerOpen(false);
   }, [pathname]);
 
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const desktop = window.matchMedia?.("(min-width: 700px)");
+    if (!desktop) return;
+    const closeOnDesktop = () => {
+      if (desktop.matches) setDrawerOpen(false);
+    };
+    desktop.addEventListener("change", closeOnDesktop);
+    return () => desktop.removeEventListener("change", closeOnDesktop);
+  }, [drawerOpen]);
+
   const destinations = [
     { to: "/", label: "Home", icon: Home },
     { to: "/projects", label: "Projects", icon: FolderOpen },
@@ -170,6 +182,14 @@ export function AppShell({ children }: { children: ReactNode }) {
   ];
   const section = destinations.find(item => item.to === pathname)?.label ??
     (pathname === "/settings" ? "Settings" : "Recursion");
+  const pageTitle = research ? "Research study" : project ? "Project" : searchWorkspaceId ? "Workspace"
+    : pathname === "/sample" ? "Sample workspace" : section;
+  useEffect(() => {
+    const originalTitle = document.title;
+    document.title = pageTitle === "Recursion" ? "Recursion" : pageTitle + " · Recursion";
+    return () => { document.title = originalTitle; };
+  }, [pageTitle]);
+
   const accountName = me.data?.display_name || me.data?.id || "Signed in";
   const initials = accountName.trim().split(/\s+/).slice(0, 2).map(word => word[0]).join("").toUpperCase();
   const railBody = (narrow: boolean) => {
@@ -233,15 +253,17 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   return (
     <div data-landing={landing || undefined} style={collapsed ? { "--railw": "64px" } as CSSProperties : undefined}
-      className={`grid h-dvh grid-cols-1 overflow-hidden bg-bg text-ink ${landing ? "" : "min-[700px]:grid-cols-[var(--railw)_minmax(0,1fr)]"}`}>
+      className="grid h-dvh grid-cols-1 overflow-hidden bg-bg text-ink min-[700px]:grid-cols-[var(--railw)_minmax(0,1fr)]">
       <a href="#main-content" className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:bg-panel focus:p-3">Skip to content</a>
-      {!landing && <aside className="hidden min-h-0 border-r border-line bg-rail min-[700px]:block">{railBody(collapsed)}</aside>}
+      <aside className="hidden min-h-0 border-r border-line bg-rail min-[700px]:block">{railBody(collapsed)}</aside>
 
       <Dialog open={drawerOpen} title="Navigation" onClose={() => setDrawerOpen(false)}
         onAfterClose={() => {
           if (focusObjectiveAfterDrawer.current) {
             focusObjectiveAfterDrawer.current = false;
             document.getElementById("home-objective")?.focus();
+          } else if (sidebarToggle.current?.getClientRects().length) {
+            sidebarToggle.current.focus({ preventScroll: true });
           }
         }}>
         {drawerOpen && railBody(false)}
@@ -256,18 +278,12 @@ export function AppShell({ children }: { children: ReactNode }) {
             aria-label={drawerOpen ? "Close navigation" : "Open navigation"}
             aria-expanded={drawerOpen}
             aria-haspopup="dialog"
-            className={landing ? "min-h-9 px-2" : "min-h-9 px-2 min-[700px]:hidden"}
+            className="min-h-9 px-2 min-[700px]:hidden"
             onClick={() => setDrawerOpen((open) => !open)}
           >
             {drawerOpen ? <X size={18} /> : <Menu size={18} />}
           </Button>
-          {landing ? <>
-            <Link to="/" aria-label="Home" className="flex items-center gap-2 text-lg font-semibold"><BrandMark className="size-8" />Recursion</Link>
-            <nav className="hidden min-[980px]:flex gap-7 mx-auto" aria-label="Workspace">
-              {destinations.slice(1).map(item => <Link key={item.to} to={item.to} className="hover:underline">{item.label}</Link>)}
-            </nav>
-          </> : <>
-          <Button variant="ghost" className="hidden shrink-0 px-2 min-[700px]:inline-flex"
+          <Button ref={sidebarToggle} variant="ghost" className="hidden shrink-0 px-2 min-[700px]:inline-flex"
             aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
             title={collapsed ? "Expand sidebar" : "Collapse sidebar"} onClick={() => {
               setCollapsed(!collapsed);
@@ -276,7 +292,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             {collapsed ? <PanelLeftOpen size={18} aria-hidden /> : <PanelLeftClose size={18} aria-hidden />}
           </Button>
           <span aria-hidden className="hidden h-5 w-px shrink-0 bg-line min-[700px]:block" />
-          {searchWorkspaceId ? <ScopeBreadcrumb /> : <span className="truncate font-semibold">{section}</span>}</>}
+          {searchWorkspaceId ? <ScopeBreadcrumb /> : <span className="truncate font-semibold">{section}</span>}
           <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-3">
             <Button variant="ghost" aria-label="Search research plans" title="Search research plans (Ctrl or Cmd + Shift + K)"
               aria-keyshortcuts="Control+Shift+K Meta+Shift+K"
@@ -294,8 +310,6 @@ export function AppShell({ children }: { children: ReactNode }) {
             >
               {theme === "dark" ? <Sun size={17} /> : <Moon size={17} />}
             </Button>
-            {landing && !drawerOpen && <button type="button" onClick={signOut}
-              className="hidden rounded-full border border-current/30 px-4 py-2 text-sm sm:block">Sign out</button>}
           </div>
         </header>
         <main id="main-content" tabIndex={-1} className="min-h-0 min-w-0 flex-1 overflow-y-auto">

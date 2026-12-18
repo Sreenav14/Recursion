@@ -87,6 +87,27 @@ class ObjectivePreviewAPI(TestCase):
         with self.assertRaises(ValueError):
             ObjectiveInterpretationView.model_validate(self.answer | {"declared_constraints": []})
 
+    def test_six_missing_need_fields_recover_in_one_call_without_weakening_signed_views(self):
+        from research.kernel.research_contracts import ObjectiveInterpretationView
+        self.answer["needs"] = [{"resource": f"Study {i}", "purpose": "Verify results"} for i in range(5)]
+        self.answer["needs"].append({"resource": "Comparison data", "required": False})
+        client = self.client_for(build(self.complete))
+        result = client.post(self.path, json=self.body, headers=self.headers)
+        self.assertEqual(result.status_code, 200, result.text)
+        rows = result.json()["needs"]
+        self.assertEqual([row["required"] for row in rows], [True] * 5 + [False])
+        self.assertIn("omitted", rows[-1]["purpose"])
+        self.assertEqual(len(self.transport_input), 1)
+        with self.assertRaises(ValueError):
+            ObjectiveInterpretationView.model_validate(self.answer | {"declared_constraints": []})
+
+    def test_missing_resource_is_reported_without_fabricating_a_source(self):
+        self.answer["needs"] = [{"purpose": "Private content", "required": True}]
+        result = self.client_for(build(self.complete)).post(self.path, json=self.body, headers=self.headers)
+        self.assertEqual(result.status_code, 502)
+        self.assertIn("resource", result.json()["detail"])
+        self.assertNotIn("Private content", result.text)
+
     def test_preview_returns_typed_result_without_persisting_or_approving_a_plan(self):
         client = self.client_for(build(self.complete))
         result = client.post(self.path, json=self.body, headers=self.headers)
@@ -295,7 +316,8 @@ class ObjectivePreviewAPI(TestCase):
             client = new_client(directory)
             cap = client.get(capabilities, headers=self.headers).json()
             self.assertTrue(cap["objective_preview_available"])
-            self.assertEqual(cap["objective_preview_max_output_tokens"], 2400)
+            self.assertTrue(cap["objective_preview_accepts_token_cap"])
+            self.assertGreater(cap["objective_preview_max_output_tokens"], 2400)
             denied = client.post(self.path, json=self.body, headers=self.headers)
             self.assertEqual(denied.json()["code"], "OBJECTIVE_PREVIEW_CONSENT_REQUIRED")
             with self.subTest(role="developer"):
@@ -355,6 +377,46 @@ class ObjectivePreviewAPI(TestCase):
         result = self.client_for(build(self.complete)).post(self.path, json=self.body, headers=self.headers)
         self.assertEqual(result.status_code, 200, result.text)
         self.assertEqual(result.json()["explicit_constraint_quotes"], ["Never change the input."])
+
+    def test_revision_constraint_already_grounded_and_known_wrapped_span_resolves_exactly(self):
+        declared = (f"Use only this project’s existing approved data version {uuid4()}, "
+                    "keeping the cohort unchanged.")
+        self.body.update(objective=f"Measure a candidate. {declared} Do not use reserved rows.",
+                         constraints=[declared])
+        self.answer["explicit_constraint_quotes"] = ["[span-1]"]
+        client = self.client_for(build(self.complete))
+        response = client.post(self.path, json=self.body, headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["declared_constraints"], [declared])
+        self.assertEqual(response.json()["explicit_constraint_quotes"], ["Do not use reserved rows."])
+        sent = self.transport_input[0]
+        self.assertEqual(sent["input"]["constraints"], [declared])
+        self.assertNotIn(declared, sent["user_spans"].values())
+        for index, quote in enumerate(("[span-99]", "[span-1] altered", "Exclude reserved data")):
+            with self.subTest(quote=quote):
+                self.answer["explicit_constraint_quotes"] = [quote]
+                response = client.post(self.path, json=self.body,
+                                       headers=self.headers | {"Idempotency-Key": f"preview-{index}"})
+                self.assertEqual(response.json()["code"], "OBJECTIVE_PREVIEW_INVALID")
+        self.catalog.research_runs.approve.assert_not_called()
+
+    def test_keeps_more_than_six_exact_user_restrictions_without_truncation(self):
+        from research.kernel.research_contracts import OBJECTIVE_QUOTE_LIMIT
+
+        clauses = [f"Do not use input group {index}." for index in range(OBJECTIVE_QUOTE_LIMIT)]
+        self.body.update(objective="Compare two operations. " + " ".join(clauses), constraints=[])
+        self.answer["explicit_constraint_quotes"] = clauses
+        client = self.client_for(build(self.complete))
+        result = client.post(self.path, json=self.body, headers=self.headers)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["explicit_constraint_quotes"], clauses)
+        self.assertLessEqual(len(self.transport_input[0]["user_spans"]), OBJECTIVE_QUOTE_LIMIT)
+        self.answer["explicit_constraint_quotes"] = clauses + ["Do not use unrelated inputs."]
+        with self.assertLogs(level="WARNING"):
+            overflow = client.post(self.path, json=self.body,
+                                   headers=self.headers | {"Idempotency-Key": "too-many-quotes"})
+        self.assertEqual(overflow.json()["code"], "OBJECTIVE_PREVIEW_INVALID_STRUCTURE")
+        self.catalog.research_runs.approve.assert_not_called()
 
     def test_model_cannot_present_an_inference_as_an_explicit_constraint(self):
         self.answer["explicit_constraint_quotes"] = ["Use a million labeled samples."]
@@ -445,6 +507,44 @@ class ObjectivePreviewAPI(TestCase):
         self.catalog.research.create.assert_not_called()
         self.catalog.research_runs.approve.assert_not_called()
 
+    def test_selected_frozen_dataset_binding_is_available_without_internal_ids(self):
+        version = str(uuid4())
+        self.body["dataset_version_id"] = version
+        metadata = {"contents_included": False, "development_dataset": "Frozen data",
+                    "frozen_development_binding": True}
+        self.catalog.research.preview_study_attachments.return_value = metadata
+        result = self.client_for(build(self.complete)).post(self.path, json=self.body, headers=self.headers)
+        self.assertEqual(result.status_code, 200, result.text)
+        payload = self.transport_input[0]
+        self.assertEqual(payload["project_context"]["selected_inputs"], metadata)
+        self.assertNotIn(version, json.dumps(payload))
+        self.assertIn("do not ask the user for case IDs", payload["task"])
+        self.assertIn("not evaluator approval", payload["task"])
+        self.catalog.research_runs.approve.assert_not_called()
+
+    def test_preview_receipt_binds_selected_reference_and_keeps_its_id_out_of_model_input(self):
+        ref = str(uuid4())
+        client = self.client_for(build(self.complete))
+        metadata = {"selected_reference_present": True}
+        self.catalog.research.preview_study_attachments.return_value = metadata
+        result = client.post(self.path, json=self.body | {"reference_baseline_artifact_id": ref}, headers=self.headers)
+        self.assertEqual(result.status_code, 200, result.text)
+        payload = self.transport_input[0]
+        self.assertEqual(payload["project_context"]["selected_inputs"], metadata)
+        self.assertNotIn(ref, json.dumps(payload))
+        self.assertIn("independent approval is still required", payload["task"])
+        response = result.json()
+        receipt = response.pop("receipt")
+        base = {"objective": self.body["objective"], "constraints": self.body["constraints"],
+                "objective_understanding": {"interpretation": response}, "interpretation_receipt": receipt}
+        endpoint = self.path.replace("objective-interpretation", "intakes")
+        for changed in (base, base | {"reference_baseline_artifact_id": str(uuid4())}):
+            denied = client.post(endpoint, json=changed, headers=self.headers)
+            self.assertEqual(denied.status_code, 409, denied.text)
+            self.assertEqual(denied.json()["code"], "OBJECTIVE_PREVIEW_CHANGED")
+        self.catalog.research.create.assert_not_called()
+        self.catalog.research_runs.approve.assert_not_called()
+
     def test_full_goal_as_constraint_and_repeat_questions_fail_validation(self):
         self.body.update(objective="Improve my model.", constraints=[])
         self.answer["explicit_constraint_quotes"] = ["Improve my model."]
@@ -531,12 +631,17 @@ class ObjectivePreviewAPI(TestCase):
             directory.mkdir(parents=True)
             default_client.app.state.consume_local_objective_preview = partial(consume_ui_preview, directory)
             cap = default_client.get(capabilities, headers=self.headers).json()
-            self.assertEqual(cap["objective_preview_max_output_tokens"], 2400)
+            limit = cap["objective_preview_max_output_tokens"]
+            self.assertGreater(limit, 2400)
             result = default_client.post(self.path, json=self.body | {"accept_metered_usage": True}, headers=self.headers)
             self.assertEqual(result.status_code, 200, result.text)
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]["max_tokens"], 2400)
-        self.assertEqual(calls[0]["num_retries"], 0)
+            for requested in (limit, limit + 1, 2000):
+                result = default_client.post(self.path, json=self.body | {
+                    "accept_metered_usage": True, "approved_max_output_tokens": requested,
+                }, headers=self.headers | {"Idempotency-Key": str(uuid4())})
+                self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual([call["max_tokens"] for call in calls], [2400, limit, limit, 2000])
+        self.assertTrue(all(call["num_retries"] == 0 for call in calls))
         calls.clear()
 
         runtime = build_local_objective_runtime(base_env | {"RECURSION_OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS": "3072"},

@@ -47,17 +47,29 @@ class PythonEvaluationMetricIntent(Contract):
     runtime_request: RuntimeRequest | None = None
 
 
+_SUPPORTED_METRICS = (
+    ("mae", r"(?:mae|mean absolute error)"),
+    ("rmse", r"(?:rmse|root mean square(?:d)? error)"),
+    ("ndcg_at_k", r"(?:ndcg|normalized discounted cumulative gain)"),
+    ("recall_at_k", r"recall"),
+)
+
+
 def _metric_names(text):
-    chosen = set()
-    for metric, pattern in (
-        ("mae", r"\b(?:mae|mean absolute error)\b"),
-        ("rmse", r"\b(?:rmse|root mean square(?:d)? error)\b"),
-        ("ndcg_at_k", r"\b(?:ndcg|normalized discounted cumulative gain)\b"),
-        ("recall_at_k", r"\brecall\b"),
-    ):
-        if re.search(pattern, text):
-            chosen.add(metric)
-    return chosen
+    return {metric for metric, pattern in _SUPPORTED_METRICS if re.search(rf"\b{pattern}\b", text)}
+
+
+def _metric_excluded(text):
+    metric = "|".join(pattern for _, pattern in _SUPPORTED_METRICS)
+    subject = rf"\b(?:{metric})\b"
+    verb = r"(?:us(?:e|ing)|measur\w*|scor\w*|report\w*|evaluat\w*|calculat\w*|choos\w*|select\w*)"
+    return bool(re.search(
+        rf"\b(?:no|not|avoid|exclude|never|without|skip|don't|do not)\s+"
+        rf"(?:{verb}\s+)?(?:(?:the|any|a|an)\s+)*{subject}"
+        rf"|{subject}(?:@\s*\d+)?\s+(?:(?:must|should|is|shall|will)\s+)?"
+        r"(?:not\s+(?:be\s+)?(?:used|measured|reported|scored|selected|allowed)|(?:is\s+)?excluded)\b",
+        text,
+    ))
 
 
 def infer_development_metric(objective, *, verified_scalar=False, clarification_answers=None):
@@ -74,8 +86,7 @@ def infer_development_metric(objective, *, verified_scalar=False, clarification_
         return None
     text = "\n".join([objective.casefold(), *answers])
     chosen = _metric_names(text)
-    if any(_metric_names(answer) and re.search(r"\b(?:no|not|avoid|exclude|never|without)\b", answer)
-           for answer in answers):
+    if _metric_excluded(text):
         return None
     if len(chosen) > 1:
         if any(_metric_names(answer) for answer in answers):
@@ -98,6 +109,10 @@ def infer_development_metric(objective, *, verified_scalar=False, clarification_
     k = next(iter(cutoffs), None)
     if chosen:
         metric = next(iter(chosen))
+    elif (verified_scalar and k is None and re.search(r"\b(?:predict\w*|regression|estimat\w*)\b", text)
+          and not re.search(r"\b(?:classif\w*|rank\w*|retrieval|asymmetr\w*|quantile\w*|distribution|"
+                            r"squared|mse|mape|r2|r²|r-squared|outlier\w*|auc|f1|median|percentage)\b", text)):
+        metric = "mae"
     elif k is not None and re.search(r"\b(?:rank|ranking|retrieval|recommendations?|search results)\b", text):
         metric = "ndcg_at_k" if re.search(r"\b(?:graded relevance|rank order|ranking quality)\b", text) else "recall_at_k"
     elif k is None and re.search(r"\b(?:forecast|predict|estimate)\b", text) and re.search(

@@ -74,6 +74,36 @@ class ReferenceLibraryTests(TestCase):
         self.assertEqual(register(completed(item), *self.args)["status"], "ready")
         self.assertEqual(self.catalog.content.freeze.call_args.args[4], key)
 
+    def test_same_url_passages_form_one_canonical_document_without_changing_single_receipts(self):
+        first = sample()
+        excerpt = "A separate verified excerpt from a later section."
+        digest = sha256(excerpt.encode()).hexdigest()
+        second = first | {"excerpt": excerpt, "excerpt_sha256": digest, "id": f"public:{digest}"}
+        url = first["url"]
+        bundle = documents(completed(first, second, first))
+        self.assertEqual(bundle, documents(completed(second, first)))
+        self.assertEqual(list(bundle), [url])
+        self.assertIn(first["excerpt"].encode(), bundle[url])
+        self.assertIn(second["excerpt"].encode(), bundle[url])
+        self.assertIn(digest.encode(), bundle[url])
+        self.assertEqual(documents(completed(first))[url], content_bytes(url, first["excerpt"]))
+        with self.assertRaises(Problem):
+            register(completed(first, second | {"excerpt": "tampered"}), *self.args)
+        self.catalog.content.upload.assert_not_called()
+        too_long = "x" * 2200
+        bad_digest = sha256(too_long.encode()).hexdigest()
+        with self.assertRaises(Problem):
+            register(completed(first, second | {"excerpt": too_long, "excerpt_sha256": bad_digest,
+                                                "id": f"public:{bad_digest}"}), *self.args)
+        self.catalog.content.upload.assert_not_called()
+        register(completed(first, second), *self.args)
+        self.catalog.content.upload.assert_called_once()
+        self.assertEqual(self.catalog.content.upload.call_args.args[3], bundle[url])
+        self.assertEqual(self.catalog.content.upload.call_args.kwargs["reference_url"], url)
+        first_key = self.catalog.content.freeze.call_args.args[4]
+        register(completed(second, first), *self.args)
+        self.assertEqual(self.catalog.content.freeze.call_args.args[4], first_key)
+
     def test_scholarly_and_pdf_provenance_is_retained_without_weakening_validation(self):
         abstract = sample() | {"source_kind": "publisher_deposited_abstract",
             "name": "A scientific paper", "doi": "10.1234/paper",

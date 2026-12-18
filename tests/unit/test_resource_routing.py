@@ -17,6 +17,43 @@ from .test_requirement_evidence import passage, plan
 
 
 class RoutingTests(TestCase):
+    def test_pinned_document_cannot_be_replaced_by_a_different_version(self):
+        from unittest.mock import patch
+        from research.knowledge.project_evidence import ProjectEvidenceUnavailable, selected_source_excerpts
+        from research.kernel.research_contracts import StudyAttachments
+
+        version = uuid4()
+        with self.assertRaises(ValueError):
+            StudyAttachments(source_version_ids=[version, version])
+        hit = SimpleNamespace(source_version_id=version, name="Study", chunk_id="chunk", excerpt="본문" * 600)
+        with patch("research.knowledge.project_evidence.search_project_sources", return_value=[hit]) as lookup:
+            rows = selected_source_excerpts(None, None, object(), "question", [str(version)])
+            self.assertEqual(rows[0]["version_id"], str(version))
+            self.assertEqual(len(rows[0]["excerpt"]), 900)
+            self.assertEqual(lookup.call_args.kwargs["source_id"], version)
+            with self.assertRaises(ProjectEvidenceUnavailable):
+                selected_source_excerpts(None, None, object(), "question", [uuid4()])
+
+    def test_prepared_dataset_requires_matching_server_receipt_and_evaluator(self):
+        from research.evaluation.dataset_discovery import discovery_digest, noaa_monthly_co2, verified_dataset_label
+        from research.orchestration.resource_routing import prepared_dataset_needs
+
+        adapter = noaa_monthly_co2
+        label = verified_dataset_label(discovery_digest(adapter, adapter.SOURCE))
+        self.assertIsNone(verified_dataset_label("a" * 64))
+        dataset = {"version_id": str(uuid4()), "name": adapter.NAME}
+        study = {"development_dataset": dataset, "approved_python_package_selector": {"id": "approved"}}
+        needs = [SimpleNamespace(resource=resource, purpose="Build features", kind=kind) for resource, kind in (
+            ("Public NOAA monthly average Mauna Loa CO2 dataset", "development_dataset"),
+            ("NOAA Mauna Loa CO2 dataset", "literature"),
+            ("NOAA Mauna Loa CO dataset", "development_dataset"),
+            ("NOAA Mauna Loa CO2 test dataset", "development_dataset"),
+        )]
+        self.assertFalse(prepared_dataset_needs(needs, study))
+        dataset["verified_source"] = label
+        self.assertEqual(prepared_dataset_needs(needs, study), {0})
+        self.assertFalse(prepared_dataset_needs(needs, {"development_dataset": dataset}))
+
     def test_assigned_sources_precede_unrelated_hits_preserving_caps(self):
         internal = [{"id": i} for i in "abcd"]
         public = [{"id": "public"}]

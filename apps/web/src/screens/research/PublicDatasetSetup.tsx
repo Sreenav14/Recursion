@@ -1,4 +1,4 @@
-﻿import { useEffect, useRef } from "react";
+import { useEffect, useRef } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useSession } from "../../api/session";
 import type { ProjectScope } from "../../lib/types";
@@ -42,16 +42,23 @@ function ManagedSetup({ scope, plan }: Props) {
   const next = progress.data?.next;
   if (next) return <a className="underline" href={researchPath(scope, next)}>Open the revised plan and check independent review</a>;
   if (progress.data?.status === "failed") return <p role="alert">Dataset preparation failed. Check the import under Benchmarks.</p>;
-  const error = submit.error || progress.error;
+  if (imported && (progress.error || progress.data?.paused)) return <div className="grid gap-2 text-sm">
+    {progress.error && <ProblemNotice error={progress.error} />}
+    <p>The request is saved. Check its status without submitting another import.</p>
+    <Button className="w-fit" type="button" disabled={progress.isFetching} onClick={() => void progress.refetch()}>
+      Check preparation status
+    </Button>
+  </div>;
+  const error = submit.error;
   if (imported && !error && !progress.data?.paused) return <p role="status">
     Preparing the dataset and requesting independent review. You can leave this page. Check saved plans for the revision.
   </p>;
   return <div className="grid gap-2 text-sm">
     {error && <ProblemNotice error={error} />}
-    {progress.data?.paused && <p>The import may still be running. Resume setup to check the existing import.</p>}
-    <p>Use the matching source to prepare a new plan revision. Starting it requires separate approval.</p>
+
+    <p>Use a matching source or search an enabled catalog. A compatible dataset will be imported into this project for a new plan revision. Starting it requires separate approval.</p>
     <Button className="w-fit" type="button" disabled={submit.isPending} onClick={() => submit.mutate()}>
-      {submit.isPending ? "Requesting setup…" : error || progress.data?.paused ? "Resume dataset setup" : "Prepare dataset and request review"}
+      {submit.isPending ? "Requesting setup…" : error ? "Retry dataset setup" : "Prepare dataset and request review"}
     </Button>
   </div>;
 }

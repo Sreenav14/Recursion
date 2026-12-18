@@ -18,6 +18,36 @@ from research.kernel.research_resources import MIB, ResearchResourceBudget
 
 
 class GeneratedReferenceSupervisorTests(TestCase):
+    def test_only_the_exact_additional_project_may_request_setup(self):
+        permitted = Scope.parse(uuid4(), uuid4())
+        for other in (Scope.parse(permitted.workspace_id, uuid4()), Scope.parse(uuid4(), permitted.project_id)):
+            with self.assertRaises(PermissionError):
+                setup.pending_python_reference(self.connect, other, approved_scopes={permitted})
+        self.connect.assert_not_called()
+        self.cursor.fetchone.side_effect = [(True,), None]
+        self.assertIsNone(setup.pending_python_reference(self.connect, permitted, approved_scopes={permitted}))
+        self.assertEqual(self.cursor.execute.call_args.args[1], (permitted.workspace_id, permitted.project_id))
+
+    def test_intake_reads_only_the_enrolled_projects_feature_version(self):
+        from research.api.object_storage import ObjectRef, ObjectStorageError
+        from research.development.reference_feature_store import ReferenceFeatureStore
+
+        scope = Scope.parse(uuid4(), uuid4())
+        key = f"{scope.workspace_id}/{scope.project_id}"
+        env = {"RECURSION_PYTHON_PROJECT_SCOPES": key,
+               "RECURSION_PYTHON_REVIEW_FEATURE_KEYS": json.dumps({key: ["access", "secret"]})}
+        store = ReferenceFeatureStore(env, Mock())
+        ref = ObjectRef("ar-sources", f"research-features/{key}/{uuid4()}/{uuid4()}/" + "a"*64,
+                        "version", "a"*64, 10)
+        with patch("research.development.scoped_lab_python._scoped_store") as build:
+            build.return_value.read.return_value = b"verified"
+            self.assertEqual(store.read(ref), b"verified")
+            self.assertEqual(build.call_args.args[:2], ("feature-reader", scope))
+            env["RECURSION_PYTHON_HOT_STORAGE_FILE"] = "missing"
+            with self.assertRaises(ObjectStorageError):
+                store.read(ref)
+            build.assert_called_once()
+
     def setUp(self):
         self.scope = Scope.parse(UUID(setup.REGULAR_WORKSPACE), uuid4())
         self.plan = uuid4()
@@ -110,7 +140,45 @@ class GeneratedReferenceSupervisorTests(TestCase):
               patch.object(setup, "ObjectResultTransport", return_value=transport),
               patch.object(setup.RuntimeCatalog, "approved", return_value={runtime.digest: runtime}),
               patch.object(setup.RuntimeCatalog, "_python_eligible", return_value=True),
-              patch.object(setup, "prepare_python_baseline") as prepare):
+              patch.object(setup, "prepare_python_baseline") as prepare,
+              patch("research.persistence.python_plan_review.decide_review") as decide):
             self.assertIsNone(setup.prepare_owner_python_reference(self.connect, self.connect,
                 self.scope, source_store=Mock(), cached=lambda _: True))
             prepare.assert_not_called()
+            decide.assert_called_once_with(transport, pending.plan_id, pending.plan_sha256,
+                                           decline_reason="policy_mismatch")
+
+    def test_transient_source_failure_preserves_nondefault_scope_for_retry(self):
+        from research.api.object_storage import ObjectStorageError
+
+        scope = Scope.parse(uuid4(), uuid4())
+        runtime = SimpleNamespace(image_ref="approved-image", digest="f"*64)
+        transport = Mock()
+        transport._transaction.return_value = nullcontext(self.cursor)
+        pending = SimpleNamespace(recipe=None, source=SimpleNamespace(sha256="a"*64),
+                                  plan_id=self.plan, plan_sha256="e"*64, dataset=self.selected,
+                                  resources=self.resources, proposal=Mock())
+        prepared = Mock()
+        with (patch.object(setup, "pending_python_reference", return_value=pending) as discover,
+              patch.object(setup, "ObjectResultTransport", return_value=transport),
+              patch.object(setup.RuntimeCatalog, "approved", return_value={runtime.digest: runtime}),
+              patch.object(setup.RuntimeCatalog, "_python_eligible", return_value=True),
+              patch.object(setup, "read_python_baseline_source",
+                           side_effect=[ObjectStorageError("timeout"), ({"manifest": "fixture"}, "b"*64)]) as read,
+              patch.object(setup, "prepare_python_baseline", return_value=prepared) as prepare,
+              patch("research.persistence.python_plan_review.decide_review") as decide):
+            def attempt():
+                return setup.prepare_owner_python_reference(
+                    self.connect, self.connect, scope, source_store=Mock(), cached=lambda _: True,
+                    approved_scopes={scope},
+                )
+
+            with self.assertRaises(ObjectStorageError):
+                attempt()
+            prepare.assert_not_called()
+            decide.assert_not_called()
+            self.assertEqual(attempt(), (transport, prepared))
+            discover.assert_called_with(self.connect, scope, approved_scopes={scope})
+            self.assertEqual([call.args[0] for call in read.call_args_list], [scope, scope])
+            prepare.assert_called_once()
+            decide.assert_not_called()

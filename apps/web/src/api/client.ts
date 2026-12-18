@@ -178,9 +178,12 @@ export class ApiClient {
     return (await this.request<RepositoryUpload>(`${projectBase(scope)}/research/repository-uploads/${encodeURIComponent(jobId)}`, { signal })).body;
   }
 
-  async interpretObjective(scope: ProjectScope, input: ObjectiveInterpretationInput, key: string, acceptMeteredUsage = false): Promise<ObjectiveInterpretation> {
+  async interpretObjective(scope: ProjectScope, input: ObjectiveInterpretationInput, key: string, acceptMeteredUsage = false, approvedMaxOutputTokens?: number): Promise<ObjectiveInterpretation> {
     return (await this.request<ObjectiveInterpretation>(`${projectBase(scope)}/research/objective-interpretation`, {
-      method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key }, body: JSON.stringify(acceptMeteredUsage ? { ...input, accept_metered_usage: true } : input),
+      method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+      body: JSON.stringify(acceptMeteredUsage ? {
+        ...input, accept_metered_usage: true, approved_max_output_tokens: approvedMaxOutputTokens,
+      } : input),
     }, { timeoutMs: OBJECTIVE_PREVIEW_TIMEOUT_MS }).catch(error => {
       if (error instanceof ApiError && error.code === "NETWORK_ERROR") {
         throw networkProblem("The connection ended before the interpretation arrived. A metered approval may already have been used.");
@@ -243,12 +246,12 @@ export class ApiClient {
     )).body;
   }
 
-  async requestPythonPlanReview(scope: ProjectScope, plan: ResearchPlan, modelBudget?: ObjectiveModelBudget, acceptMeteredUsage?: true): Promise<PythonPlanReview> {
+  async requestPythonPlanReview(scope: ProjectScope, plan: ResearchPlan, modelBudget?: ObjectiveModelBudget, acceptMeteredUsage?: true, fetchPublicReferences?: true): Promise<PythonPlanReview> {
     return (await this.request<PythonPlanReview>(
       `${projectBase(scope)}/research/intakes/${encodeURIComponent(plan.id)}/python-review`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ plan_sha256: plan.plan_sha256, revision: plan.revision, model_budget: modelBudget,
-          accept_metered_usage: acceptMeteredUsage }),
+          accept_metered_usage: acceptMeteredUsage, ...(modelBudget && fetchPublicReferences && { fetch_public_references: true }) }),
       },
     )).body;
   }
@@ -276,12 +279,12 @@ export class ApiClient {
 
   async approveResearchPlan(scope: ProjectScope, plan: ResearchPlan,
     modelExecution?: "verified_free" | "approved_budget" | "local_development", modelBudget?: ObjectiveModelBudget,
-    fetchPublicReferences?: boolean, automaticRestrictedExecution?: boolean, saveReferences?: boolean): Promise<ResearchRun> {
+    fetchPublicReferences?: boolean, automaticRestrictedExecution?: boolean, saveReferences?: boolean, acceptLocalMeteredUsage?: true): Promise<ResearchRun> {
     return (await this.request<ResearchRun>(`${projectBase(scope)}/research/intakes/${encodeURIComponent(plan.id)}/approve`, {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ plan_sha256: plan.plan_sha256, revision: plan.revision,
         model_execution: modelExecution, model_budget: modelBudget, fetch_public_references: fetchPublicReferences,
-        automatic_restricted_execution: automaticRestrictedExecution, save_public_references: saveReferences }),
+        automatic_restricted_execution: automaticRestrictedExecution, save_public_references: saveReferences, accept_local_metered_usage: acceptLocalMeteredUsage }),
     })).body;
   }
 
@@ -309,6 +312,15 @@ export class ApiClient {
     return (await this.request<ResearchRun>(`${projectBase(scope)}/research/intakes/${encodeURIComponent(planId)}/run/commands`, {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action, control_revision: revision }),
+    })).body;
+  }
+
+  async cancelRegisteredExperiment(scope: ProjectScope, planId: string, pins: {
+    control_revision: number; plan_sha256: string; comparison_id: string;
+  }): Promise<ResearchRun> {
+    return (await this.request<ResearchRun>(projectBase(scope) + "/research/intakes/" + encodeURIComponent(planId) + "/run/commands", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "cancel_registered_experiment", ...pins }),
     })).body;
   }
 

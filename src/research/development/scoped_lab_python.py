@@ -5,7 +5,7 @@ from uuid import UUID
 
 from ..api.bootstrap import build_s3_client
 from ..api.object_storage import MinioObjectStorage
-from ..kernel import Scope
+from ..kernel import Scope, fingerprint
 from ..persistence.restricted_transport import RestrictedTransport
 from ..persistence.runtime_catalog import RuntimeCatalog
 
@@ -32,6 +32,10 @@ def storage_request_allowed(role, scope, operation, params):
     baseline = (bucket == "ar-artifacts" and re.fullmatch(
         rf"{w}/{p}/execution-manifests/{_ID}/baseline-v1/{_DIGEST}/"
         rf"(?:execution_manifest|execution_environment)/{_DIGEST}[.]json", end))
+    if role in ("reference-stage-writer", "reference-stage-reader"):
+        staged = bucket == "ar-artifacts" and re.fullmatch(rf"{w}/{p}/reference-workspaces/{_DIGEST}", end)
+        return bool(staged and ((role == "reference-stage-writer" and operation == "PutObject" and version is None)
+                                or (role == "reference-stage-reader" and operation == "GetObject" and immutable)))
     if role == "baseline-writer":
         return bool(baseline and (operation in ("PutObject", "HeadObject") or (operation == "GetObject" and immutable)))
     if role == "baseline-reader":
@@ -39,6 +43,8 @@ def storage_request_allowed(role, scope, operation, params):
     if role == "baseline-source":
         return (bucket == "ar-artifacts" and operation == "GetObject" and immutable
                 and re.fullmatch(rf"{w}/{p}/manual/{_DIGEST}", end) is not None)
+    if role == "feature-reader":
+        return bool(feature and operation == "GetObject" and immutable)
     if role in ("feature-import", "case-import"):
         allowed = feature if role == "feature-import" else cases
         return bool(allowed and (operation in ("PutObject", "HeadObject")
@@ -58,7 +64,7 @@ def storage_request_allowed(role, scope, operation, params):
     return False
 
 
-def _scoped_store(role, scope, credentials, client_factory):
+def _scoped_client(role, scope, credentials, client_factory):
     client = client_factory(_ENDPOINT, *credentials, read_timeout=4, max_attempts=1)
     if client.meta.endpoint_url != _ENDPOINT:
         raise PermissionError("Expected the existing local lab MinIO endpoint")
@@ -68,7 +74,11 @@ def _scoped_store(role, scope, credentials, client_factory):
             raise PermissionError("Object operation is outside the enrolled Python worker scope")
 
     client.meta.events.register("before-parameter-build.s3.*", guard)
-    return MinioObjectStorage(client)
+    return client
+
+
+def _scoped_store(role, scope, credentials, client_factory):
+    return MinioObjectStorage(_scoped_client(role, scope, credentials, client_factory))
 
 
 def commissioned_python_options(*, workspace_id, connect, evaluating, environ, client_factory=build_s3_client):
@@ -148,12 +158,15 @@ def commissioned_python_options(*, workspace_id, connect, evaluating, environ, c
 
 def shared_python_options(*, discover_connect, connect, evaluating, environ, dsn,
                           client_factory=build_s3_client):
-    """Build role-separated adapters for any active, independently commissioned regular project."""
+    """Build role-separated adapters for exact independently commissioned projects."""
     import json
 
+    from ..evaluation.registered_decision_contract import LAB_WORKSPACE_ID
     from ..persistence.research_worker_scopes import active_project_scopes
     from .primary_profile import REGULAR_NEW_PROJECTS_SINCE, REGULAR_WORKSPACE
-    from .python_commissioning import commissioned_python_scopes
+    from .python_commissioning import (
+        active_exact_python_scopes, commissioned_python_scopes, import_scope_key, published_python_scopes,
+    )
 
     from .python_storage_live import hot_python_role_environment
 
@@ -163,15 +176,16 @@ def shared_python_options(*, discover_connect, connect, evaluating, environ, dsn
     hot = "RECURSION_PYTHON_HOT_STORAGE_FILE" in environ
 
     def load(role_env):
+        exact = published_python_scopes(role_env)
         commissioned = frozenset(scope for scope in commissioned_python_scopes(role_env, dsn=dsn)
-                                 if scope.workspace_id == regular_workspace)
+                                 if scope.workspace_id == regular_workspace or scope in exact)
         if not commissioned:
-            return commissioned, {}
+            return commissioned, {}, exact
         raw = role_env.get("RECURSION_PYTHON_ROLE_PROJECT_KEYS", "")
         if type(raw) is not str or not 0 < len(raw) <= 32_768:
             raise PermissionError("Expected protected project-specific credentials for the worker role")
         keys = json.loads(raw)
-        if type(keys) is not dict or set(keys) != {str(scope.project_id) for scope in commissioned}:
+        if type(keys) is not dict or set(keys) != {import_scope_key(scope) for scope in commissioned}:
             raise PermissionError("Worker credentials must match exactly the commissioned projects")
         seen = set()
         for role_keys in keys.values():
@@ -182,7 +196,7 @@ def shared_python_options(*, discover_connect, connect, evaluating, environ, dsn
                         not all(type(item) is str and 0 < len(item.strip()) <= 128 for item in pair) or pair[0] in seen):
                     raise PermissionError("Each project and worker lane needs a separate identity")
                 seen.add(pair[0])
-        return commissioned, keys
+        return commissioned, keys, exact
 
     static = None if hot else load(environ)
     if static is not None and not static[0]:
@@ -200,16 +214,24 @@ def shared_python_options(*, discover_connect, connect, evaluating, environ, dsn
     def require_scope(scope):
         if type(scope) is not Scope:
             raise PermissionError("Expected a commissioned Python scope")
-        commissioned, keys = snapshot()
+        commissioned, keys, _ = snapshot()
         if scope not in commissioned:
             raise PermissionError("Python worker scope was not commissioned")
-        return keys[str(scope.project_id)]
+        return keys[import_scope_key(scope)]
 
     def discover():
-        commissioned, _ = snapshot()
-        return (scope for scope in active_project_scopes(
-            discover_connect, regular_workspace, created_since=REGULAR_NEW_PROJECTS_SINCE,
-        ) if scope in commissioned) if commissioned else ()
+        commissioned, _, exact = snapshot()
+        legacy = commissioned - exact
+        if legacy:
+            yield from (scope for scope in active_project_scopes(
+                discover_connect, regular_workspace, created_since=REGULAR_NEW_PROJECTS_SINCE,
+            ) if scope in legacy)
+        if exact:
+            # The existing lab loop already discovers the lab projects. Use
+            # the same Python-only adapter for exact enrollment there.
+            active = sorted(active_exact_python_scopes(discover_connect, exact, dsn=dsn), key=import_scope_key)
+            yield from (scope for scope in active
+                        if scope in commissioned and str(scope.workspace_id) != LAB_WORKSPACE_ID)
 
     def image_for_scope(scope, request=None):
         require_scope(scope)
@@ -240,6 +262,8 @@ def shared_python_options(*, discover_connect, connect, evaluating, environ, dsn
 
     options = dict(object_eligible=eligible, object_image_for_scope=image_for_scope,
                    object_approved_environment=approved_environment, additional_python_scopes=discover)
+    if hot:
+        options["object_storage_generation_for_scope"] = lambda scope: fingerprint(require_scope(scope))
     if environ.get("RECURSION_ENABLE_PYTHON_RUNTIME_ROUTING") == "1":
         options["object_images_for_scope"] = images_for_scope
     if evaluating:
@@ -256,10 +280,42 @@ def shared_python_options(*, discover_connect, connect, evaluating, environ, dsn
     return options | dict(object_store_for_scope=stores, approved_image=approved_image)
 
 
+def python_worker_options(*, workspace_id, discover_connect, connect, evaluating, environ, dsn):
+    shared = shared_python_options(discover_connect=discover_connect, connect=connect, evaluating=evaluating,
+                                   environ=environ, dsn=dsn)
+    dedicated = commissioned_python_options(workspace_id=workspace_id, connect=connect,
+                                             evaluating=evaluating, environ=environ)
+    if not (shared and dedicated):
+        return shared or dedicated
+
+    def scoped(name):
+        def choose(scope, *args):
+            options = shared if shared["object_eligible"](scope) else dedicated
+            return options[name](scope, *args)
+        return choose
+
+    def approved_environment(cursor, scope, environment):
+        options = shared if shared["object_eligible"](scope) else dedicated
+        return options["object_approved_environment"](cursor, scope, environment)
+
+    options = {**shared,
+               "object_eligible": lambda scope: shared["object_eligible"](scope) or dedicated["object_eligible"](scope),
+               "object_approved_environment": approved_environment}
+    if generation := shared.get("object_storage_generation_for_scope"):
+        options["object_storage_generation_for_scope"] = (
+            lambda scope: generation(scope) if shared["object_eligible"](scope) else "dedicated")
+    for name in ("object_image_for_scope", "object_images_for_scope", "object_store_for_scope",
+                 "object_stores_for_scope", "workspace_checks_for_scope", "approved_image"):
+        if name in options and name in dedicated:
+            options[name] = scoped(name)
+    return options
+
+
 def manifest_store_resolver(environ, *, role, client_factory=build_s3_client):
     """Return a per-project client only from the trusted launcher's role slice."""
     import json
     from .primary_profile import REGULAR_WORKSPACE
+    from .python_commissioning import import_scope_key, published_python_scopes
 
     if role not in ("manifest-writer", "manifest-reader"):
         raise ValueError("Manifest access requires a dedicated service role")
@@ -270,31 +326,36 @@ def manifest_store_resolver(environ, *, role, client_factory=build_s3_client):
 
     def load(role_env):
         raw = role_env.get("RECURSION_PYTHON_MANIFEST_KEYS", "")
+        exact = published_python_scopes(role_env)
         if not raw:
-            return {}
+            return {}, exact
         if type(raw) is not str or len(raw) > 16_384:
             raise PermissionError("Invalid protected manifest scope mapping")
         keys = json.loads(raw)
         if type(keys) is not dict or len(keys) > 32:
             raise PermissionError("Invalid protected manifest scope mapping")
         identities = set()
+        explicit_keys = {import_scope_key(scope) for scope in exact}
         for project, pair in keys.items():
-            if (str(UUID(project)) != project or not UUID(project).int or type(pair) is not list or len(pair) != 2
+            regular_key = re.fullmatch(_ID, project) and UUID(project).int
+            if ((not regular_key and project not in explicit_keys) or type(pair) is not list or len(pair) != 2
                     or any(type(value) is not str or not 0 < len(value.strip()) <= 128 for value in pair)
                     or pair[0] in identities):
                 raise PermissionError("Invalid protected manifest role identity")
             identities.add(pair[0])
-        return keys
+        return keys, exact
 
     static = None if hot else load(environ)
-    if static == {}:
+    if static is not None and not static[0]:
         return None
 
     def stores(scope):
-        if type(scope) is not Scope or str(scope.workspace_id) != REGULAR_WORKSPACE:
+        if type(scope) is not Scope:
             return None
-        keys = static if static is not None else load(hot_python_role_environment(environ, lane) or {})
-        pair = keys.get(str(scope.project_id))
+        keys, exact = static if static is not None else load(hot_python_role_environment(environ, lane) or {})
+        if str(scope.workspace_id) != REGULAR_WORKSPACE and scope not in exact:
+            return None
+        pair = keys.get(import_scope_key(scope))
         return _scoped_store(role, scope, pair, client_factory) if pair is not None else None
 
     return stores
@@ -311,7 +372,10 @@ def development_import_tick(*, discover_connect, importer_connect, dsn, environ,
     from ..persistence.staged_assets import StagedAssets
     from ..persistence.worker_health import WorkerHealth
     from itertools import chain
-    from .python_commissioning import additional_import_scopes, discover_regular_python_projects, import_scope_key
+    from .python_commissioning import (
+        active_exact_python_scopes, additional_import_scopes, discover_regular_python_projects,
+        import_scope_key, published_python_scopes,
+    )
     from .python_storage_live import hot_python_role_environment
 
     if environ.get("RECURSION_ENABLE_NUMERIC_IMPORT") != "1":
@@ -341,7 +405,9 @@ def development_import_tick(*, discover_connect, importer_connect, dsn, environ,
             return False
         regular = discover_regular_python_projects(discover_connect, environ, dsn=dsn, import_only=True)
         extra = additional_import_scopes(discover_connect, environ, dsn=dsn) if environ.get("RECURSION_NUMERIC_IMPORT_WORKSPACES") else ()
-        scopes = sorted((scope for scope in chain(regular, extra) if import_scope_key(scope) in keys),
+        exact = {scope for scope in published_python_scopes(protected) if import_scope_key(scope) in keys}
+        active = active_exact_python_scopes(discover_connect, exact, dsn=dsn) if exact else ()
+        scopes = sorted({scope for scope in chain(regular, extra, active) if import_scope_key(scope) in keys},
                         key=import_scope_key)
         for scope in cached.keys() - set(scopes):
             del cached[scope]

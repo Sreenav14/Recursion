@@ -67,6 +67,7 @@ def build_primary_runtime(root, *, port, revision, old):
         )
 
     python_env = {}
+    python_api_env = {}
     python_role_env = {'runner':{}, 'evaluation':{}}
     numeric_import_env = {}
 
@@ -183,7 +184,10 @@ def build_primary_runtime(root, *, port, revision, old):
         if phase_python:
             raise RuntimeError('Use either legacy Python or approved shared enrollment, not both')
         from research.development.configuration import load_dev_settings
-        from research.development.python_storage_startup import prepare_python_storage_startup
+        from research.development.python_storage_startup import (
+            build_owner_reference_staging_reader, prepare_python_storage_startup,
+        )
+        from research.development.python_commissioning import explicit_python_scopes
         from research.development.reusable_python_policy import reusable_policies
         from research.persistence.execution_profiles import ExecutionProfiles
         from research.persistence.restricted_transport import RestrictedTransport
@@ -204,6 +208,14 @@ def build_primary_runtime(root, *, port, revision, old):
         evaluate = scope_connector('eval')
         discover = scope_connector('discover', 'ar_control')
         approval_flags = dict(old)
+        review_scopes = explicit_python_scopes(approval_flags)
+        from research.development.reference_staging import configured_reference_scope
+
+        staging_scope = configured_reference_scope(approval_flags)
+        if staging_scope is not None and staging_scope not in review_scopes:
+            raise PermissionError("Reference staging requires an explicitly approved Python review scope.")
+        if review_scopes:
+            python_env['RECURSION_PYTHON_PROJECT_SCOPES'] = approval_flags['RECURSION_PYTHON_PROJECT_SCOPES']
         approval_flags.pop('RECURSION_ENABLE_NUMERIC_IMPORT', None)
         if numeric_import_enabled:
             importer_dsn = worker_dsn('import')
@@ -331,14 +343,16 @@ def build_primary_runtime(root, *, port, revision, old):
 
             def approve_storage(scope):
                 requests = approved_plan_requests(scope)
-                if runtime_review is not None and attempts and any(
+                exact_runtime_scope = scope if scope in review_scopes else None
+                if (str(scope.workspace_id) == REGULAR_WORKSPACE or exact_runtime_scope is not None) and runtime_review is not None and attempts and any(
                     status == 'pending' and requested_at >= runtime_review[0]
                     for _, _, status, requested_at in requests
                 ):
                     after, manifest, reviewer = runtime_review
                     try:
                         review_local_python_runtime(scope, after=after, manifest=manifest,
-                            control_connect=discover, review_connect=reviewer, cached=cache_on_budget)
+                            control_connect=discover, review_connect=reviewer, cached=cache_on_budget,
+                            exact_scope=exact_runtime_scope)
                     except Exception:
                         # Never log driver exceptions or decrypted commissioning data.
                         print('Owner-local Python runtime review deferred (reviewer or cache unavailable).', file=sys.stderr)
@@ -393,9 +407,12 @@ def build_primary_runtime(root, *, port, revision, old):
                     api_reader = _scoped_store('baseline-source', scope,
                         (keys['storage_api']['user'], keys['storage_api']['password']), build_s3_client)
                     pending = prepare_owner_python_reference(discover, evaluate, scope, source_store=api_reader,
-                                                             cached=cache_on_budget)
-                except Exception:
-                    print('Owner-local reference setup deferred (scoped input not verified).', file=sys.stderr)
+                                                             cached=cache_on_budget, approved_scopes=review_scopes,
+                                                             reference_source_reader=lambda exact_scope:
+                                                                 build_owner_reference_staging_reader(
+                                                                     home, approval_flags, exact_scope, build_s3_client))
+                except Exception as exc:
+                    print(f'Owner-local reference setup deferred ({type(exc).__name__}).', file=sys.stderr)
                     return False
                 if pending is None:
                     return False
@@ -419,8 +436,8 @@ def build_primary_runtime(root, *, port, revision, old):
                     if receipts is not None:
                         reader = _scoped_store('baseline-reader', scope, pair, build_s3_client)
                         settle_python_baseline_package(discover, prepared=prepared, artifacts=receipts, manifest_reader=reader)
-                except Exception:
-                    print('Owner-local reference setup deferred (publication or settlement unavailable).', file=sys.stderr)
+                except Exception as exc:
+                    print(f'Owner-local reference publication or settlement deferred ({type(exc).__name__}).', file=sys.stderr)
             return storage
 
         enrollment = refresh_storage()
@@ -428,6 +445,16 @@ def build_primary_runtime(root, *, port, revision, old):
             PRIMARY_PYTHON_STORAGE_TICK = refresh_storage
         if enrollment is not None:
             python_env.update(enrollment.public_launch_environment())
+            # Arm the resolver even when the first project is still awaiting review.
+            # Only a fresh scoped generation plus active membership grants readiness.
+            if enrollment.hot_public:
+                python_env['RECURSION_ENABLE_PHASE1_PYTHON'] = '1'
+            if review_scopes:
+                python_api_env = dict(enrollment.worker_launch_environment('api'))
+                if staging_scope is not None:
+                    python_api_env['RECURSION_REFERENCE_STAGING_PROJECT_SCOPE'] = (
+                        f'{staging_scope.workspace_id}/{staging_scope.project_id}'
+                    )
             if enrollment.projects or enrollment.hot_public or numeric_import_env:
                 python_env['RECURSION_ENABLE_PYTHON_RUNTIME_ROUTING'] = '1'
                 if old.get('RECURSION_ENABLE_WORKSPACE_GUEST_CHECKS') == '1':
@@ -437,6 +464,8 @@ def build_primary_runtime(root, *, port, revision, old):
                 python_research_env = enrollment.worker_launch_environment('research')
     env={k:v for k,v in os.environ.items() if k.upper() in allow}
     env['RECURSION_ENABLE_NUMERIC_IMPORT'] = '1' if numeric_import_enabled else '0'
+    # The API reconciles setup only in the same import workspaces as the worker.
+    env['RECURSION_NUMERIC_IMPORT_WORKSPACES'] = numeric_import_env.get('RECURSION_NUMERIC_IMPORT_WORKSPACES', '')
     env['RECURSION_DATASET_PUBLIC_HOSTS']=old.get('RECURSION_DATASET_PUBLIC_HOSTS','')
     env['RECURSION_PUBLIC_DATASET_BUNDLES']=old.get('RECURSION_PUBLIC_DATASET_BUNDLES','[]')
     env['RECURSION_MOVIELENS_RESEARCH_WORKSPACE']=old.get('RECURSION_MOVIELENS_RESEARCH_WORKSPACE','')
@@ -454,6 +483,7 @@ def build_primary_runtime(root, *, port, revision, old):
                  RECURSION_REHEARSAL_POSTGRES_PORT=str(port),RECURSION_REHEARSAL_WORKSPACE_ID=workspace,
                  RECURSION_ENABLE_REPOSITORY_FIXTURE='1',RECURSION_ENABLE_QUEUED_REPOSITORY_INTAKE='1', RECURSION_ENABLE_REGISTERED_RESTRICTED_CONTRACTS='1',
                  RECURSION_ENABLE_HOSTED_EMBEDDINGS='0',RECURSION_OBJECTIVE_PUBLIC_HOSTS=old.get('RECURSION_OBJECTIVE_PUBLIC_HOSTS',''))
+    model['RECURSION_WEB_SEARCH_PROVIDER'] = old.get('RECURSION_WEB_SEARCH_PROVIDER', '')
     model['RECURSION_PDFTOTEXT'] = old.get('RECURSION_PDFTOTEXT', '')
     def search_env(r):
         return dict(RECURSION_KNOWLEDGE_OPENSEARCH_URL='https://127.0.0.1:19200',
@@ -477,7 +507,34 @@ def build_primary_runtime(root, *, port, revision, old):
         ) != {'workspace_id': SJ_KNOWLEDGE_WORKSPACE, 'namespace': 'project-knowledge-v1'}:
             raise RuntimeError('Invalid SJ_Test document commissioning marker')
         regular_knowledge = {'RECURSION_ENABLE_SJ_KNOWLEDGE':'1'}
-    env.update(model | search_env('search_api') | {'KAFKA_ENABLED':'0'} | python_env | regular_knowledge)
+    # Owner commissioning follows separately verified, exact MinIO/OpenSearch grants.
+    marker = home / "commissioned-knowledge-workspaces.json"
+    if marker.exists():
+        from .primary_profile import regular_knowledge_workspaces
+
+        if OwnerPilotReplayStore._file(marker).st_size > 2048:
+            raise RuntimeError("Oversized knowledge commissioning marker")
+        configured = {"RECURSION_COMMISSIONED_KNOWLEDGE_WORKSPACES": marker.read_text(encoding="utf-8")}
+        regular_knowledge_workspaces(configured)
+        regular_knowledge.update(configured)
+    env.update(model | search_env('search_api') | {'KAFKA_ENABLED':'0'} | python_env | python_api_env | regular_knowledge)
+    stage_setting = "RECURSION_REFERENCE_STAGING_PROJECT_SCOPE"
+    if old.get(stage_setting):
+        from .reference_staging import build_reference_staging_writer
+        from ..api.bootstrap import build_s3_client
+
+        forwarded = env.get(stage_setting) == old[stage_setting]
+        writer_valid = False
+        if forwarded:
+            try:
+                # Construct the local client exactly as the API will. This
+                # confirms delivery and the scoped client gate without S3 I/O.
+                writer_valid = build_reference_staging_writer(env, build_s3_client) is not None
+            except Exception:
+                pass  # Never log provider error text or the protected launch environment.
+        print(f"Reference staging launch: selector_present=true "
+              f"selector_forwarded={str(forwarded).lower()} "
+              f"writer_delivery_valid={str(writer_valid).lower()}", file=sys.stderr)
     # Pass scope IDs only. The independent evaluator never receives the research login.
     from ..persistence.research_worker_scopes import shared_research_scopes
 
@@ -498,6 +555,9 @@ def build_primary_runtime(root, *, port, revision, old):
         RECURSION_API_REPORT_CATALOG_DSN=worker_dsn('research'),RECURSION_RESEARCH_CHECKPOINT_DSN=checkpoint_dsn,
         RECURSION_ENVIRONMENT='development',RECURSION_API_HOST='127.0.0.1',RECURSION_MODEL_MODE='fake',KAFKA_ENABLED='0',
         RECURSION_ENABLE_PROMOTED_REGULAR_RESEARCH='1')
+    for setting in ('RECURSION_WEB_SEARCH_PROVIDER', 'RECURSION_BRAVE_SEARCH_API_KEY'):
+        if old.get(setting):
+            research_env[setting] = old[setting]
     knowledge_env=worker_base|regular_knowledge|search_env('search_ingest')|storage_env('storage_ingest')|dict(
         RECURSION_KNOWLEDGE_DSN=worker_dsn('knowledge'),RECURSION_ENVIRONMENT='development',
         RECURSION_MODEL_MODE='fake',RECURSION_ENABLE_HOSTED_EMBEDDINGS='0')

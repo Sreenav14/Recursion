@@ -383,6 +383,125 @@ class ResearchApiTests(unittest.TestCase):
         self.assertEqual((scope.project_id, who.subject, plan_id, approval.plan_sha256),
                          (self.project, "alice", self.plan, request["plan_sha256"]))
 
+    def test_run_get_projects_verified_quotes_without_mutating_receipt(self):
+        self.catalog.research_runs = Mock()
+        path = f"{self.path}/intakes/{self.plan}/run"
+        quote = "Transactions read from a snapshot."
+        study = {
+            "review_kind": "live_objective_study",
+            "collected_public_sources": [{"id": "good", "excerpt": quote},
+                                         {"id": "changed", "excerpt": "A different passage."},
+                                         {"id": ["bad"], "excerpt": quote}, ["malformed source"]],
+            "collected_project_sources": {"malformed": "not a source list"},
+            "specialists": [{"evidence": False}, False],
+            "citation_audit": [{"claims": [
+                {"evidence_id": "good", "quote": quote, "quote_matched": True},
+                {"evidence_id": "changed", "quote": quote, "quote_matched": True},
+                {"evidence_id": ["bad"], "quote": quote, "quote_matched": True},
+                {"evidence_id": "legacy", "quote": quote},
+            ], "matching_quotes": 3, "unverified_citations": 1}],
+        }
+        lane = ResearchLane(status="succeeded", attempt=1, evidence=study)
+        run = ResearchRun(plan_id=self.plan, plan_sha256="a" * 64, investigation=lane,
+                          experiment=ResearchLane(status="queued", attempt=0))
+        before = run.model_dump(mode="json")
+        self.catalog.research_runs.read.return_value = run
+        response = self.client.get(path, headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        audit = response.json()["investigation"]["evidence"]["citation_audit"][0]
+        self.assertEqual([claim.get("quote_matched") for claim in audit["claims"]], [True, False, False, None])
+        self.assertNotIn("quote_matched", audit["claims"][3])
+        self.assertEqual((audit["matching_quotes"], audit["unverified_citations"]), (1, 3))
+        self.assertEqual(run.model_dump(mode="json"), before)
+
+    def test_exact_project_reference_staging_gate_defaults_to_deny(self):
+        from research.api.primary_app import PROJECT_PATH, reference_staging_writer_for_request
+
+        key = f"{self.workspace}/{self.project}"
+        url = f"{self.path}/intakes/{self.plan}/run/reference-workspaces/" + "a" * 64
+        match = PROJECT_PATH.fullmatch(url)
+        self.assertIsNotNone(match)
+        writer = Mock()
+        resolve = Mock(side_effect=[None, writer])
+        commissioned, active = Mock(return_value=True), Mock(return_value=True)
+        denied = Mock()
+        checks = (commissioned, active, resolve, denied)
+        for method, path, grant in (("POST", match, None), ("POST", match, f"{self.workspace}/{uuid4()}"),
+                                    ("POST", PROJECT_PATH.fullmatch(url + "/extra"), key), ("GET", match, key)):
+            self.assertIsNone(reference_staging_writer_for_request(method, path, grant, *checks))
+        commissioned.assert_not_called()
+        active.assert_not_called()
+        resolve.assert_not_called()
+        denied.assert_not_called()
+        commissioned.return_value = False
+        self.assertIsNone(reference_staging_writer_for_request("POST", match, key, *checks))
+        commissioned.return_value = True
+        active.return_value = False
+        self.assertIsNone(reference_staging_writer_for_request("POST", match, key, *checks))
+        resolve.assert_not_called()
+        active.return_value = True
+        self.assertIsNone(reference_staging_writer_for_request("POST", match, key, *checks))
+        self.assertIs(reference_staging_writer_for_request("POST", match, key, *checks), writer)
+        self.assertEqual(resolve.call_count, 2)
+        self.assertEqual([call.args[0] for call in denied.call_args_list],
+                         ["not_commissioned", "not_active", "writer_unavailable"])
+
+    def test_reference_staging_startup_status_is_bounded_and_opt_in(self):
+        from research.api.primary_app import reference_staging_startup_status
+
+        scope = f"{self.workspace}/{self.project}"
+        commissioned = Mock(return_value=True)
+        active = Mock(return_value=True)
+        writer = Mock(side_effect=PermissionError("private cause"))
+        probes = (commissioned, active, writer)
+        self.assertIsNone(reference_staging_startup_status(None, *probes))
+        self.assertEqual(reference_staging_startup_status("invalid", *probes), {
+            "selector_present": True, "active": False, "commissioned": False, "writer_available": False})
+        for probe in probes:
+            probe.assert_not_called()
+        self.assertEqual(reference_staging_startup_status(scope, *probes), {
+            "selector_present": True, "active": True, "commissioned": True, "writer_available": False})
+        writer.side_effect = None
+        self.assertTrue(reference_staging_startup_status(scope, *probes)["writer_available"])
+
+    def test_reference_handler_denies_unconfigured_staging_and_uses_dedicated_writer(self):
+        from research.api.object_storage import ObjectRef, baseline_source_metadata_eligible, sha256_hex
+
+        writer = Mock()
+        self.catalog.research_runs = Mock()
+        self.catalog.content = Mock()
+        lane = ResearchLane(status="succeeded", attempt=1, evidence={"review_kind": "live_objective_study"})
+        self.catalog.research_runs.read.return_value = ResearchRun(
+            plan_id=self.plan, plan_sha256="a" * 64, investigation=lane,
+            experiment=ResearchLane(status="queued", attempt=0))
+        digest = "b" * 64
+        path = f"{self.path}/intakes/{self.plan}/run/reference-workspaces/{digest}"
+        self.client.app.state.reference_workspace_staging = lambda _scope, _request: None
+        headers = self.headers | {"Idempotency-Key": "reference-staging-test"}
+        content = b'{"manifest":"canonical"}'
+        with patch("research.persistence.python_baseline_publication.reference_manifest_from_study",
+                   return_value=content) as manifest:
+            blocked = self.client.post(path, headers=headers)
+            self.assertEqual(blocked.status_code, 403, blocked.text)
+            self.catalog.content.register_artifact.assert_not_called()
+            self.client.app.state.reference_workspace_staging = lambda scope, _request: (
+                writer if str(scope.project_id) == str(self.project) else None)
+            self.catalog.content.register_artifact.return_value = {"saved": True}
+            approved = self.client.post(path, headers=headers)
+            self.assertEqual(approved.status_code, 201, approved.text)
+            manifest.assert_called_with(lane.evidence, digest)
+        _, _, actual_writer, _, actual_content, key = self.catalog.content.register_artifact.call_args.args
+        self.assertIs(actual_writer, writer)
+        self.assertEqual((actual_content, key), (content, "reference-staging-test"))
+        self.assertEqual(self.catalog.content.register_artifact.call_args.kwargs, {"stage_reference": True})
+        checksum = sha256_hex(content)
+        scope = f"{self.workspace}/{self.project}"
+        ref = ObjectRef("ar-artifacts", f"{scope}/reference-workspaces/{checksum}", "v1", checksum, len(content))
+        self.assertTrue(baseline_source_metadata_eligible(self.workspace, self.project, ref, "application/json"))
+        self.assertFalse(baseline_source_metadata_eligible(self.workspace, uuid4(), ref, "application/json"))
+        wrong = ObjectRef(ref.bucket, f"{scope}/reference-workspaces/{digest}", "v1", checksum, len(content))
+        self.assertFalse(baseline_source_metadata_eligible(self.workspace, self.project, wrong, "application/json"))
+
     def test_patch_download_requires_confirmed_evidence_and_hash_match(self):
         receipt = repository_fixture_report()
         self.catalog.research_runs = Mock()
@@ -453,6 +572,35 @@ class ResearchApiTests(unittest.TestCase):
         self.assertEqual((scope.project_id, who.subject, plan_id, command.action, command.control_revision),
                          (self.project, "alice", self.plan, "cancel", 1))
 
+    def test_registered_cancellation_accepts_exact_browser_json_without_weakening_scope(self):
+        self.catalog.research_runs = Mock()
+        path = f"{self.path}/intakes/{self.plan}/run/commands"
+        comparison = uuid4()
+        body = {"action": "cancel_registered_experiment", "control_revision": 2,
+                "plan_sha256": "a" * 64, "comparison_id": str(comparison)}
+        for invalid in (body | {"comparison_id": "not-a-uuid"},
+                        body | {"comparison_id": 12345},
+                        body | {"comparison_id": None},
+                        body | {"plan_sha256": "wrong"},
+                        body | {"control_revision": "2"},
+                        body | {"action": "cancel"}):
+            with self.subTest(invalid=invalid):
+                response = self.client.post(path, json=invalid, headers=self.headers)
+                self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(self.client.post(path, json=body, headers=_headers("bob")).status_code, 404)
+        self.catalog.research_runs.command.assert_not_called()
+        lane = ResearchLane(status="reconciling", attempt=1)
+        self.catalog.research_runs.command.return_value = ResearchRun(
+            plan_id=self.plan, plan_sha256=body["plan_sha256"], investigation=lane, experiment=lane,
+            control_state="cancelled", control_revision=3, registered_experiment_cleanup_pending=True)
+        response = self.client.post(path, json=body, headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["registered_experiment_cleanup_pending"])
+        scope, who, plan, command = self.catalog.research_runs.command.call_args.args
+        self.assertEqual((scope.project_id, who.subject, plan, command.comparison_id,
+                          command.control_revision, command.plan_sha256),
+                         (self.project, "alice", self.plan, comparison, 2, body["plan_sha256"]))
+
     def test_feature_flags_patch_download_is_bound_to_the_run_fixture(self):
         evidence = flags_evaluator.experiment()
         complete = ResearchLane(status="succeeded", attempt=1, evidence=evidence)
@@ -486,6 +634,46 @@ class ResearchPersistenceTests(unittest.TestCase):
         self.assertEqual(workspace_id, self.scope.workspace_id)
         self.assertIs(who, self.who)
         yield self.cursor, self.actor
+
+    def test_preview_selected_dataset_only_exposes_verified_binding_presence(self):
+        from types import SimpleNamespace
+
+        dataset_id, version_id = uuid4(), uuid4()
+        digest = "a" * 64
+        body = SimpleNamespace(dataset_version_id=version_id, source_version_ids=[], repo_context_id=None,
+                               reference_baseline_artifact_id=None)
+        selected_row = ("Frozen data", dataset_id, digest)
+        self.cursor.fetchone.side_effect = [("active",), selected_row] * 2
+        with patch("research.persistence.research_intake._trusted_scalar_reference") as reference:
+            reference.return_value = object()
+            result = self.repository.preview_study_attachments(self.scope, self.who, body)
+            self.assertEqual(result, {"contents_included": False, "development_dataset": "Frozen data",
+                                      "frozen_development_binding": True})
+            reference.assert_called_once_with(self.cursor, self.scope, {
+                "dataset_id": str(dataset_id), "version_id": str(version_id), "manifest_sha256": digest}, "mae")
+            reference.return_value = None
+            self.assertEqual(self.repository.preview_study_attachments(self.scope, self.who, body),
+                             {"contents_included": False, "development_dataset": "Frozen data"})
+
+    def test_preview_reference_selection_is_scoped_and_metadata_only(self):
+        from types import SimpleNamespace
+
+        artifact_id = uuid4()
+        body = SimpleNamespace(dataset_version_id=None, source_version_ids=[], repo_context_id=None,
+                               reference_baseline_artifact_id=artifact_id)
+        staged_digest = "a" * 64
+        scoped = f"{self.scope.workspace_id}/{self.scope.project_id}"
+        self.cursor.fetchone.side_effect = [
+            ("active",), ("ar-artifacts", f"{scoped}/reference-workspaces/{staged_digest}", "v1",
+                          staged_digest, 52), ("active",), None,
+        ]
+        self.assertEqual(self.repository.preview_study_attachments(self.scope, self.who, body),
+                         {"contents_included": False, "selected_reference_present": True})
+        self.assertEqual(self.cursor.execute.call_args.args[1],
+                         (self.scope.workspace_id, self.scope.project_id, artifact_id))
+        with self.assertRaises(Problem) as denied:
+            self.repository.preview_study_attachments(self.scope, self.who, body)
+        self.assertEqual(denied.exception.code, "REFERENCE_BASELINE_UNAVAILABLE")
 
     def test_uninterpreted_objectives_stay_pending_and_keep_explicit_choices(self):
         cases = (

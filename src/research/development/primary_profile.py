@@ -31,7 +31,30 @@ BASELINE_REVISION = "0105_python_baseline_handoff"
 ACTIVE_OWNER_REVISION = "0106_python_active_owner"
 DISCOVERY_REVISION = "0107_shared_research_scopes"
 SCHEMA_USAGE_REVISION = "0108_research_schema_usage"
-REVISION = "0109_generated_references"
+GENERATED_REFERENCE_REVISION = "0109_generated_references"
+PUBLIC_CONSENT_REVISION = "0110_python_public_consent"
+EXACT_RUNTIME_REVISION = "0111_exact_runtime_project"
+EXACT_RUNTIME_RLS_REVISION = "0112_exact_runtime_rls"
+REVISION = "0113_registered_cancel"
+_EXACT_RUNTIME_RLS_SCHEMA = """(SELECT count(*) FROM pg_policies
+    WHERE schemaname='ar' AND roles=ARRAY['recursion_migrator']::name[]
+    AND (tablename,policyname,cmd) IN (
+        ('runtime_revisions','local_runtime_review_revision_read','SELECT'),
+        ('runtime_revisions','local_runtime_review_revision_lock','UPDATE'),
+        ('runtime_approvals','local_runtime_review_approval_read','SELECT'),
+        ('runtime_approvals','local_runtime_review_approval_write','INSERT'),
+        ('runtime_revocations','local_runtime_review_revocation_read','SELECT'))
+    AND concat(qual, with_check) LIKE '%additional_workspace_id%'
+    AND concat(qual, with_check) LIKE '%additional_project_id%'
+    AND (cmd <> 'UPDATE' OR with_check='false'))=5"""
+_EXACT_RUNTIME_SCHEMA = """EXISTS (SELECT FROM pg_constraint
+    WHERE conrelid=to_regclass('ar.local_runtime_review_policy')
+    AND confrelid=to_regclass('ar.projects') AND contype='f' AND confmatchtype='f'
+    AND conname='local_runtime_review_exact_scope' AND convalidated)"""
+_PUBLIC_CONSENT_SCHEMA = """EXISTS (SELECT FROM pg_attribute
+    WHERE attrelid=to_regclass('ar.python_plan_authorizations')
+    AND attname='public_hosts_sha256' AND NOT attisdropped AND NOT attnotnull
+    AND atttypid='ar.sha256'::regtype)"""
 _NUMERIC_SCHEMA = """EXISTS (
     SELECT FROM pg_constraint
     WHERE conrelid='ar.dataset_versions'::regclass AND conname='dataset_input_kind_corpus' AND convalidated
@@ -150,7 +173,7 @@ COMPATIBLE_REVISIONS = (PREVIOUS_REVISION, EVALUATOR_REVISION, RUNTIME_REVISION,
                         PUBLICATION_REVISION, REVIEW_STATUS_REVISION, SUCCESSOR_REVISION, PLAN_REVIEW_REVISION,
                         PLAN_AUTHORIZATION_REVISION, PACKAGE_REVISION, NUMERIC_REVISION, FEATURE_REVISION,
                         LOCAL_RUNTIME_REVISION, BASELINE_REVISION, ACTIVE_OWNER_REVISION, DISCOVERY_REVISION,
-                        SCHEMA_USAGE_REVISION, REVISION)
+                        SCHEMA_USAGE_REVISION, GENERATED_REFERENCE_REVISION, PUBLIC_CONSENT_REVISION, EXACT_RUNTIME_REVISION, EXACT_RUNTIME_RLS_REVISION, REVISION)
 MIGRATION_FUNCTIONS = (
     "ar.pending_python_evaluation_intents(uuid,uuid,integer)",
     "ar.python_approved_profiles_for_manifest(uuid,uuid,text)",
@@ -170,7 +193,29 @@ MIGRATION_FUNCTIONS = (
     "ar.shared_research_scopes(uuid,uuid)",
 )
 _SCHEMA_PROOFS = tuple("|".join("t" if i < installed else "f" for i in range(len(MIGRATION_FUNCTIONS)))
-                       for installed in (0, 2, 3, 4, 6, 7, 8, 10, 11, 15, 15, 15, 15, 15, 15, 16, 16, 16))
+                       for installed in (0, 2, 3, 4, 6, 7, 8, 10, 11, 15, 15, 15, 15, 15, 15, 16, 16, 16, 16, 16, 16, 16))
+_REGISTERED_CANCEL_FUNCTIONS = {
+    "ar.cancel_registered_python_phase(uuid,uuid,uuid,text,uuid,bigint,uuid)": "ar_control",
+    "ar.can_cancel_registered_python_phase(uuid,uuid,uuid,text,uuid,bigint,uuid)": "ar_control",
+    "ar.registered_python_cancel_cleanup_pending(uuid,uuid,uuid,text)": "ar_control",
+    "ar.finish_restricted_cleanup(uuid,uuid,uuid,text,bigint,boolean)": "ar_execution",
+}
+_REGISTERED_CANCEL_SCHEMA = " AND ".join(
+    f"""coalesce((SELECT p.prosecdef AND p.proowner='recursion_migrator'::regrole
+        AND has_function_privilege('{role}',p.oid,'EXECUTE')
+        AND NOT EXISTS (SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+                        WHERE a.grantee NOT IN (p.proowner,'{role}'::regrole) AND a.privilege_type='EXECUTE')
+        FROM pg_proc p WHERE p.oid=to_regprocedure('{signature}')),false)"""
+    for signature, role in _REGISTERED_CANCEL_FUNCTIONS.items()
+) + """
+    AND EXISTS (SELECT FROM pg_attribute WHERE attrelid='ar.research_runs'::regclass
+        AND attname='registered_cancel_comparison_id' AND atttypid='uuid'::regtype AND NOT attisdropped)
+    AND coalesce((SELECT p.proowner='recursion_migrator'::regrole
+        AND NOT EXISTS (SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+                        WHERE a.grantee<>p.proowner AND a.privilege_type='EXECUTE')
+        FROM pg_proc p WHERE p.oid=to_regprocedure(
+            'ar.finish_restricted_cleanup_original(uuid,uuid,uuid,text,bigint,boolean)')),false)
+"""
 MARKER = ".local/recursion-primary.json"
 PRIVATE_DIRECTORY = ".local/dev-rehearsal-071-087"
 SELECTION = {"container": CONTAINER, "database": DATABASE}
@@ -190,6 +235,19 @@ def regular_knowledge_workspace(env):
     if env.get("RECURSION_ENABLE_PROMOTED_REGULAR_KNOWLEDGE") != "1":
         return None
     return UUID(REGULAR_WORKSPACE)
+
+
+def regular_knowledge_workspaces(env):
+    """Additional exact scopes are supplied only by the owner startup process."""
+    raw = env.get("RECURSION_COMMISSIONED_KNOWLEDGE_WORKSPACES", "[]")
+    values = json.loads(raw)
+    if type(values) is not list or len(values) > 32 or any(type(value) is not str for value in values):
+        raise ValueError("Invalid commissioned knowledge workspace list")
+    scopes = frozenset(UUID(value) for value in values)
+    if len(scopes) != len(values) or any(str(UUID(value)) != value or not UUID(value).int for value in values):
+        raise ValueError("Invalid commissioned knowledge workspace identity")
+    legacy = regular_knowledge_workspace(env)
+    return scopes | ({legacy} if legacy is not None else set())
 
 
 def valid_local_offline_investigation(body, plan):
@@ -289,9 +347,9 @@ def inspect_database(root):
              "(SELECT count(*) FROM ar.jobs WHERE last_error_code='historical_promotion_fence' "
              "AND status='cancelled' AND lease_owner IS NULL), "
              + ", ".join(f"to_regprocedure('{function}') IS NOT NULL" for function in MIGRATION_FUNCTIONS[:-1])
-             + f", ({_SHARED_RESEARCH_SCHEMA} AND (version_num NOT IN ('{SCHEMA_USAGE_REVISION}', '{REVISION}') OR {_DISCOVERY_USAGE}))"
+             + f", ({_SHARED_RESEARCH_SCHEMA} AND (version_num NOT IN ('{SCHEMA_USAGE_REVISION}', '{GENERATED_REFERENCE_REVISION}', '{PUBLIC_CONSENT_REVISION}', '{EXACT_RUNTIME_REVISION}', '{EXACT_RUNTIME_RLS_REVISION}', '{REVISION}') OR {_DISCOVERY_USAGE}))"
              + f", ({_NUMERIC_SCHEMA}), ({_FEATURE_SCHEMA}), ({_LOCAL_RUNTIME_SCHEMA}), ({_BASELINE_SCHEMA}), ({_ACTIVE_OWNER_SCHEMA}) "
-             + f", ({_GENERATED_REFERENCE_SCHEMA}) FROM migration_meta.alembic_version")
+             + f", ({_GENERATED_REFERENCE_SCHEMA}), ({_PUBLIC_CONSENT_SCHEMA}), ({_EXACT_RUNTIME_SCHEMA}), ({_EXACT_RUNTIME_RLS_SCHEMA}), ({_REGISTERED_CANCEL_SCHEMA}) FROM migration_meta.alembic_version")
     proof = _docker(root, "exec", "--user", "postgres", "-e",
                     "PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=4000", CONTAINER,
                     "psql", "-XqAt", "-v", "ON_ERROR_STOP=1", "-U", "recursion_admin", "-d", DATABASE, "-c", query)
@@ -307,8 +365,12 @@ def _verified_primary_revision(proof):
             for introduced in (NUMERIC_REVISION, FEATURE_REVISION, LOCAL_RUNTIME_REVISION,
                                BASELINE_REVISION, ACTIVE_OWNER_REVISION)
         )
-        generated = "t" if version == REVISION else "f"
-        if proof == f"{version}|t|6|{expected}|{numeric}|{features}|{runtime}|{baseline}|{active_owner}|{generated}":
+        generated = "t" if index >= COMPATIBLE_REVISIONS.index(GENERATED_REFERENCE_REVISION) else "f"
+        public_consent = "t" if index >= COMPATIBLE_REVISIONS.index(PUBLIC_CONSENT_REVISION) else "f"
+        exact_runtime = "t" if index >= COMPATIBLE_REVISIONS.index(EXACT_RUNTIME_REVISION) else "f"
+        exact_rls = "t" if index >= COMPATIBLE_REVISIONS.index(EXACT_RUNTIME_RLS_REVISION) else "f"
+        registered_cancel = "t" if version == REVISION else "f"
+        if proof == f"{version}|t|6|{expected}|{numeric}|{features}|{runtime}|{baseline}|{active_owner}|{generated}|{public_consent}|{exact_runtime}|{exact_rls}|{registered_cancel}":
             return version
     raise RuntimeError("Primary database migration, checkpoint archive, or historical job fence is missing.")
 
@@ -368,7 +430,7 @@ def migrate(root, *, rehearse=False):
     parts = []
     if current == PREVIOUS_REVISION:
         parts.append(render(current, EVALUATOR_REVISION))
-    if current not in (BASELINE_REVISION, ACTIVE_OWNER_REVISION, DISCOVERY_REVISION, SCHEMA_USAGE_REVISION):
+    if current not in (BASELINE_REVISION, ACTIVE_OWNER_REVISION, DISCOVERY_REVISION, SCHEMA_USAGE_REVISION, GENERATED_REFERENCE_REVISION, PUBLIC_CONSENT_REVISION, EXACT_RUNTIME_REVISION, EXACT_RUNTIME_RLS_REVISION):
         parts.append("GRANT EXECUTE ON FUNCTION ar.resolve_runtime_catalog(uuid,uuid,text) TO recursion_migrator;")
         parts.append("SET LOCAL ROLE recursion_migrator;")
         parts.append(render(EVALUATOR_REVISION if current == PREVIOUS_REVISION else current, BASELINE_REVISION))
@@ -376,14 +438,21 @@ def migrate(root, *, rehearse=False):
         if current != LOCAL_RUNTIME_REVISION:
             parts.append(_LOCAL_RUNTIME_LEGACY_OWNER_BINDINGS)
     # Only the existing table owner can add the definers' narrow SELECT policies.
-    if current != SCHEMA_USAGE_REVISION:
+    if current not in (SCHEMA_USAGE_REVISION, GENERATED_REFERENCE_REVISION, PUBLIC_CONSENT_REVISION, EXACT_RUNTIME_REVISION, EXACT_RUNTIME_RLS_REVISION):
         parts.append(render(current if current in (ACTIVE_OWNER_REVISION, DISCOVERY_REVISION) else BASELINE_REVISION,
                             SCHEMA_USAGE_REVISION))
     # Existing baseline and package functions belong to the migration owner.
     # Run the new definitions under that same restricted role.
-    parts.append("SET LOCAL ROLE recursion_migrator;")
-    parts.append(render(SCHEMA_USAGE_REVISION, REVISION))
-    parts.append("RESET ROLE;")
+    if current not in (EXACT_RUNTIME_REVISION, EXACT_RUNTIME_RLS_REVISION):
+        parts.append("SET LOCAL ROLE recursion_migrator;")
+        parts.append(render(current if current in (GENERATED_REFERENCE_REVISION, PUBLIC_CONSENT_REVISION)
+                            else SCHEMA_USAGE_REVISION, EXACT_RUNTIME_REVISION))
+        parts.append("RESET ROLE;")
+    # Only the existing runtime table owner can update its RLS policies.
+    if current != EXACT_RUNTIME_RLS_REVISION:
+        parts.append(render(EXACT_RUNTIME_REVISION, EXACT_RUNTIME_RLS_REVISION))
+    parts.extend(("SET LOCAL ROLE recursion_migrator;",
+                  render(EXACT_RUNTIME_RLS_REVISION, REVISION), "RESET ROLE;"))
     ddl = "\n".join(parts)
     checks = " OR ".join(
         f"coalesce((SELECT p.proowner = 'recursion_migrator'::regrole FROM pg_proc p "
@@ -391,12 +460,26 @@ def migrate(root, *, rehearse=False):
         for signature in MIGRATION_FUNCTIONS
     )
     finish = "ROLLBACK" if rehearse else "COMMIT"
+    grant_lock = ""
+    grant_check = ""
+    if current == EXACT_RUNTIME_RLS_REVISION:
+        grant_lock = "LOCK TABLE ar.python_plan_authorizations, ar.python_plan_authorization_revocations IN SHARE MODE;"
+        grant_check = """
+    IF EXISTS (
+        SELECT FROM ar.python_plan_authorizations a WHERE a.expires_at>clock_timestamp()
+        AND NOT EXISTS (SELECT FROM ar.python_plan_authorization_revocations v
+            WHERE (v.workspace_id,v.project_id,v.plan_id)=(a.workspace_id,a.project_id,a.plan_id))
+        AND NOT EXISTS (SELECT FROM ar.research_runs r
+            WHERE (r.workspace_id,r.project_id,r.plan_id)=(a.workspace_id,a.project_id,a.plan_id))
+    ) THEN RAISE EXCEPTION 'Pending automatic authorization prevents a selected primary upgrade'; END IF;
+"""
     sql = f"""
 BEGIN READ WRITE;
 SET LOCAL lock_timeout='5s';
 SET LOCAL statement_timeout='20s';
 LOCK TABLE migration_meta.alembic_version IN ACCESS EXCLUSIVE MODE;
 LOCK TABLE ar.research_runs, ar.jobs IN SHARE MODE;
+{grant_lock}
 DO $check$ BEGIN
     IF current_database() <> '{DATABASE}' OR
        (SELECT array_agg(version_num) FROM migration_meta.alembic_version)
@@ -406,6 +489,7 @@ DO $check$ BEGIN
     IF EXISTS(SELECT FROM ar.jobs j WHERE {unsafe_jobs}) THEN
         RAISE EXCEPTION 'Active jobs prevent a selected primary upgrade';
     END IF;
+{grant_check}
 END $check$;
 {ddl}
 DO $check$ BEGIN
@@ -413,7 +497,9 @@ DO $check$ BEGIN
          IS DISTINCT FROM ARRAY['{REVISION}']::varchar[] OR ({checks}) OR NOT ({_NUMERIC_SCHEMA})
          OR NOT ({_FEATURE_SCHEMA}) OR NOT ({_LOCAL_RUNTIME_SCHEMA}) OR NOT ({_BASELINE_SCHEMA}) OR NOT ({_ACTIVE_OWNER_SCHEMA})
          OR NOT ({_SHARED_RESEARCH_SCHEMA}) OR ({_DISCOVERY_USAGE}) IS NOT TRUE
-         OR NOT ({_GENERATED_REFERENCE_SCHEMA})
+         OR NOT ({_GENERATED_REFERENCE_SCHEMA}) OR NOT ({_PUBLIC_CONSENT_SCHEMA})
+         OR NOT ({_EXACT_RUNTIME_SCHEMA}) OR NOT ({_EXACT_RUNTIME_RLS_SCHEMA})
+         OR NOT ({_REGISTERED_CANCEL_SCHEMA})
          OR (SELECT count(*) FROM ar.jobs WHERE last_error_code='historical_promotion_fence'
                  AND status='cancelled' AND lease_owner IS NULL) <> 6 THEN
         RAISE EXCEPTION 'Python evaluator resolver migration did not verify';

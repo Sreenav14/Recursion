@@ -24,6 +24,14 @@ describe("ResearchDocument", () => {
     expect(screen.getByText(/<script>/)).toBeInTheDocument();
   });
 
+  it("distinguishes code syntax without treating quoted HTML as markup or changing its text", () => {
+    const code = 'def phrase():\n    return "<b>text</b>"';
+    const { container } = render(<ResearchDocument content={["```python", code, "```"].join("\n")} />);
+    expect(container.querySelector("pre code")?.textContent).toBe(code);
+    expect(screen.getByText("return").tagName).toBe("SPAN");
+    expect(container.querySelector("b")).toBeNull();
+  });
+
   it("preserves unfinished code and malformed tables as readable content", () => {
     render(<ResearchDocument content={"| A | B |\n| incorrect |\n\n```text\nunfinished"} />);
     expect(screen.queryByRole("table")).not.toBeInTheDocument();

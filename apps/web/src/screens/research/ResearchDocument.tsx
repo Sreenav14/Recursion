@@ -1,5 +1,12 @@
 import type { ReactNode } from "react";
 
+export function codePreview(source: string, language: string) {
+  if (!/^(py|python|js|javascript|mjs|ts|tsx|typescript|json)$/i.test(language)) return source;
+  const tokens = source.split(/("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\b(?:import|from|export|function|def|class|const|let|if|else|return|for|await|async|assert|raise|true|false|null|None|True|False)\b)/g);
+  return tokens.map((token, index) => index % 2 === 0 ? token :
+    <span key={index} className={token.startsWith('"') || token.startsWith("'") ? "text-positive" : "text-brand"}>{token}</span>);
+}
+
 // A deliberately small, safe document grammar. Generated text is never HTML
 // or JavaScript, and external links are handled by the evidence inspector.
 function inline(text: string): ReactNode[] {
@@ -50,7 +57,7 @@ export function ResearchDocument({ content }: { content: string }) {
       if (index < lines.length) index++;
       blocks.push(<figure key={start} className="grid min-w-0 gap-1">
         {language && <figcaption className="text-xs text-muted">{language}</figcaption>}
-        <pre className="overflow-x-auto rounded-md border border-line bg-bg p-3 text-sm"><code>{code.join("\n")}</code></pre>
+        <pre tabIndex={0} aria-label="Source code" className="overflow-x-auto rounded-md border border-line bg-bg p-3 text-sm"><code>{codePreview(code.join("\n"), language)}</code></pre>
       </figure>);
       continue;
     }
@@ -62,7 +69,7 @@ export function ResearchDocument({ content }: { content: string }) {
       if (index < lines.length) index++;
       blocks.push(<figure key={start} className="grid min-w-0 gap-1">
         <figcaption className="text-xs text-muted">Equation · LaTeX source</figcaption>
-        <pre className="overflow-x-auto rounded-md bg-bg p-3 text-sm"><code>{equation.join("\n")}</code></pre>
+        <pre tabIndex={0} aria-label="Equation source" className="overflow-x-auto rounded-md bg-bg p-3 text-sm"><code>{equation.join("\n")}</code></pre>
       </figure>);
       continue;
     }
@@ -84,7 +91,7 @@ export function ResearchDocument({ content }: { content: string }) {
         index++;
       }
       blocks.push(<div key={start} className="table-scroll" role="region" aria-label="Research comparison table" tabIndex={0}>
-        <table className="w-full text-left text-sm">
+        <table className="studio-table">
           <thead className="border-b border-line"><tr>{headers.map((value, i) =>
             <th key={i} scope="col" className="p-2">{inline(value)}</th>)}</tr></thead>
           <tbody>{rows.map((row, i) => <tr key={i} className="border-b border-line">

@@ -36,6 +36,10 @@ class ScopedLabPythonTests(unittest.TestCase):
         self.assertFalse(storage_request_allowed("runner", s, "GetObject", cases))
         self.assertFalse(storage_request_allowed("prediction", s, "GetObject", cases))
         self.assertTrue(storage_request_allowed("runner", s, "GetObject", feature))
+        self.assertTrue(storage_request_allowed("feature-reader", s, "GetObject", feature))
+        self.assertFalse(storage_request_allowed("feature-reader", s, "GetObject", feature | {"VersionId": "null"}))
+        self.assertFalse(storage_request_allowed("feature-reader", s, "PutObject", feature))
+        self.assertFalse(storage_request_allowed("feature-reader", s, "GetObject", cases))
         self.assertFalse(storage_request_allowed("runner", s, "PutObject", feature))
         self.assertTrue(storage_request_allowed("runner", s, "PutObject", predictions))
         self.assertTrue(storage_request_allowed("prediction", s, "GetObject", predictions))
@@ -69,6 +73,69 @@ class ScopedLabPythonTests(unittest.TestCase):
 
 
 class SharedPythonRoleTests(unittest.TestCase):
+    def test_exact_cross_workspace_enrollment_uses_published_scope_and_role_keys(self):
+        import json
+        from unittest.mock import Mock, patch
+        from research.development.primary_profile import DATABASE
+        from research.development.scoped_lab_python import manifest_store_resolver, shared_python_options
+
+        scope = Scope(workspace_id=uuid4(), project_id=uuid4())
+        other = Scope(workspace_id=uuid4(), project_id=scope.project_id)
+        full = f"{scope.workspace_id}/{scope.project_id}"
+        configure = {
+            "RECURSION_ENABLE_PHASE1_PYTHON": "1",
+            "RECURSION_PYTHON_PROJECT_SCOPES": full,
+        }
+        protected = {
+            **configure,
+            "RECURSION_PYTHON_COMMISSIONED_PROJECT_SCOPES": json.dumps([full]),
+            "RECURSION_PYTHON_ROLE_PROJECT_KEYS": json.dumps({full: {"runner": ["runner", "secret"]}}),
+            "RECURSION_PYTHON_MANIFEST_KEYS": json.dumps({full: ["manifest", "secret2"]}),
+        }
+        discovery, connect, factory = Mock(), Mock(), Mock()
+        factory.return_value.meta.endpoint_url = "http://127.0.0.1:19000"
+        args = dict(discover_connect=discovery, connect=connect, evaluating=False, client_factory=factory,
+                    dsn=f"host=127.0.0.1 port=61863 dbname={DATABASE}")
+        self.assertEqual(shared_python_options(**args, environ=configure), {})
+        with patch("research.development.python_commissioning.active_exact_python_scopes",
+                   side_effect=[{scope}, set()]) as active:
+            options = shared_python_options(**args, environ=protected)
+            self.assertEqual(tuple(options["additional_python_scopes"]()), (scope,))
+            self.assertEqual(tuple(options["additional_python_scopes"]()), ())
+            active.assert_called_with(discovery, frozenset({scope}), dsn=args["dsn"])
+        options["object_store_for_scope"](scope)
+        with self.assertRaises(PermissionError):
+            options["object_store_for_scope"](other)
+        resolver = manifest_store_resolver(protected, role="manifest-reader", client_factory=factory)
+        self.assertIsNotNone(resolver(scope))
+        self.assertIsNone(resolver(other))
+        self.assertEqual([call.args[1:] for call in factory.call_args_list],
+                         [("runner", "secret"), ("manifest", "secret2")])
+        with self.assertRaises(PermissionError):
+            shared_python_options(**args, environ={**protected, "RECURSION_PYTHON_ROLE_PROJECT_KEYS":
+                                                    json.dumps({str(scope.project_id): {"runner": ["runner", "secret"]}})})
+
+    def test_new_worker_scope_does_not_replace_the_legacy_single_lab_project(self):
+        from unittest.mock import Mock, patch
+        from research.development.scoped_lab_python import python_worker_options
+
+        lab = Scope(workspace_id=uuid4(), project_id=uuid4())
+        extra = Scope(workspace_id=uuid4(), project_id=uuid4())
+        legacy_store, extra_store = Mock(), Mock()
+        legacy = {"object_eligible": lambda scope: scope == lab, "object_store_for_scope": legacy_store}
+        shared = {"object_eligible": lambda scope: scope == extra, "object_store_for_scope": extra_store,
+                  "additional_python_scopes": lambda: (extra,)}
+        with (patch("research.development.scoped_lab_python.commissioned_python_options", return_value=legacy),
+              patch("research.development.scoped_lab_python.shared_python_options", return_value=shared)):
+            options = python_worker_options(workspace_id=lab.workspace_id, discover_connect=Mock(), connect=Mock(),
+                                            evaluating=False, environ={}, dsn="unused")
+        for scope in (lab, extra):
+            self.assertTrue(options["object_eligible"](scope))
+            options["object_store_for_scope"](scope)
+        legacy_store.assert_called_once_with(lab)
+        extra_store.assert_called_once_with(extra)
+        self.assertEqual(options["additional_python_scopes"](), (extra,))
+
     def test_two_projects_use_exact_role_credentials_and_no_cross_project_reads(self):
         import json
         from unittest.mock import Mock, patch

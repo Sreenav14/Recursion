@@ -87,6 +87,13 @@ def _object_cache_key(scope, selection, multi):
     return (scope, selection[0]) if multi else scope
 
 
+def _with_storage_generation(selections, generation_for_scope, scope):
+    if selections and generation_for_scope is not None:
+        generation = generation_for_scope(scope)
+        return tuple((*selection, generation) for selection in selections)
+    return selections
+
+
 def _scope_of_object_key(key):
     return key[0] if type(key) is tuple else key
 
@@ -102,7 +109,7 @@ class RestrictedLabExecution:
     def __init__(self, *, workspace_id, discover_connect, execution_connect, provider, home, runtime_idle,
                  object_eligible=None, object_store_for_scope=None, object_image_digest=None,
                  object_image_for_scope=None, object_approved_environment=None, additional_python_scopes=None,
-                 object_images_for_scope=None, workspace_checks_for_scope=None):
+                 object_images_for_scope=None, workspace_checks_for_scope=None, object_storage_generation_for_scope=None):
         if workspace_checks_for_scope is not None and (
             not callable(workspace_checks_for_scope) or not callable(object_image_for_scope)
         ):
@@ -134,6 +141,7 @@ class RestrictedLabExecution:
         self._image_rotations = {}
         self._object_image_for_scope = object_image_for_scope
         self._object_approved_environment = object_approved_environment
+        self._storage_generation = object_storage_generation_for_scope
 
     def _object_selection(self, scope):
         if not self._object_enabled or self._object_eligible(scope) is not True:
@@ -146,13 +154,15 @@ class RestrictedLabExecution:
     def _object_selections(self, scope):
         if self._object_images_for_scope is None:
             single = self._object_selection(scope)
-            return (single,) if single is not None else ()
-        if not self._object_enabled or self._object_eligible(scope) is not True:
-            return ()
-        return _catalog_selections(self._object_images_for_scope, scope)
+            selections = (single,) if single is not None else ()
+        elif self._object_enabled and self._object_eligible(scope) is True:
+            selections = _catalog_selections(self._object_images_for_scope, scope)
+        else:
+            selections = ()
+        return _with_storage_generation(selections, self._storage_generation, scope)
 
     def _object_for_scope(self, scope, readiness, selection):
-        ref, digest = selection
+        ref, digest = selection[:2]
         multi = self._object_images_for_scope is not None
         key = _object_cache_key(scope, selection, multi)
         existing = self._objects.get(key)
@@ -284,7 +294,7 @@ class RestrictedLabEvaluation:
     def __init__(self, *, workspace_id, discover_connect, evaluation_connect, image_digest,
                  object_eligible=None, object_stores_for_scope=None,
                  object_image_for_scope=None, object_approved_environment=None, additional_python_scopes=None,
-                 bind_python_reviews=None, object_images_for_scope=None):
+                 bind_python_reviews=None, object_images_for_scope=None, object_storage_generation_for_scope=None):
         if bind_python_reviews is not None and (
             not callable(bind_python_reviews) or not callable(object_image_for_scope)
             or not callable(object_approved_environment)
@@ -314,6 +324,7 @@ class RestrictedLabEvaluation:
         self._object_stores_for_scope = object_stores_for_scope
         self._object_image_for_scope = object_image_for_scope
         self._object_approved_environment = object_approved_environment
+        self._storage_generation = object_storage_generation_for_scope
 
     def _poll_object(self, scope):
         multi = self._object_images_for_scope is not None
@@ -325,6 +336,7 @@ class RestrictedLabEvaluation:
                 ref = self._object_image_for_scope(scope) if self._object_image_for_scope is not None else None
                 if ref is not None or self._object_image_for_scope is None:
                     selections = ((ref, validate_python_image(ref) if ref is not None else self.image_digest),)
+        selections = _with_storage_generation(selections, self._storage_generation, scope)
         selected = {_object_cache_key(scope, selection, multi): selection for selection in selections}
         for key, role in tuple(self._objects.items()):
             if _scope_of_object_key(key) == scope and selected.get(key) != role[4]:
@@ -340,7 +352,7 @@ class RestrictedLabEvaluation:
         return scored
 
     def _poll_one_object(self, scope, key, selection, *, allow_claim):
-        ref, digest = selection
+        ref, digest = selection[:2]
         multi = self._object_images_for_scope is not None
         role = self._objects.get(key)
         if role is None:
@@ -467,7 +479,7 @@ async def serve_lab_execution(*, workspace_id, discover_connect, execution_conne
                               object_eligible=None, object_store_for_scope=None,
                               object_image_for_scope=None, approved_image=None, object_approved_environment=None,
                               additional_python_scopes=None, object_images_for_scope=None,
-                              workspace_checks_for_scope=None):
+                              workspace_checks_for_scope=None, object_storage_generation_for_scope=None):
     """Windows native role. Requires existing approved MSB_HOME and pinned image env."""
     if os.name != "nt":
         raise RuntimeError("Restricted lab execution needs the existing Windows native runtime")
@@ -502,7 +514,8 @@ async def serve_lab_execution(*, workspace_id, discover_connect, execution_conne
                                     object_approved_environment=object_approved_environment,
                                     additional_python_scopes=additional_python_scopes,
                                     object_images_for_scope=object_images_for_scope,
-                                    workspace_checks_for_scope=workspace_checks_for_scope)
+                                    workspace_checks_for_scope=workspace_checks_for_scope,
+                                    object_storage_generation_for_scope=object_storage_generation_for_scope)
     try:
         while not stop.is_set():
             try:
@@ -556,7 +569,8 @@ def _confirm_fixtures(workspaces, discover_connect, evaluation_connect, worker_i
 def serve_lab_evaluation(*, workspace_id, discover_connect, evaluation_connect, stop, fixture_workspaces=(),
                          object_eligible=None, object_stores_for_scope=None,
                          object_image_for_scope=None, object_approved_environment=None, additional_python_scopes=None,
-                         bind_python_reviews=None, object_images_for_scope=None, import_development=None):
+                         bind_python_reviews=None, object_images_for_scope=None, import_development=None,
+                         object_storage_generation_for_scope=None):
     """Independent role. Requires exact approved image metadata, not guest credentials."""
     if import_development is not None and not callable(import_development):
         raise TypeError("Development dataset import requires the trusted worker adapter")
@@ -570,7 +584,8 @@ def serve_lab_evaluation(*, workspace_id, discover_connect, evaluation_connect, 
                                      object_approved_environment=object_approved_environment,
                                      additional_python_scopes=additional_python_scopes,
                                      bind_python_reviews=bind_python_reviews,
-                                     object_images_for_scope=object_images_for_scope)
+                                     object_images_for_scope=object_images_for_scope,
+                                     object_storage_generation_for_scope=object_storage_generation_for_scope)
     importer = (Thread(target=_serve_development_import, args=(import_development, stop),
                        name="scoped-development-import", daemon=True)
                 if import_development is not None else None)

@@ -7,33 +7,6 @@
 **Owner:** Solo developer  
 **Companion:** `Research_Architecture_and_Preproduction_Specification.md` (revision 2.0, Nov 29, 2026)
 
-## 0. How to use this document
-
-This document is the actionable local V1 plan, not the complete long-term architecture. It derives from the master specification, especially sections 2–3, 6–9, 11–15, 18–20 and 23–24, and incorporates the later decision to containerize all self-managed services locally before deploying to AWS. Where the master document describes Cognito, AWS, Kubernetes, Kafka or a mature topology, this V1 plan governs local implementation. The original documents are not modified.
-
-**User-selected decisions:** LangChain, LangGraph, LangSmith, OpenSearch for vector/hybrid search, dynamic agents, Docker-first development and deferred AWS deployment. **Proposed scope choices requiring validation:** RAG-first controlled optimization; V0 CLI as the first vertical slice of V1; a small local web application after V0; PostgreSQL durable queue; MinIO; local OIDC provider (Keycloak); hosted LLM/embedding APIs initially; no public arbitrary-code execution. These are recommendations, not additional user-approved product requirements.
-
-The term *iteration 1* refers to V0 (the core research engine). V1 includes that core plus the local web application. V1 does not imply a publicly hosted production launch. All numerical examples, target limits and service resource allocations below are provisional, not measured results.
-
-## Contents
-
-1. Product scope and user journey
-2. V1 architecture and technology stack
-3. Repository initialization and development standards
-4. Local Docker Compose infrastructure
-5. Domain model, PostgreSQL and data lifecycle
-6. Dynamic agent runtime and coordination
-7. RAG, memory and context engineering
-8. Experiment execution and optimization
-9. Independent evaluation and reporting
-10. Durable jobs, budget and recovery
-11. API, authentication and frontend
-12. Security, observability and testing
-13. Implementation milestones and acceptance gates
-14. Deferred work, AWS migration and open decisions
-
----
-
 ## 1. Product scope and user journey
 
 ### 1.1 Product objective
@@ -131,82 +104,6 @@ The diagram is a logical view. Evaluation invokes candidates through a restricte
 
 Do not install all future libraries immediately. Pin tested image tags, dependencies, embedding model IDs and provider integrations; commit lockfiles. Exact versions must be chosen during the compatibility spike. Check licensing and maintenance of chosen images, especially MinIO distribution and document parsing libraries, before adopting them. No service is provisioned in AWS for V1.
 
-## 3. Repository initialization and development standards
-
-### 3.1 Initial commit (before application coding)
-
-Repository working name: `Recursion`. Visibility: private unless explicitly changed. Default branch: `main`. The developer will create the remote manually. Start with a README and Python `.gitignore` using GitHub's new repository page, then add documentation; create `.gitattributes` and a placeholder-only `.env.example` during the foundation milestone. No application code or infrastructure resources should be created merely to populate empty directories. The project name and visibility are proposed defaults.
-
-1. Open https://github.com/new and create `Recursion` under your account, with private visibility, README enabled, Python `.gitignore` and no license until a licensing decision is made.
-2. Clone the newly created repository. If you choose another name or owner, substitute your actual clone URL.
-
-```powershell
-cd "$HOME\OneDrive\Desktop"
-git clone https://github.com/Sreenav14/Recursion.git
-cd Recursion
-git status
-git switch -c develop
-git push -u origin develop
-```
-
-3. Download this V1 plan and the master specification, then copy them into `docs/` (adjust paths if the downloads are elsewhere).
-
-```powershell
-New-Item -ItemType Directory -Force docs | Out-Null
-Copy-Item "$HOME\Downloads\Research_V1_Implementation_Plan.md" docs\
-Copy-Item "$HOME\Downloads\Research_Architecture_and_Preproduction_Specification.md" docs\
-git add docs/
-git diff --cached --stat
-git commit -m "docs: add architecture and Docker-first V1 plan"
-git push
-```
-
-4. Open a pull request from `develop` to `main` when the documentation baseline is reviewed. Start the foundation work from the updated development branch using `git switch -c feature/project-foundation`.
-
-Check `git --version`, `docker --version`, `docker compose version`, `wsl --status`, `python --version` and `uv --version`. Missing Python/uv on the host need not block a fully containerized runtime; they are useful for local tooling. Verify the remote with `git remote -v`. If the repository already exists, inspect it rather than overwriting it. Never put access tokens in the repository, URLs, command history or `.env.example`. This plan does not claim a remote repository was created.
-
-### 3.2 Target repository structure (create incrementally)
-
-```text
-Recursion/
-├── apps/
-│   ├── api/                  # V1 FastAPI entry point
-│   └── web/                  # V1 React app
-├── src/research/
-│   ├── config.py
-│   ├── cli.py
-│   ├── domain/               # entities, typed contracts, statuses
-│   ├── agents/               # principal, factory, registry, runtime, delegation
-│   ├── orchestration/        # graph, state, nodes, routing, checkpoint integration
-│   ├── tools/                # registry and approved tools
-│   ├── knowledge/            # ingestion, search, context builder
-│   ├── memory/               # finding persistence/indexing
-│   ├── experiments/          # candidate configs, registered operators, scheduling
-│   ├── evaluation/           # trusted metrics and promotion rules
-│   ├── persistence/          # SQLAlchemy models and repositories
-│   ├── jobs/                 # durable queue and recovery
-│   ├── artifacts/            # S3-compatible storage interface
-│   ├── budgeting/           # usage and reservations
-│   ├── security/            # policy, authorization, sessions
-│   ├── reporting/           # evidence-backed reports
-│   └── telemetry/           # structured logs, LangSmith integration
-├── workers/                  # research, execution, evaluation, ingestion entry points
-├── migrations/
-├── benchmarks/               # public fixtures only; hidden data stays out of Git
-├── tests/                    # unit, integration, contract, e2e
-├── infrastructure/docker/    # shared Python image and frontend image
-├── docs/                     # master architecture, V1 plan, ADRs
-├── .github/workflows/
-├── compose.yaml
-├── pyproject.toml
-├── uv.lock
-├── .env.example
-├── .gitignore
-└── README.md
-```
-
-Use one Python package and one base image for trusted workers where practical. Different processes may share an image while running distinct entry points with separate credentials. The evaluator image must be controlled by the developer, not built from a candidate's code. Use `main` for stable versions, `develop` for integration and short-lived feature branches, with small commits and PR review/checks when available. For a solo developer, a simpler main-plus-feature-branches model is also viable if desired. No force push or direct deployment automation. Keep secrets, data volumes, model caches and private benchmark labels out of Git; avoid committing generated artifacts. Initial CI should lint, type-check and run tests without real provider keys; integration tests run using ephemeral local services and synthetic fixtures.
-
 ## 4. Local Docker Compose infrastructure
 
 ### 4.1 Services
@@ -237,20 +134,7 @@ No Kafka, Redis, OpenSearch Dashboards, Prometheus or Grafana required initially
 - No privileged mode, host Docker socket, host filesystem mounts containing personal data, or cloud credentials for experiment workloads. Run non-root where possible, drop unnecessary capabilities, set resource/time limits, use a read-only root filesystem where compatible and a bounded writable workspace.
 - OpenSearch can be memory-intensive. Start with one shard/appropriate replicas for small single-node dev workloads and a measured heap/container memory allocation. Check WSL2 host memory and kernel prerequisites, including `vm.max_map_count` if required by the pinned version. On limited RAM, use the smallest corpus and one active experiment; avoid optional services.
 
-### 4.3 Operational commands (after Compose implementation)
-
-```bash
-docker compose config
-docker compose up -d postgres opensearch minio
-docker compose run --rm migrate
-docker compose run --rm init-storage
-docker compose up -d research-worker execution-worker evaluation-worker ingestion-worker
-docker compose ps
-docker compose logs -f research-worker
-docker compose down
-```
-
-These are intended commands, not currently executable against the docs-only starter. Define health checks, readiness retries and initialization order in the implementation. All self-hosted components run in containers; a hosted LLM, embedding API or LangSmith remains external and may incur costs or transmit approved data. Offline operation is not claimed.
+[Local commands](../../README.md#development)
 
 ## 5. Domain model, PostgreSQL and data lifecycle
 

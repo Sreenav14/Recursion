@@ -139,24 +139,22 @@ export function ProjectScreen({ scope }: { scope: ProjectScope }) {
         manualActivation
       >
         {active === "research" && <div className="grid gap-5">
-          <div className="grid gap-3 sm:grid-cols-3">
-            {([
-              ["knowledge", BookOpen, "Project knowledge", "Add documents and search their contents.", "teal"],
-              ["benchmarks", Database, "Datasets", "Check the data used to test ideas.", ""],
-              ["reports", ChartNoAxesCombined, "Campaign reports", "Review published comparisons.", "coral"],
-            ] as const).map(([section, Icon, title, hint, color]) => (
-              <Link key={section} to={window.location.pathname + "?tab=" + section}
-                className="surface-card flex items-start gap-3 p-4 transition-colors hover:border-brand">
-                <span className={"icon-tile shrink-0 " + color}><Icon size={18} aria-hidden /></span>
-                <span><strong className="text-sm">{title}</strong>
-                  <span className="mt-1 block text-sm text-muted">{hint}</span></span>
-              </Link>
-            ))}
-          </div>
-          <section className="surface-card grid min-w-0 gap-3 p-5">
+          <section className="grid min-w-0 gap-3">
             <h2 className="studio-heading">Research in this project</h2>
             <ResearchPlanList scope={scope} />
           </section>
+          <nav aria-label="Project resources" className="flex min-w-0 flex-wrap gap-x-6 gap-y-1 border-t border-line pt-2">
+            {([
+              ["knowledge", BookOpen, "Project knowledge"],
+              ["benchmarks", Database, "Datasets and evaluation"],
+              ["reports", ChartNoAxesCombined, "Reports and artifacts"],
+            ] as const).map(([section, Icon, title]) => (
+              <Link key={section} to={window.location.pathname + "?tab=" + section}
+                className="inline-flex min-h-10 items-center gap-2 text-sm font-medium text-brand underline-offset-4 hover:underline">
+                <Icon size={16} aria-hidden />{title}
+              </Link>
+            ))}
+          </nav>
         </div>}
         {active === "knowledge" && (project.data.durable
           ? <SourcesTab key={scope.projectId} scope={scope} archived={project.data.status === "archived"}
@@ -180,7 +178,7 @@ export function ProjectScreen({ scope }: { scope: ProjectScope }) {
             {workers.isError && <ProblemNotice error={workers.error} />}
             {workers.isPending && <p role="status">Checking workers…</p>}
             <ul className="mt-2 grid gap-1 sm:grid-cols-2">
-              {workers.data?.map(worker => <li key={worker.capability} className="flex gap-2">
+              {workers.data?.map(worker => <li key={worker.capability} className="flex min-w-0 flex-wrap items-center gap-2 [overflow-wrap:anywhere]">
                 <span>{worker.capability}</span><Chip tone={worker.state === "ready" ? "positive" : "neutral"}>{worker.state}</Chip>
                 {worker.pending > 0 && <span className="text-muted">{worker.pending} pending</span>}
               </li>)}

@@ -135,6 +135,42 @@ class ResearchRunTests(unittest.TestCase):
         self.assertEqual(json.loads(published.args[1][0])["references"], [matching.model_dump(mode="json")])
         queue._enqueue.assert_not_called()
 
+    @patch("research.persistence.research_runs.research_memory", return_value=[])
+    @patch("research.persistence.research_runs.PostgresJobs")
+    def test_objective_dispatch_failure_publishes_only_safe_lane_code(self, queue_type, _memory):
+        from contextlib import nullcontext
+        from research.intelligence.gateway_errors import ProviderDispatchError
+        from research.intelligence.litellm_adapter import (
+            LiteLLMConfigurationError, LiteLLMRequestError, LiteLLMUncertainError,
+        )
+
+        for cause, code in (
+            (LiteLLMUncertainError, "objective_model_outcome_uncertain"),
+            (LiteLLMConfigurationError, "objective_model_provider_configuration_rejected"),
+            (LiteLLMRequestError, "objective_model_provider_request_or_response_rejected"),
+            (RuntimeError, "objective_model_route_or_provider_failed"),
+        ):
+            with self.subTest(cause=cause):
+                self.cursor.reset_mock()
+                queue = queue_type.return_value
+                queue._transaction.side_effect = self.transaction
+                queue.maintain_lease.return_value = nullcontext(lambda: True)
+                queue._claim.return_value = Job(
+                    uuid4(), self.scope.project_id, "investigate", "repository_fixture_investigation",
+                    {"model_execution": "local_development"}, fencing_token=5,
+                )
+                plan = {"domain": "exploratory_research", "objective": "Review public literature."}
+                bound = (None, None, self.plan, False, None, plan, None, None, True)
+                self.cursor.fetchone.side_effect = [("active",), None, bound, ("active",), (True,)]
+                failure = ProviderDispatchError("unpublished transport detail")
+                failure.__cause__ = cause("unpublished provider detail")
+                with patch("research.orchestration.objective_research.conduct_objective_study", side_effect=failure):
+                    self.assertTrue(run_fixture_job(Mock(), self.scope, "worker", "investigation", objective_runtime=Mock()))
+                finish = next(call for call in self.cursor.execute.call_args_list if "ar.finish_job" in call.args[0])
+                self.assertEqual(finish.args[1][-2:], ("failed", code))
+                self.assertFalse(any("investigation_evidence =" in call.args[0] for call in self.cursor.execute.call_args_list))
+                queue._enqueue.assert_not_called()
+
     def test_controls_reject_stale_commands_and_cancel_in_the_authorized_transaction(self):
         identity = (self.scope.workspace_id, self.scope.project_id, self.plan)
         pause = ResearchRunCommand(action="pause", control_revision=0)

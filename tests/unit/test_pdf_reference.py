@@ -34,6 +34,19 @@ def sample_pdf():
 
 
 class PDFReferenceTests(TestCase):
+    def test_failed_public_read_has_status_only_and_never_reads_response_body(self):
+        connection = MagicMock()
+        response = connection.getresponse.return_value
+        response.status = 403
+        response.headers.get_content_type.return_value = "text/html"
+        url = "https://papers.example/paper"
+        with patch("research.knowledge.public_references._approved_connection",
+                   return_value=(urlsplit(url), connection)):
+            sources, issues = collect_public_references([url], {"papers.example"})
+        self.assertFalse(sources)
+        self.assertEqual(issues, [{"url": url, "reason": "reference_http_status", "http_status": 403}])
+        response.read.assert_not_called()
+
     def test_reader_acquires_complete_document_and_selects_relevant_page(self):
         body = sample_pdf()
         connection = MagicMock()

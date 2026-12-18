@@ -55,7 +55,7 @@ def reference_manifest_from_study(study, version_sha256):
         raise ValueError("The selected workspace is not a canonical Python reference.") from error
 
 
-def read_python_baseline_source(scope, *, ref, media_type, source_store):
+def read_python_baseline_source(scope, *, ref, media_type, source_store, reference_source_reader=None):
     """Read only the owner's exact ready workspace JSON artifact. Never list alternatives.
 
     Caller must resolve `ref` from the trusted scoped source pin in the current
@@ -64,14 +64,20 @@ def read_python_baseline_source(scope, *, ref, media_type, source_store):
     if (type(scope) is not Scope or not scope.workspace_id.int or not scope.project_id.int
             or type(ref) is not ObjectRef or ref.bucket != _BUCKET or type(ref.key) is not str
             or re.fullmatch(rf"{scope.workspace_id}/{scope.project_id}/(?:manual/[0-9a-f]{{64}}|"
+                            r"reference-workspaces/[0-9a-f]{64}|"
                             r"execution-manifests/[0-9a-f-]{36}/(?:[0-9a-f]{64}|"
                             r"baseline-v1/[0-9a-f]{64}/execution_manifest)/[0-9a-f]{64}\.json)", ref.key) is None
             or not isinstance(ref.sha256, str) or re.fullmatch(r"[0-9a-f]{64}", ref.sha256) is None
             or type(ref.size_bytes) is not int or not 2 <= ref.size_bytes <= 48_000
-            or media_type != "application/json"
-            or not callable(getattr(source_store, "copy_verified", None))):
+            or media_type != "application/json"):
         raise PermissionError("Select one ready in-project Python workspace manifest JSON artifact")
     _version(ref.version_id)
+    if ref.key.split("/")[2] == "reference-workspaces":
+        if ref.key.rsplit("/", 1)[1] != ref.sha256 or not callable(reference_source_reader):
+            raise PermissionError("No exact-project reference staging reader is authorized")
+        source_store = reference_source_reader(scope)
+    if not callable(getattr(source_store, "copy_verified", None)):
+        raise PermissionError("Select one ready in-project Python workspace manifest JSON artifact")
     with BytesIO() as stream:
         source_store.copy_verified(ref, stream, max_bytes=ref.size_bytes)
         body = stream.getvalue()

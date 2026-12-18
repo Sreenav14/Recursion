@@ -1,9 +1,10 @@
 import { useState, type ReactNode } from "react";
+import { codePreview } from "./ResearchDocument";
 import { Bot, ExternalLink, FileCode2, Library, Workflow } from "lucide-react";
 import { Input } from "../../components/ui/Input";
 import { Button } from "../../components/ui/Button";
 import { Link, navigate } from "../../lib/router";
-import type { ResearchPlan, ResearchRun } from "../../lib/research";
+import type { ResearchExperimentIteration, ResearchPlan, ResearchRun } from "../../lib/research";
 
 export const record = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -53,6 +54,24 @@ export function hasIndependentExperimentResult(execution: ResearchRun["restricte
   return Boolean(execution.numeric_result && hasVerifiedNumericResult(execution.numeric_result));
 }
 
+export function independentlyMeasured(iteration: ResearchExperimentIteration) {
+  return iteration.status === "completed" && hasIndependentExperimentResult({
+    status: iteration.status, result: iteration.result, numeric_result: iteration.numeric_result,
+  });
+}
+
+export function independentlyScoredVersions(run?: ResearchRun | null) {
+  const execution = run?.restricted_execution;
+  const measured = new Set<string>();
+  for (const iteration of run?.experiment_history?.iterations ?? []) {
+    if (receiptSha(iteration.candidate_version_sha256) && independentlyMeasured(iteration))
+      measured.add(iteration.candidate_version_sha256);
+  }
+  const version = execution?.workspace_version_sha256;
+  if (version && receiptSha(version) && hasIndependentExperimentResult(execution)) measured.add(version);
+  return measured;
+}
+
 export function hasVerifiedNumericResult(result: NonNullable<NonNullable<ResearchRun["restricted_execution"]>["numeric_result"]>) {
   const { metric, k, samples, baseline_score: baseline, candidate_score: candidate, direction,
     candidate_minus_baseline: delta, baseline_receipt_sha256: baselineReceipt, candidate_receipt_sha256: candidateReceipt } = result;
@@ -62,6 +81,7 @@ export function hasVerifiedNumericResult(result: NonNullable<NonNullable<Researc
       direction !== (ranking ? "maximize" : "minimize") || !Number.isInteger(samples) || samples < 1 || samples > MAX_RECORDED_NUMERIC_SAMPLES ||
       ![baseline, candidate, delta].every(Number.isFinite) || Math.min(baseline, candidate) < 0 ||
       Math.max(baseline, candidate) > (ranking ? 1 : 2e12) ||
+      Math.sign(delta) !== Math.sign(candidate - baseline) ||
       Math.abs(delta - (candidate - baseline)) > 8 * Number.EPSILON * Math.max(1, baseline, candidate) ||
       typeof baselineReceipt !== "string" || typeof candidateReceipt !== "string" ||
       !receiptSha(baselineReceipt) || !receiptSha(candidateReceipt) || baselineReceipt === candidateReceipt) {
@@ -129,7 +149,8 @@ export function awaitingRegisteredRevision(run: ResearchRun, now = Date.now()) {
 
 export function objectiveOutcome(plan: ResearchPlan, run?: ResearchRun | null) {
   if (!run) return "Plan review";
-  if (run.control_state === "cancelled") return "Canceled";
+  if (run.control_state === "cancelled") return run.registered_experiment_cleanup_pending === true
+    ? "Cancellation accepted; sandbox cleanup pending" : "Canceled";
   if (run.control_state === "paused") return "Paused";
   if (run.investigation.status === "failed") return "Investigation failed";
   if (run.investigation.status === "cancelled") return "Investigation canceled";
@@ -156,7 +177,17 @@ export function objectiveOutcome(plan: ResearchPlan, run?: ResearchRun | null) {
   const measured = records(study?.citation_audit).some(item =>
     item.experiment_executed === true && decisionMeasurement(record(item.experiment)) !== undefined);
   if (selection?.status === "no_qualifying_candidate" && measured) return "Measured; no qualifying improvement";
-  if (study?.research_status === "awaiting_guidance") return "Research stopped at a model limit";
+  if (study?.proposal_origin === "approved_package_builder_fallback" && activeLane(run.experiment.status))
+    return "Planner response recovered; reviewing criteria";
+  if (study?.research_status === "awaiting_guidance") {
+    const limits = records(study.model_limits);
+    const reasons = limits.filter(limit => limit.stage === "planning");
+    const applicable = reasons.length ? reasons : limits;
+    if (applicable.some(limit => limit.reason === "invalid_structure" || limit.reason === "invalid_json"))
+      return "Research stopped: invalid model response";
+    if (applicable.some(limit => limit.reason === "model_budget_reached")) return "Research stopped at a model limit";
+    return "Research stopped; guidance available";
+  }
   if (study?.research_status === "partial") return "Partial research; guidance available";
   if (measured) return "Measured; confirmation pending";
   if (activeLane(run.experiment.status)) return "Investigation complete; reviewing criteria";
@@ -164,6 +195,9 @@ export function objectiveOutcome(plan: ResearchPlan, run?: ResearchRun | null) {
   if (run.experiment.status === "cancelled") return "Criteria review canceled";
   if (study?.review_kind === "live_objective_study" && !plan.generate_workspace && !plan.decision_benchmark &&
       !records(study.citation_audit).some(item => records(item.claims).some(claim => claim.quote_matched === true))) {
+    const synthesis = record(study.synthesis);
+    if (synthesis?.assessment === "model_self_check" && text(synthesis.answer)?.trim())
+      return "Research answer · Model self-check";
     return "Hypotheses only · no verified quotations";
   }
   if (plan.domain === "exploratory_research" && !plan.generate_workspace && !plan.decision_benchmark) return "Investigation complete";
@@ -203,12 +237,6 @@ export const modelLimitMessages: Record<string, string> = {
   model_budget_reached: "The run reached an approved model limit.",
 };
 
-function codePreview(source: string, path: string) {
-  if (!/\.(py|js|mjs|ts|tsx|json)$/.test(path)) return source;
-  const tokens = source.split(/("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\b(?:import|from|export|function|def|class|const|let|if|else|return|for|await|async|assert|raise|true|false|null|None|True|False)\b)/g);
-  return tokens.map((token, index) => index % 2 === 0 ? token :
-    <span key={index} className={token.startsWith('"') || token.startsWith("'") ? "text-positive" : "text-brand"}>{token}</span>);
-}
 
 export function objectiveAgents(study: Record<string, unknown> | null, run?: ResearchRun | null) {
   const byId = new Map<string, Record<string, unknown>>();
@@ -306,6 +334,25 @@ export function objectiveSources(study: Record<string, unknown> | null) {
     .filter(source => typeof source.id === "string").map(source => [source.id, source])).values()];
 }
 
+/** Preserve a supplied title but disambiguate host-only receipts by page.
+ * Never expose query parameters as a label or link a credential-bearing URL. */
+export function sourceReference(source: Record<string, unknown>) {
+  const name = text(source.name)?.trim();
+  const fallback = { title: name || "Unnamed source", href: undefined };
+  const url = text(source.url);
+  if (!url || !url.startsWith("https://")) return fallback;
+  try {
+    const page = new URL(url);
+    if (page.protocol !== "https:" || page.username || page.password) return fallback;
+    const title = !name || name.toLowerCase() === page.hostname
+      ? page.host + (page.pathname === "/" ? "" : page.pathname)
+      : name;
+    return { title, href: page.href };
+  } catch {
+    return fallback;
+  }
+}
+
 const plannedResourceStatus = {
   available: "Available in plan", optional: "Optional", missing: "Not available", unsupported: "Unsupported", pending: "Needs verification",
 } as const;
@@ -377,7 +424,12 @@ export function ObjectiveEvidence({ study, recordId, path }: {
   const all = objectiveSources(study);
   const sources = all.filter(source => (!recordId || source.id === recordId) &&
     (!needle || [source.name, source.url, source.excerpt].some(value => text(value)?.toLowerCase().includes(needle))));
-  const sourceTitle = new Map(all.map(source => [source.id, text(source.name) || "Unnamed source"]));
+  const publicUrls = new Set(all.flatMap(source => {
+    const url = text(source.url)?.trim().split("#", 1)[0];
+    return url ? [url] : [];
+  }));
+  const publicExcerpts = all.filter(source => text(source.url)?.trim() && text(source.excerpt)?.trim()).length;
+  const references = new Map(all.map(source => [source.id, sourceReference(source)]));
   const claims = records(study?.citation_audit).flatMap(item => records(item.claims))
     .filter(claim => !recordId || claim.evidence_id === recordId);
   const matched = claims.filter(claim => claim.quote_matched === true).length;
@@ -389,10 +441,11 @@ export function ObjectiveEvidence({ study, recordId, path }: {
       {recordId && path && <Link className="inline-flex min-h-9 w-fit items-center text-sm text-brand underline"
         to={path + "?view=resources"}>All evidence</Link>}
     </header>
-    {!recordId && study && <dl aria-label="Evidence coverage" className="grid grid-cols-2 gap-3 rounded-xl bg-bg p-4 sm:grid-cols-4">
+    {!recordId && study && <dl aria-label="Evidence coverage" className="grid grid-cols-2 gap-3 rounded-xl bg-bg p-4 sm:grid-cols-3 lg:grid-cols-5">
       {([
-        ["Project sources", all.filter(source => !source.url).length],
-        ["Public references", all.filter(source => Boolean(source.url)).length],
+        ["Project source receipts", all.filter(source => !text(source.url)?.trim()).length],
+        ["Distinct public URLs", publicUrls.size],
+        ["Retained public excerpts", publicExcerpts],
         ["Quotes matched", matched],
         ["Quotes not verified", claims.length - matched],
       ] as const).map(([label, value]) => <div key={label} className="min-w-0">
@@ -402,20 +455,21 @@ export function ObjectiveEvidence({ study, recordId, path }: {
     <section aria-label="Recorded sources" className="grid min-w-0 gap-2">
       <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
         <h3 className="text-sm font-semibold">Recorded sources</h3>
-        {!recordId && all.length > 0 && <p className="text-xs text-muted">{sources.length} of {all.length} sources match</p>}
+        {!recordId && all.length > 0 && <p className="text-xs text-muted">{sources.length} of {all.length} source receipts match</p>}
       </div>
       {!recordId && all.length > 0 && <Input aria-label="Find sources" placeholder="Search sources" value={query} onChange={event => setQuery(event.target.value)} />}
       {!sources.length && <p className="text-sm text-muted">{all.length ? "No source receipt matches." : "No source receipt has been recorded for this run."}</p>}
       <RecordPage items={sources} label="Source" key={"sources:" + (recordId ?? "") + ":" + query}>{page => page.map(source =>
         <article key={text(source.id)} className="grid min-w-0 gap-1 border-t border-line py-3">
           <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-            <h4 className="min-w-0 break-words text-sm font-medium">{text(source.name) || "Unnamed source"}</h4>
+            <h4 className="min-w-0 text-sm font-medium [overflow-wrap:anywhere]">{references.get(source.id)?.title}</h4>
             <p className="text-xs text-muted">{source.source_kind === "publisher_deposited_abstract" ? "Publisher-deposited abstract" :
               source.source_kind === "pdf_extracted_passage" ? `PDF passage · Page ${String(source.page_number ?? "unknown")}` :
               source.url ? "Public reference" : "Project knowledge"}</p>
           </div>
-          {text(source.url)?.startsWith("https://") && <a className="inline-flex w-fit items-center gap-1 py-1 text-xs text-brand hover:underline"
-            href={text(source.url)} target="_blank" rel="noreferrer">Open source <ExternalLink size={13} aria-hidden /></a>}
+          {references.get(source.id)?.href && <a className="inline-flex w-fit items-center gap-1 py-1 text-xs text-brand hover:underline"
+            href={references.get(source.id)?.href} target="_blank" rel="noreferrer">Open source<span className="sr-only">: {references.get(source.id)?.title} (new tab)</span> <ExternalLink size={13} aria-hidden /></a>}
+          {!source.url && text(source.version_id) && <p className="break-all text-xs text-muted">Retrieved document version <code>{text(source.version_id)}</code></p>}
           {text(source.excerpt) && <details open={Boolean(recordId)} className="text-sm text-muted">
             <summary className="cursor-pointer py-1 text-xs font-medium">Recorded excerpt</summary>
             <p className="mt-1 max-w-prose break-words border-l-2 border-line pl-3 leading-relaxed">{text(source.excerpt)}</p>
@@ -428,7 +482,7 @@ export function ObjectiveEvidence({ study, recordId, path }: {
       <p className="max-w-prose text-xs text-muted">A quote match verifies wording only. Claims and experiment results need separate checks.</p>
       {!claims.length && <p className="text-sm text-muted">No citation checks were recorded{recordId ? " for this source" : ""}.</p>}
       <RecordPage items={claims} label="Citation" key={"claims:" + (recordId ?? "")}>{page => page.map((claim, index) =>
-        <article key={index} className="grid min-w-0 gap-1 border-t border-line py-3">
+        <article key={index} className="grid min-w-0 grid-cols-1 gap-1 border-t border-line py-3 [overflow-wrap:anywhere]">
           <p className={"text-xs font-semibold " + (claim.quote_matched === true ? "text-positive" : "text-warning")}>
             {claim.quote_matched === true ? "Quote matched" : "Quote unverified"}
           </p>
@@ -437,15 +491,26 @@ export function ObjectiveEvidence({ study, recordId, path }: {
             <summary className="cursor-pointer py-1 font-medium">Check quotation</summary>
             <blockquote className="my-1 max-w-prose break-words border-l-2 border-line pl-3 text-sm">{text(claim.quote)}</blockquote>
           </details>}
-          {!recordId && path && sourceTitle.has(claim.evidence_id) && <Link className="w-fit max-w-full break-words text-xs text-brand underline"
+          {!recordId && path && references.has(claim.evidence_id) && <Link className="w-fit max-w-full text-xs text-brand underline [overflow-wrap:anywhere]"
             to={path + "?view=resources&record=" + encodeURIComponent(String(claim.evidence_id))}>
-            {"Inspect source: " + sourceTitle.get(claim.evidence_id)}
+            {"Inspect source: " + references.get(claim.evidence_id)?.title}
           </Link>}
         </article>,
       )}</RecordPage>
     </section>
   </section>;
 }
+function requestedPublicSourceRetrieved(requirement: unknown, study: Record<string, unknown> | null) {
+  // Only current-run public receipts survived backend excerpt hash verification.
+  // Do not infer that another URL on the same host or one of several URLs met the requirement.
+  const urls = [...new Set(text(requirement)?.match(/https:\/\/[^\s<>"()[\]{}]+/g) ?? [])];
+  if (urls.length !== 1) return false;
+  return records(study?.collected_public_sources).some(source =>
+    source.url === urls[0] && Boolean(text(source.excerpt)?.trim()) &&
+    /^[a-f0-9]{64}$/.test(text(source.excerpt_sha256) ?? "") &&
+    Number.isFinite(Date.parse(text(source.retrieved_at) ?? "")));
+}
+
 export function ObjectiveOverview({ run, study }: { run: ResearchRun; study: Record<string, unknown> | null }) {
   const memory = run.investigation.evidence;
   if (memory?.review_kind === "project_memory") return <section className={`${panel} grid gap-3`}>
@@ -482,23 +547,41 @@ export function ObjectiveOverview({ run, study }: { run: ResearchRun; study: Rec
       <h3 className="font-medium">Resource search</h3>
       {matches.map((match, index) => {
         const ids = Array.isArray(match.source_ids) ? match.source_ids : [];
-        const names = references.filter(source => ids.includes(source.id)).map(source => text(source.name));
+        const names = references.filter(source => ids.includes(source.id)).map(source => sourceReference(source).title);
         return <p key={index} className="break-words"><strong>{text(match.resource)}</strong>
           {match.required === true ? " · Required" : " · Optional"} · {match.status === "evaluator_input"
-            ? "Supplied cases available only to the evaluator" : names.length ? names.join(", ") : "No matching passage"}</p>;
+            ? text(match.dataset_version_id)
+                ? "Development dataset " + (text(match.verified_source) ?? "linked") + " · version " + text(match.dataset_version_id)
+                : "Supplied cases available only to the evaluator" : names.length ? names.join(", ")
+                : requestedPublicSourceRetrieved(match.resource, study) ? "Requested source retrieved; supporting passage not verified."
+                  : "No matching passage"}</p>;
       })}
       <p className="text-xs text-muted">{study?.public_lookup === "attempted" ? "Public lookup attempted."
         : study?.public_lookup === "not_needed" ? "Public lookup skipped." : "Public lookup disabled."}
         {" "}Matching passages are leads. They do not verify resource readiness.</p>
     </div>}
-    {references.length > 0 && <p className="text-sm">{references.length} evidence sources recorded.</p>}
+    {references.length > 0 && <p className="text-sm">{references.length} source {references.length === 1 ? "receipt" : "receipts"} recorded.</p>}
     {records(study?.response_retries).map(item => <p key={text(item.operation_id)} className="text-sm text-muted">
       {item.status === "succeeded" ? "A shorter model response recovered an interrupted assignment." : "A shorter response was requested for an interrupted assignment."}
     </p>)}
     {hypotheses.length > 0 && <p className="text-sm">{hypotheses.length} prioritized hypotheses. Open Findings for the proposed tests.</p>}
     {records(study?.public_reference_issues).map((issue, index) => <p key={index} className="break-words text-sm text-muted">
       {text(issue.reason) === "reference_timeout" ? "Request timed out" :
+        text(issue.reason) === "search_blocked_before_dispatch" ? "Search blocked before sending a request" :
+        text(issue.reason) === "search_no_approved_hits" ? "Search returned no results on approved hosts" :
+        text(issue.reason) === "search_no_matches" ? "Search returned no usable results" :
+        text(issue.reason) === "search_policy_denied" ? "Search was blocked by policy; dispatch was not verified" :
+        text(issue.reason) === "reference_http_status" ? (
+          typeof issue.http_status === "number" && Number.isInteger(issue.http_status) &&
+          issue.http_status >= 100 && issue.http_status <= 599
+            ? "Source returned HTTP " + issue.http_status : "Source returned an unsuccessful HTTP response") :
+        text(issue.reason) === "reference_media_unsupported" ? "Unsupported source format" :
+        text(issue.reason) === "reference_encoding_unsupported" ? "Unsupported source encoding" :
+        text(issue.reason) === "reference_pdf_extractor_unavailable" ? "PDF text extraction is unavailable" :
+        text(issue.reason) === "reference_pdf_unreadable" ? "Could not extract readable PDF text" :
+        text(issue.reason) === "reference_transport_unavailable" ? "Could not connect to the source" :
         text(issue.reason) === "no_readable_passage" ? "No readable passage" : "Reference unavailable or outside approved hosts"}
+      {issue.discovery_provider === "brave" && " (found via Brave)"}
       {" · "}{text(issue.url)?.split(/[?#]/)[0]?.replace(/\/\/[^/]*@/, "//")}
     </p>)}
     {workspaces.map(item => <p key={text(item.version_sha256)} className="flex gap-2 text-sm"><FileCode2 className="shrink-0" size={16} aria-hidden /> Generated workspace · {text(item.title)}</p>)}
@@ -555,7 +638,7 @@ export function ExperimentalCode({ study, recordId }: { study: Record<string, un
           </button>;
         })}{removed.map(item => <p key={text(item.path)} className="break-all text-xs text-muted">{text(item.path)} · removed</p>)}</div>
         {file && <>
-          <pre tabIndex={0} aria-label={text(file.path)} className="max-h-80 overflow-auto rounded bg-bg p-3 text-xs">{codePreview(after ?? "", text(file.path) ?? "")}</pre>
+          <pre tabIndex={0} aria-label={text(file.path)} className="max-h-80 overflow-auto rounded bg-bg p-3 text-xs">{codePreview(after ?? "", text(file.path)?.match(/\.([^.]+)$/)?.[1] ?? "")}</pre>
           <p className="break-all text-xs text-muted">SHA-256 {text(file.sha256)}</p>
           {parentFile && before !== after && <details><summary className="cursor-pointer text-sm font-medium">Compare with parent version</summary>
             <pre tabIndex={0} aria-label="Changes from parent" className="max-h-72 overflow-auto rounded bg-bg p-3 text-xs">

@@ -4,9 +4,13 @@ from dataclasses import dataclass
 from hashlib import sha256
 import re
 from typing import Callable
+from urllib.parse import quote, urlsplit
 
 from ..kernel.research_contracts import ReviewedObjective
-from .public_references import collect_public_references, discover_scholarly_abstracts
+from .brave_search import SearchUnavailable
+from .public_references import (
+    _approved_url, collect_public_references, discover_scholarly_abstracts, public_query_allowed,
+)
 
 
 def _instructions(plan):
@@ -23,6 +27,9 @@ def _instructions(plan):
 def public_lookup_restricted(plan, *, adaptive=False):
     """Explicit user restrictions can narrow an approved read, never authorize one."""
     instructions = _instructions(plan)
+    if any(excluded for _, excluded in _user_link_clauses(plan)):
+        # Do not rediscover an explicitly forbidden URL through another query.
+        return True
     if adaptive:
         instructions = [" ".join(item.casefold().split()) for item in instructions]
         if any(re.search(
@@ -30,7 +37,7 @@ def public_lookup_restricted(plan, *, adaptive=False):
             r"(?:use |rely on )?only (?:the )?(?:project|uploaded|local|supplied|provided) "
             r"(?:data(?:sets?)?|files?|documents?|references?|sources?|records?)|"
             r"(?:project|local|supplied|provided|uploaded) (?:data(?:sets?)?|records?) only|"
-            r"(?:no|without|avoid|never|do not|don['’]t) (?:any )?(?:public|external|online) "
+            r"(?:no|without|avoid|never|do not|don['â€™]t) (?:any )?(?:public|external|online) "
             r"(?:datasets?|requests?|searches|websites?|sites?|resources?|pages?|downloads?))\b",
             item,
         ) for item in instructions):
@@ -39,7 +46,7 @@ def public_lookup_restricted(plan, *, adaptive=False):
         r"\b(?:offline only|work offline|stay offline|offline research|local[- ]only|"
         r"(?:project|local|provided|uploaded) (?:sources|documents|references|files) only|"
         r"(?:only use|use only) (?:the )?(?:project|local|provided|uploaded) (?:sources|documents|references|files)|"
-        r"(?:no|without|avoid|never|do not|don['’]t) (?:(?:use|access|search|browse|fetch|read) )?"
+        r"(?:no|without|avoid|never|do not|don['â€™]t) (?:(?:use|access|search|browse|fetch|read) )?"
         r"(?:the )?(?:web|internet|network|(?:online|external|public) (?:access|sources|references|research|"
         r"search|requests|calls|downloads|documents|data|lookups)))\b",
         re.I,
@@ -58,7 +65,7 @@ def _approved_selection(plan, hosts, focus, terms):
     for host in hosts:
         for label in host.split(".")[:-1]:
             if len(label) >= 4 and re.search(
-                r"\b(?:avoid|exclude|without|never|no|do not|don['’]t) (?:use |access |read |visit |search )?"
+                r"\b(?:avoid|exclude|without|never|no|do not|don['â€™]t) (?:use |access |read |visit |search )?"
                 r"(?:https://)?(?:www\.)?" + re.escape(label) + r"\b", project,
             ):
                 excluded.add(host)
@@ -76,22 +83,155 @@ def _approved_selection(plan, hosts, focus, terms):
     return available.intersection(selected) if selected else available, terms
 
 
+def _user_link_clauses(plan):
+    review = plan.get("objective_understanding") or {}
+    fields = [plan.get("objective", ""), *(item["answer"] for item in review.get("clarification_answers", []))]
+    for field in fields:
+        for match in re.finditer(r"""https://[^\s<>"'\x60]+""", field):
+            clause = re.split(r"[.!?;]\s|\n", field[:match.start()])[-1]
+            # A source can be excluded on either side of the literal link.
+            tail = "" if match.group().endswith((".", "!", "?", ";")) else field[match.end():]
+            clause += " " + re.split(r"[.!?;]\s|\n", tail, maxsplit=1)[0]
+            url = match.group().rstrip(".,;:)]}")
+            yield url, bool(re.search(r"\b(?:no|not|without|avoid|exclude|never|don['\u2019]t)\b", clause, re.I))
+
+
+def _literal_public_urls(plan, hosts):
+    """Only original user text can supply literal destinations."""
+    found = {}
+    for url, excluded in _user_link_clauses(plan):
+        if excluded:
+            continue
+        try:
+            _approved_url(url, hosts)
+        except ValueError:
+            continue
+        found.setdefault(url, None)
+    return list(found)[:3]
+
+
+def _source_only_urls(plan):
+    """Recognize explicit source-only instructions tied to a user-supplied link."""
+    review = plan.get("objective_understanding") or {}
+    fields = [plan.get("objective", ""), *(item["answer"] for item in review.get("clarification_answers", []))]
+    exclusive = re.compile(
+        r"^\s*(?:(?:please|then)\s+)?(?:use|using|read|reading|cite|citing|"
+        r"(?:rely|relying)\s+on|(?:base|basing)\s+(?:the|your)\s+(?:answer|analysis|report)\s+on)"
+        r"\s+(?:only|exclusively)\b|^\s*only\s+(?:use|read|cite|rely\s+on)\b", re.I)
+    pinned = {}
+    for field in fields:
+        for clause in re.split(r"[.!?;]\s|\n", field):
+            if not exclusive.search(clause):
+                continue
+            for url, excluded in _user_link_clauses({"objective": clause}):
+                if not excluded:
+                    pinned.setdefault(url, None)
+    return tuple(pinned)[:3]
+
+
+def _direct_public_urls(plan, hosts):
+    pinned = _source_only_urls(plan)
+    if pinned:
+        return list(pinned)
+    explicit = plan.get("external_references", [])
+    literal = _literal_public_urls(plan, hosts)
+    return list(dict.fromkeys([*explicit, *literal]))[:3]
+
+
+def _passage_goals_from_checks(checks):
+    """Use substantive checks as local ranking hints, not coverage claims."""
+    meta = set(
+        "answer cite clear clearly concise compare correct describe determine discuss distinguish explain "
+        "findings format identify include list outline provide report reported response show state summarize "
+        "summary support unsupported accurate accuracy relevant reference references source sources "
+        "citation citations claims claim evidence verify verified use uses only specific specified documentation "
+        "link links url urls exact excerpts excerpt quotation quotations brief separate separately "
+        "with and the for from that this each check checks two any result results identified "
+        "under words beyond".split()
+    )
+    goals = {}
+    for check in checks[:12]:
+        if not isinstance(check, str):
+            continue
+        check = re.sub(r"https?://\S+", "", check[:600])
+        words = re.findall(r"[a-z]{3,}[a-z0-9]*", check.casefold())
+        topical = tuple(dict.fromkeys(word for word in words if word not in meta))
+        if len(topical) >= 2:
+            goals.setdefault(frozenset(topical), " ".join(topical))
+        if len(goals) == 3:
+            break
+    return tuple(goals.values())
+
+
+def _ordered_objective_passage_goals(objective):
+    # Only explicit, separately ordered clauses. Do not infer topics from arbitrary prose.
+    checks = re.split(r"(?:^|[.!?;]\s+|\n)\s*(?:first|second|third)[,:]\s+", objective[:6000], flags=re.I)
+    return _passage_goals_from_checks(checks[1:])
+
 @dataclass(frozen=True)
 class ApprovedReferenceReader:
     """Use missing requirements for local ranking within the existing host and read limits."""
     plan: dict
     hosts: frozenset[str]
     alive: Callable[[], bool]
+    search: Callable[[str], list[str]] | None = None
+    discovery_provider: str | None = None
+
+    def _discovered_urls(self, queries, allowed_hosts):
+        """Search once per unique reviewed term; never copy query text into diagnostics."""
+        if self.search is None or not allowed_hosts:
+            return [], []
+        found, issues = [], []
+        for query in queries[:3]:
+            if not self.alive():
+                raise RuntimeError("The objective lease is no longer active.")
+            try:
+                candidates = self.search(query)
+            except SearchUnavailable as error:
+                issues.append({"url": "[web search]", "reason": str(error)})
+                break
+            except Exception:
+                issues.append({"url": "[web search]", "reason": "search_unavailable"})
+                break
+            if not isinstance(candidates, list):
+                issues.append({"url": "[web search]", "reason": "search_unreadable"})
+                break
+            accepted = False
+            for candidate in candidates[:20]:
+                if not isinstance(candidate, str):
+                    continue
+                try:
+                    parsed = urlsplit(candidate)
+                    if (parsed.scheme == "https" and parsed.hostname in allowed_hosts
+                            and parsed.username is None and parsed.password is None
+                            and parsed.port in (None, 443) and not parsed.query and not parsed.fragment
+                            and "\\" not in candidate and len(candidate) <= 1000
+                            and not any(ord(char) < 32 for char in candidate)):
+                        accepted = True
+                        if candidate not in found:
+                            found.append(candidate)
+                except ValueError:
+                    continue
+                if len(found) >= 3:
+                    return found, issues
+            if not accepted:
+                issues.append({"url": "[web search]", "reason":
+                               "search_no_approved_hits" if candidates else "search_no_matches"})
+        return found, issues
 
     def __call__(self, missing=(), *, adaptive=False):
         if public_lookup_restricted(self.plan, adaptive=adaptive):
             return [], []
-        urls = self.plan.get("external_references", [])
+        urls = _direct_public_urls(self.plan, self.hosts)
         focus = [need for need in missing if need.required] or missing
         terms = " ".join(f"{need.resource} {need.purpose}" for need in focus)
         hosts = self.hosts
         if adaptive:
-            hosts, terms = _approved_selection(self.plan, hosts, focus, terms)
+            permitted = hosts
+            hosts, terms = _approved_selection(self.plan | {"external_references": urls}, hosts, focus, terms)
+            if not urls and any(getattr(need, "kind", None) == "literature" for need in focus):
+                scholarly, _ = _approved_selection(self.plan, permitted, focus, "crossref")
+                hosts = hosts | (scholarly & {"api.crossref.org"})
         elif terms and not any(url.startswith("https://") for url in urls):
             # A named host only narrows the trusted set. Never derive a URL from a need.
             words = set(re.findall(r"[a-z0-9]{4,}", terms.casefold()))
@@ -101,16 +241,59 @@ class ApprovedReferenceReader:
         # Only the approved public reader can search an explicitly enabled
         # index. Send reviewed literature names, not the whole objective,
         # private passages, constraints, or evaluation inputs.
-        literature = [need.resource for need in focus if getattr(need, "kind", None) == "literature"]
-        if literature and "api.crossref.org" in hosts and not urls:
-            evidence, issues = discover_scholarly_abstracts(literature, hosts, alive=self.alive)
-            if evidence:
-                return evidence, issues
-            remaining = hosts - {"api.crossref.org"}
-            pages, failures = collect_public_references(urls, remaining,
-                objective=terms or self.plan["objective"], alive=self.alive)
-            return pages, issues + failures
-        return collect_public_references(urls, hosts, objective=terms or self.plan["objective"], alive=self.alive)
+        reviewed = (self.plan.get("objective_understanding") or {}).get("interpretation", {}).get("needs", ())
+        approved = {(item.get("kind"), item["resource"]) for item in reviewed}
+        issues, literature, web = [], [], []
+        for need in focus if not urls else ():
+            kind = getattr(need, "kind", None)
+            if kind not in ("literature", "public_reference"):
+                continue
+            if ((kind, need.resource) not in approved
+                    or not public_query_allowed(need.resource)):
+                issues.append({"url": "[public search]", "reason": "search_blocked_before_dispatch"})
+                continue
+            if kind == "literature" and "api.crossref.org" in hosts:
+                literature.append(need.resource)
+            else:
+                web.append(need.resource)
+        if issues and not (web or literature):
+            return [], issues
+        remaining = hosts - {"api.crossref.org"} if literature else hosts
+        queries = list(dict.fromkeys(web + literature))
+        discovered, failures = self._discovered_urls(queries, remaining)
+        issues.extend(failures)
+        abstracts, reserved = [], 0
+        if literature:
+            queries = list(dict.fromkeys(literature))[:2 if remaining and (web or discovered) else 3]
+            reserved = len(queries)
+            abstracts, failures = discover_scholarly_abstracts(queries, hosts, alive=self.alive)
+            issues.extend(failures)
+            if not remaining or reserved == 3 or (abstracts and not web and not discovered):
+                return abstracts, issues
+        page_terms = " ".join(f"{need.resource} {need.purpose}" for need in focus
+                              if getattr(need, "kind", None) != "literature")
+        passage_goals = tuple(dict.fromkeys(need.resource for need in focus))
+        source_only = bool(_source_only_urls(self.plan))
+        if source_only and len(passage_goals) == 1:
+            review = (self.plan.get("objective_understanding") or {}).get("interpretation", {})
+            explicit_goals = _ordered_objective_passage_goals(self.plan["objective"])
+            if len(explicit_goals) < 2:
+                explicit_goals = _passage_goals_from_checks(review.get("success_criteria", ()))
+            if len(explicit_goals) > 1:
+                passage_goals = explicit_goals
+        options = {"passage_goals": passage_goals} if len(passage_goals) > 1 else {}
+        if source_only:
+            options["follow_links"] = False
+        pages, failures = collect_public_references(
+            [*urls, *discovered], remaining, objective=page_terms or terms or self.plan["objective"],
+            alive=self.alive, read_limit=3 - reserved, **options)
+        if self.discovery_provider:
+            leads = set(discovered)
+            pages = [(page | {"discovery_provider": self.discovery_provider}) if page.get("url") in leads else page
+                     for page in pages]
+            failures = [(failure | {"discovery_provider": self.discovery_provider}) if failure.get("url") in leads else failure
+                        for failure in failures]
+        return (abstracts[:reserved] + pages + abstracts[reserved:])[:3], issues + failures
 
 
 def _terms(text):
@@ -128,12 +311,41 @@ def accepts_excerpt(need):
     return getattr(need, "kind", None) in (None, "literature", "public_reference", "project_knowledge")
 
 
-def _score(need, source, *, adaptive=False, objective=""):
+def _literature_provenance(source):
+    # Only trusted readers populate these metadata. A text match or uploaded
+    # document version alone is not scholarly provenance.
+    url = source.get("url")
+    if not isinstance(url, str) or not source.get("retrieved_at"):
+        return False
+    try:
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                or parsed.password is not None or parsed.port not in (None, 443)
+                or parsed.query or parsed.fragment):
+            return False
+    except ValueError:
+        return False
+    if source.get("source_kind") == "publisher_deposited_abstract":
+        doi = source.get("doi")
+        return (parsed.hostname == "api.crossref.org" and isinstance(doi, str)
+                and bool(re.fullmatch(r"10\.[0-9]{4,9}/[^\s?#<>\\]+", doi))
+                and parsed.path == "/works/" + quote(doi, safe="/"))
+    if source.get("source_kind") == "pdf_extracted_passage":
+        digest = source.get("document_sha256")
+        page, total = source.get("page_number"), source.get("extracted_pages")
+        return (isinstance(digest, str) and bool(re.fullmatch(r"[0-9a-f]{64}", digest))
+                and type(page) is int and type(total) is int and 1 <= page <= total)
+    return False
+
+
+def _score(need, source, *, adaptive=False, objective="", lead=False):
     kind = getattr(need, "kind", None)
     if not accepts_excerpt(need) or (kind == "project_knowledge" and not source.get("version_id")):
         return 0
     url = source.get("url")
     if kind == "public_reference" and not (source.get("retrieved_at") and isinstance(url, str) and url.startswith("https://")):
+        return 0
+    if kind == "literature" and not lead and not _literature_provenance(source):
         return 0
     words = _terms(source["excerpt"])
     specific = _terms(need.resource)
@@ -171,11 +383,12 @@ def acquire_evidence(plan, gather, collect_public, alive, *, adaptive=False, bou
             sources, issues = collect_public() if collect_public else ([], [])
         return {"public_sources": sources, "unresolved_references": issues}
 
+    pinned = _source_only_urls(plan)
     project = {}
     for index, need in sorted(enumerate(needs), key=lambda pair: not pair[1].required):
         if not alive():
             raise RuntimeError("The objective lease is no longer active.")
-        if (index in bound or not accepts_excerpt(need) or need.kind == "public_reference"
+        if (pinned or index in bound or not accepts_excerpt(need) or need.kind == "public_reference"
                 or any(_score(need, item, **scoring) for item in project.values())):
             continue
         # Search text never becomes a network destination, repository or command.
@@ -183,6 +396,9 @@ def acquire_evidence(plan, gather, collect_public, alive, *, adaptive=False, bou
         hits = gather(f"need-{index}", query)
         ranked = [(_score(need, hit, **scoring), hit) for hit in hits if hit.get("version_id") and _valid(hit)]
         ranked = [item for item in ranked if item[0]]
+        if not ranked and need.kind == "literature":
+            ranked = [(score, hit) for hit in hits if hit.get("version_id") and _valid(hit)
+                      and (score := _score(need, hit, lead=True, **scoring))]
         if ranked:
             score, best = max(ranked, key=lambda pair: pair[0])
             if score:
@@ -194,7 +410,9 @@ def acquire_evidence(plan, gather, collect_public, alive, *, adaptive=False, bou
                if index not in bound and accepts_excerpt(need) and getattr(need, "kind", None) != "project_knowledge"
                and not any(_score(need, item, **scoring) for item in project.values())]
     public, issues = [], []
-    requested = {url for url in plan.get("external_references", []) if url.startswith("https://")}
+    requested = set(pinned) if pinned else {url for url in plan.get("external_references", []) if url.startswith("https://")}
+    if isinstance(collect_public, ApprovedReferenceReader):
+        requested.update(_direct_public_urls(plan, collect_public.hosts))
     read = bool(collect_public and (missing or requested))
     if read:
         if not alive():
@@ -205,7 +423,7 @@ def acquire_evidence(plan, gather, collect_public, alive, *, adaptive=False, bou
             raise RuntimeError("The objective lease is no longer active.")
         public = [source for source in public if _valid(source) and source.get("retrieved_at")
                   and source.get("url", "").startswith("https://")
-                  and (source["url"] in requested or any(_score(need, source, **scoring) for need in missing))]
+                  and (source["url"] in requested or any(_score(need, source, lead=True, **scoring) for need in missing))]
 
     return {"project_sources": list(project.values()), "public_sources": public,
             "unresolved_references": issues, "resource_matches": match_resources(needs, [*project.values(), *public], **scoring),

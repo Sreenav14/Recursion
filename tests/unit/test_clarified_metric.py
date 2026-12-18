@@ -83,3 +83,14 @@ class ClarifiedMetricTests(TestCase):
                     self.assertEqual(result.proposal.metric, "rmse")
                 else:
                     self.assertIsNone(result)
+
+    def test_unrelated_constraints_do_not_exclude_named_metric(self):
+        objective = "Predict numeric values and compare independent MAE."
+        confirmed = [answer("Preserve development cases and MAE; do not tune baseline or threshold."),
+                     answer("Minimize development MAE; a tie does not qualify. Do not access holdout.")]
+        self.assertEqual(infer_development_metric(objective, clarification_answers=confirmed).metric, "mae")
+        for rejection in ("Do not use MAE.", "Avoid measuring mean absolute error.",
+                          "MAE must not be used.", "No MAE.", "Use RMSE instead."):
+            with self.subTest(rejection=rejection):
+                self.assertIsNone(infer_development_metric(objective,
+                                   clarification_answers=[*confirmed, answer(rejection)]))

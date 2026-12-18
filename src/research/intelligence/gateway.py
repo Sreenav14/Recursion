@@ -55,6 +55,7 @@ from .usage import UsageLedger, UsageRecord, estimate_tokens
 
 PLAN_MAX_OUTPUT_TOKENS = 2400  # mirrors langchain.PLAN_MAX_TOKENS (the plan adapter's cap)
 STRUCTURED_SPECIALIST_MAX_OUTPUT_TOKENS = 4200
+WORKSPACE_OUTPUT_CEILING = 8192
 SPEND_MODES = ("free_only", "free_preferred", "performance")
 CHARGE_CLASSES = ("verified_zero", "metered")
 OUTPUT_SCHEMA_DIGESTS = {
@@ -337,6 +338,11 @@ class GatewayRequest:
                 valid_allowance = type(self.max_output_tokens) is int and self.max_output_tokens >= 1
             else:
                 maximum = STRUCTURED_SPECIALIST_MAX_OUTPUT_TOKENS if self.kind == "specialist" else PLAN_MAX_OUTPUT_TOKENS
+                if type(self.max_output_tokens) is int and self.max_output_tokens > maximum:
+                    from ..orchestration.objective_research import ApprovedPythonWorkspacePlan, ApprovedSelectedScalarWorkspacePlan, WorkspaceSpecialistResult
+                    if ((self.kind == "plan" and self.structured_contract in (ApprovedPythonWorkspacePlan, ApprovedSelectedScalarWorkspacePlan))
+                            or (self.kind == "specialist" and self.structured_contract is WorkspaceSpecialistResult)):
+                        maximum = WORKSPACE_OUTPUT_CEILING
                 valid_allowance = type(self.max_output_tokens) is int and 1 <= self.max_output_tokens <= maximum
             if (self.kind not in ("plan", "specialist") or not self.structured_input or not self.structured_contract
                     or len(self.structured_input) > 18000 or self.task is not None or self.baseline is not None

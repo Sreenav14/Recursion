@@ -6,7 +6,7 @@ import { useSession } from "../../api/session";
 import { Button } from "../../components/ui/Button";
 import { Dialog } from "../../components/ui/Dialog";
 import { Field, Textarea } from "../../components/ui/Input";
-import { ProblemNotice } from "../../components/ui/Notice";
+import { Notice, ProblemNotice } from "../../components/ui/Notice";
 import { useIdempotentAction } from "../../lib/idempotency";
 import { ApiError } from "../../lib/problem";
 import type { ObjectiveClarificationAnswer, ObjectiveInterpretation, ObjectiveInterpretationInput } from "../../lib/research";
@@ -52,7 +52,7 @@ export function ResourceNeeds({ needs }: Pick<ObjectiveInterpretation, "needs">)
   </section>;
 }
 
-export function ObjectivePreview({ scope, input, available, checking, metered, maxOutputTokens, answerLimit = 600, disabled, onReviewed, onUnavailable }: {
+export function ObjectivePreview({ scope, input, available, checking, metered, maxOutputTokens, acceptsTokenCap, answerLimit = 600, disabled, onReviewed, onUnavailable }: {
   scope: ProjectScope;
   input: ObjectiveInterpretationInput;
   available: boolean;
@@ -60,6 +60,7 @@ export function ObjectivePreview({ scope, input, available, checking, metered, m
   answerLimit?: number;
   metered: boolean;
   maxOutputTokens?: number | null;
+  acceptsTokenCap?: boolean;
   disabled: boolean;
   onUnavailable?: (key: string) => void;
   onReviewed: (key: string, value: ObjectiveInterpretation, answers: ObjectiveClarificationAnswer[]) => void;
@@ -77,9 +78,10 @@ export function ObjectivePreview({ scope, input, available, checking, metered, m
     mutationKey: ["objective-preview", scope.workspaceId, scope.projectId],
     networkMode: "always",
     retry: false,
-    mutationFn: ({ body, paid }: { key: string; body: ObjectiveInterpretationInput; paid?: true }) => idempotency.run(
-      `objective-interpretation:${scope.workspaceId}:${scope.projectId}:${attempt}:${JSON.stringify(body)}`,
-      key => paid ? client.interpretObjective(scope, body, key, true) : client.interpretObjective(scope, body, key),
+    mutationFn: ({ body, paid, cap }: { key: string; body: ObjectiveInterpretationInput; paid?: true; cap?: number }) => idempotency.run(
+      `objective-interpretation:${scope.workspaceId}:${scope.projectId}:${attempt}:${paid ? "metered" : "preview"}:${cap ?? "default"}:${JSON.stringify(body)}`,
+      key => paid && cap != null ? client.interpretObjective(scope, body, key, true, cap)
+        : paid ? client.interpretObjective(scope, body, key, true) : client.interpretObjective(scope, body, key),
     ),
     onError: (error, { key }) => {
       if (error instanceof ApiError && error.status >= 400) {
@@ -99,7 +101,9 @@ export function ObjectivePreview({ scope, input, available, checking, metered, m
     target?.focus({ preventScroll: true });
     target?.scrollIntoView?.({ block: "start" });
   }, [preview]);
-  const protectPreview = mutation.isPending || Boolean(preview);
+  const truncated = mutation.variables?.key === draftKey && mutation.error instanceof ApiError &&
+    mutation.error.code === "OBJECTIVE_PREVIEW_OUTPUT_TRUNCATED" ? mutation.error.problem : null;
+  const protectPreview = mutation.isPending || Boolean(preview) || Boolean(mutation.error);
   useEffect(() => {
     if (!protectPreview) return;
     const warn = (event: BeforeUnloadEvent) => {
@@ -110,8 +114,12 @@ export function ObjectivePreview({ scope, input, available, checking, metered, m
     return () => window.removeEventListener("beforeunload", warn);
   }, [protectPreview]);
   const questions = preview?.clarifying_questions ?? [];
-  const allowanceText = maxOutputTokens != null
-    ? `The response is capped at ${maxOutputTokens.toLocaleString("en-US")} output tokens.`
+  const [limit, setLimit] = useState<string>();
+  const adjustable = metered && acceptsTokenCap && maxOutputTokens != null;
+  const cap = adjustable ? Number(limit ?? Math.min(8192, maxOutputTokens)) : maxOutputTokens;
+  const validCap = !adjustable || (Number.isSafeInteger(cap) && cap! > 0 && cap! <= maxOutputTokens);
+  const allowanceText = !validCap ? "Choose a whole number within the allowed range." : cap != null
+    ? `The response is capped at ${cap.toLocaleString("en-US")} output tokens.`
     : "No preview output token cap is set.";
   const canSend = available && !!input.objective && !disabled && !mutation.isPending;
   const overAnswerLimit = priorAnswers.length + questions.length > 6;
@@ -132,8 +140,8 @@ export function ObjectivePreview({ scope, input, available, checking, metered, m
     {mutation.isPending && <PreviewProgress />}
     {!mutation.isPending && <>
     {!preview && <Button type="button" variant={available ? "primary" : "default"} className="w-fit" disabled={!canSend}
-      onClick={() => requestInterpretation(input)}><Sparkles size={16} aria-hidden />Interpret objective</Button>}
-    {!preview && <p className="text-sm text-muted">{available
+      onClick={() => requestInterpretation(input)}><Sparkles size={16} aria-hidden />{truncated ? "Retry interpretation" : "Interpret objective"}</Button>}
+    {!preview && !truncated && <p className="text-sm text-muted">{available
       ? metered ? "The configured planner is metered. You can approve one interpretation before sending the objective."
         : "Sends this draft, your answers, supplied references, and scoped attachment metadata to the no-cost planner. It does not send attachment contents or start research."
       : checking ? "Checking planner availability."
@@ -143,17 +151,41 @@ export function ObjectivePreview({ scope, input, available, checking, metered, m
     {paidRequest && <Dialog open title="Authorize one metered interpretation" onClose={() => setPaidRequest(undefined)}
       footer={<>
         <Button onClick={() => setPaidRequest(undefined)}>Cancel</Button>
-        <Button variant="primary" disabled={!canSend} onClick={() => {
-          if (!canSend) return;
+        <Button variant="primary" disabled={!canSend || !validCap} onClick={() => {
+          if (!canSend || !validCap) return;
           setPaidRequest(undefined);
-          mutation.mutate({ key: draftKey, body: paidRequest, paid: true });
+          mutation.mutate({ key: draftKey, body: paidRequest, paid: true, cap: acceptsTokenCap ? cap ?? undefined : undefined });
         }}>Authorize and interpret</Button>
       </>}>
+      {adjustable && <label className="mb-3 block text-sm">Preview output tokens
+        <input className="ml-2 rounded border bg-transparent p-2" type="number" min={1} max={maxOutputTokens}
+          value={limit ?? Math.min(8192, maxOutputTokens)} aria-invalid={!validCap}
+          onChange={event => setLimit(event.target.value)} />
+        <span className="mt-1 block text-muted">Up to {maxOutputTokens.toLocaleString("en-US")}. A larger response can cost more and take longer.</span>
+      </label>}
       <p className="mb-3 text-sm">The configured provider can charge for this single request. The price is unavailable. {allowanceText}</p>
-      <p className="mb-3 text-sm">This sends the objective, constraints, references, answers, and selected method and experiment preferences for interpretation.</p>
+      <p className="mb-3 text-sm">This sends the objective, constraints, references, selected attachment metadata, answers, and selected method and experiment preferences for interpretation.</p>
       <p className="whitespace-pre-wrap break-words text-sm">{paidRequest.objective}</p>
     </Dialog>}
-    {mutation.variables?.key === draftKey && mutation.error && <ProblemNotice error={mutation.error} />}
+    {truncated ? <Notice tone="warning">
+      <p className="font-medium">The planner’s response was cut short</p>
+      <p>Interpretation stopped before dataset preparation. Your draft is still here.
+        {maxOutputTokens != null && ` The current preview has a ${(mutation.variables?.cap ?? maxOutputTokens).toLocaleString("en-US")}-token response limit.`}
+        {adjustable && (mutation.variables?.cap ?? maxOutputTokens) < maxOutputTokens && " Increase Preview output tokens when you authorize the retry."}</p>
+      <p className="mt-2">{preview ? "Review your answers below and select Update interpretation." :
+        "Try focusing on one outcome and its success criteria, or retry the current draft."}
+        {metered && " Another request needs your approval and may incur a charge."}</p>
+      {!preview && onUnavailable && <button type="button" className="mt-2 underline" onClick={() => {
+        const save = document.getElementById("save-research-objective");
+        save?.focus({ preventScroll: true });
+        save?.scrollIntoView?.({ block: "center" });
+      }}>Go to “Save objective as pending”</button>}
+      <details className="mt-2 text-xs text-muted">
+        <summary>Request details</summary>
+        <p>{truncated.detail}</p>
+        <p className="break-all font-mono">{truncated.code} · {truncated.request_id}</p>
+      </details>
+    </Notice> : mutation.variables?.key === draftKey && mutation.error && <ProblemNotice error={mutation.error} />}
     {preview && <section aria-label="Objective interpretation" className="grid gap-3 border border-line p-4">
       <h2 className="font-semibold">Objective interpretation</h2>
       <p className="text-lg font-medium">{preview.intent}</p>

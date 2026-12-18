@@ -41,6 +41,18 @@ def preview_problem(error, request_id):
         from ..intelligence.rejected_output_replay import diagnostics
         from ..kernel.research_contracts import ObjectiveInterpretation
         fields = diagnostics(cause or error, ObjectiveInterpretation)
+        if any(row["field"] == "needs" for row in fields):
+            detail = "The planner returned an incomplete or invalid research input list. Your objective was received."
+            from pydantic import ValidationError
+            from ..kernel.research_contracts import InvestigationNeed
+            failure = (cause or error).__cause__
+            if isinstance(failure, ValidationError):
+                missing = sorted({loc[2] for item in failure.errors(include_input=False, include_context=False)
+                                  if item["type"] == "missing" and len(loc := item["loc"]) == 3
+                                  and loc[0] == "needs" and loc[2] in InvestigationNeed.model_fields})
+                if missing:
+                    detail += " Missing fields include " + ", ".join(missing) + "."
+                    logging.warning("Objective preview request=%s missing need fields=%s", request_id, missing)
     logging.warning("Objective preview request=%s code=%s gateway=%s cause=%s fields=%s", request_id, code,
                     type(error).__name__, type(cause).__name__, fields)
     return Problem(status, "OBJECTIVE_PREVIEW_" + code, "Preview unavailable",

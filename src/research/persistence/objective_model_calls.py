@@ -33,6 +33,29 @@ def _approved_specialist_identity(plan_id, operation, assignment, *, max_iterati
     return assignment_id
 
 
+def _validate_aggregate_request_budget(limits, payload, *, local, metered, registered_revision,
+                                       count, tokens, estimated_tokens):
+    automatic = (payload.get("automatic_restricted_execution") is True
+                 and payload.get("python_evaluation_draft") is True)
+    runtime_sha = payload.get("model_runtime_sha256")
+    investigation = (
+        isinstance(runtime_sha, str) and bool(runtime_sha)
+        and payload.get("local_investigation_metered_pin") == fingerprint({
+            "type": "python-plan-metered-consent-v1", "runtime_sha256": runtime_sha
+        }) and payload.get("automatic_restricted_execution") is not True
+        and payload.get("python_evaluation_draft") is not True
+    )
+    if limits.local_aggregate_opt_out and not (
+        local and metered and (automatic or investigation) and limits.max_calls is not None
+        and limits.specialist_budget is None and not registered_revision
+    ):
+        raise PolicyDeniedError("This model operation has no exact local opt-out authorization.")
+    if (not limits.disable_aggregate_call_cap and limits.max_calls is not None and count >= limits.max_calls) or (
+        not limits.disable_aggregate_token_cap and tokens + estimated_tokens > limits.max_tokens
+    ):
+        raise ObjectiveModelBudgetExceeded("The objective model request or token budget is exhausted.")
+
+
 class ObjectiveModelCalls:
     def __init__(self, jobs, scope, plan_id, job, owner, runtime, *, metered_enabled=False,
                  registered_revision=False, object_revision=False):
@@ -75,6 +98,9 @@ class ObjectiveModelCalls:
             raise RouteIneligibleError("This lease has no active objective model authorization.")
         if binding[1] == "paused":
             raise ObjectiveModelPaused()
+        if ("local_investigation_metered_pin" in binding[0]
+                and binding[0].get("model_runtime_sha256") != fingerprint(self.runtime.config.model_dump(mode="json"))):
+            raise RouteIneligibleError("This model runtime does not match the local investigation approval.")
         return binding
 
     def _persist_grant(self, cursor, record):
@@ -273,7 +299,7 @@ class ObjectiveModelCalls:
 
     def invoke(self, route_id, operation, request):
         from ..orchestration.object_research_revision import (
-            OBJECT_REVISION_JOB_TYPE, OBJECT_REVISION_OPERATION_PREFIX, OBJECT_REVISION_OUTPUT_TOKENS,
+            OBJECT_REVISION_JOB_TYPE, OBJECT_REVISION_OPERATION_PREFIX,
             ObjectRevisionResponse, verify_object_revision_request,
         )
 
@@ -285,8 +311,7 @@ class ObjectiveModelCalls:
             if (not self.object_revision or not object_job or not object_operation
                     or type(request) is not GatewayRequest or request.kind != "plan"
                     or route_id != self.runtime.plan_route_id or request.research_assignment is not None
-                    or request.structured_contract is not ObjectRevisionResponse
-                    or request.output_allowance != OBJECT_REVISION_OUTPUT_TOKENS):
+                    or request.structured_contract is not ObjectRevisionResponse):
                 raise PolicyDeniedError("The object revision lease permits only its pinned bounded model operation.")
             try:
                 verify_object_revision_request(request)
@@ -398,8 +423,10 @@ class ObjectiveModelCalls:
                     FROM ar.objective_model_calls WHERE (workspace_id, project_id, plan_id) = (%s, %s, %s)
                 """, self.key)
                 count, tokens, spent = cursor.fetchone()
-                if (limits.max_calls is not None and count >= limits.max_calls) or tokens + estimated_tokens > limits.max_tokens:
-                    raise ObjectiveModelBudgetExceeded("The objective model request or token budget is exhausted.")
+                _validate_aggregate_request_budget(
+                    limits, binding[0], local=local, metered=metered,
+                    registered_revision=self.registered_revision, count=count, tokens=tokens,
+                    estimated_tokens=estimated_tokens)
                 reserved_micros = 0
                 if local:
                     rate = None

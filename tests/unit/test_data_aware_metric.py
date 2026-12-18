@@ -8,6 +8,12 @@ from research.persistence.python_evaluation_packages import (
 
 
 class DataAwareMetricTests(unittest.TestCase):
+    def test_plain_prediction_needs_verified_scalar_and_no_competing_loss(self):
+        objective = "Develop a CPU model for predicting material strength."
+        self.assertIsNone(infer_development_metric(objective))
+        self.assertEqual(infer_development_metric(objective, verified_scalar=True).metric, "mae")
+        self.assertIsNone(infer_development_metric(objective + " Optimize MAPE.", verified_scalar=True))
+
     objective = "Forecast demand from historical observations. Compare MAE and RMSE."
 
     def test_scalar_data_resolves_two_compatible_losses(self):

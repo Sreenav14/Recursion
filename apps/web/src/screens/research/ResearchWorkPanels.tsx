@@ -1,12 +1,11 @@
 import { useState, type ReactNode } from "react";
 import { ArrowRight, Bot, Box, ClipboardCheck, Code2, FileText, FlaskConical, Workflow } from "lucide-react";
-import { AgentFace } from "../../components/ui/AgentFace";
 import type { ResearchExperimentIteration, ResearchRun } from "../../lib/research";
 import { Link } from "../../lib/router";
 import "./research.css";
 import { ResearchDocument } from "./ResearchDocument";
 import {
-  ExperimentalCode, hasIndependentExperimentResult, ObjectiveAgents, objectiveAgents, objectiveSources, record, records, text,
+  ExperimentalCode, independentlyMeasured, independentlyScoredVersions, ObjectiveAgents, objectiveAgents, objectiveSources, record, records, text,
 } from "./ObjectiveRunViews";
 import { studyApproaches } from "./ResearchExperimentStudio";
 
@@ -76,10 +75,11 @@ function AgentContributions({ agents, workspaces, path, interrupted }: {
           .map(item => item.version_sha256).filter(hash)).size;
         const accepted = submitted.has(status);
         const question = text(agent.question);
+        const resources = textsFromReceipt(agent.assigned_resources);
         const state = accepted ? "Findings returned" : attention.has(status) ? "No accepted result"
           : active.has(status) ? interrupted ? "Last recorded: assignment open" : "Assignment open" : "State not recorded";
         return <li key={id} className="flex min-w-0 items-start gap-3 rounded-xl bg-bg p-3">
-          <span aria-hidden className="shrink-0"><AgentFace index={index} size={42} /></span>
+          <span aria-hidden className="assignment-number">{String(index + 1).padStart(2, "0")}</span>
           <div className="min-w-0 break-words">
             {path && id ? <Link className="inline-flex min-h-6 items-center text-sm font-semibold text-brand hover:underline"
               to={recordHref(path, "agents", id)}>{role}<span className="sr-only"> · {id}</span></Link>
@@ -89,8 +89,10 @@ function AgentContributions({ agents, workspaces, path, interrupted }: {
               {sources > 0 && <p>{sources} evidence {sources === 1 ? "reference" : "references"}</p>}
               {retained > 0 && <p>{retained} retained {retained === 1 ? "version" : "versions"}</p>}
             </div>}
-            {Array.isArray(agent.assigned_resources) && agent.assigned_resources.length > 0 &&
-              <p className="mt-1 text-xs text-muted">Research focus · {agent.assigned_resources.map(text).filter(Boolean).join(" · ")}</p>}
+            {resources.length > 0 && <details className="work-detail text-sm">
+              <summary>Research focus · {resources.length} {resources.length === 1 ? "input" : "inputs"}</summary>
+              <ul className="list-disc space-y-1 pl-5">{resources.map((resource, i) => <li key={i}>{resource}</li>)}</ul>
+            </details>}
             {question && <AssignmentQuestion question={question} />}
           </div>
         </li>;
@@ -111,8 +113,9 @@ export function ResearchAgentActivity({ study, run, recordId, path }: WorkPanelP
   const stopped = run?.control_state === "cancelled";
   const paused = run?.control_state === "paused";
   const running = !stopped && !paused && (run?.investigation.status === "running" || run?.investigation.status === "reconciling");
-  const problem = run?.investigation.status === "failed" || planner?.status === "rejected" || planner?.status === "unsettled";
   const investigationPublished = run?.investigation.status === "succeeded" && study?.review_kind === "live_objective_study";
+  const planningIssue = planner?.status === "rejected" || planner?.status === "unsettled";
+  const problem = run?.investigation.status === "failed" || (planningIssue && !investigationPublished);
   const firstIssue = agents.find(agent => attention.has(text(agent.status) ?? ""));
   const issueId = text(firstIssue?.id);
   const stages: Stage[] = [
@@ -143,16 +146,14 @@ export function ResearchAgentActivity({ study, run, recordId, path }: WorkPanelP
             ? <NextStep message="Review the proposed approaches and their supporting evidence."
               to={path + "?view=findings"} label="Open findings" />
             : null)}
+      {investigationPublished && planningIssue && <details className="work-detail text-sm">
+        <summary>Planning record</summary>
+        <p>One planning step was {planner.status}. The investigation still returned findings.</p>
+      </details>}
       <AgentContributions agents={agents} workspaces={records(study?.experimental_workspaces)} path={path} interrupted={paused || stopped} />
     </section>
     <ObjectiveAgents key={recordId ?? "agents"} study={study} run={run} recordId={recordId} path={path} />
   </div>;
-}
-
-function independentlyMeasured(iteration: ResearchExperimentIteration) {
-  return iteration.status === "completed" && hasIndependentExperimentResult({
-    status: iteration.status, result: iteration.result, numeric_result: iteration.numeric_result,
-  });
 }
 
 function SharedFindings({ study }: Pick<WorkPanelProps, "study">) {
@@ -224,7 +225,7 @@ function EvidenceReview({ study, path }: Pick<WorkPanelProps, "study" | "path">)
   return <section aria-label="Evidence to review" className="work-review grid min-w-0 gap-2 text-sm">
     <h3 className="studio-kicker">Evidence to review</h3>
     {missing.size > 0 && <>
-      <p>Supply a matching passage for each required resource or revise the scope.</p>
+      <p>These required resources have no linked source passage. Check the evidence before relying on related claims.</p>
       <ul className="list-disc break-words pl-5">
         {[...missing].map(resource => <li key={resource}>{resource}</li>)}
       </ul>
@@ -239,18 +240,6 @@ function EvidenceReview({ study, path }: Pick<WorkPanelProps, "study" | "path">)
   </section>;
 }
 
-function independentlyScoredVersions(run?: ResearchRun | null) {
-  const execution = run?.restricted_execution;
-  const measured = new Set<string>();
-  for (const iteration of run?.experiment_history?.iterations ?? []) {
-    if (hash(iteration.candidate_version_sha256) && independentlyMeasured(iteration))
-      measured.add(iteration.candidate_version_sha256);
-  }
-  if (hash(execution?.workspace_version_sha256) && hasIndependentExperimentResult(execution))
-    measured.add(execution.workspace_version_sha256);
-  return measured;
-}
-
 export function ExperimentActivitySummary({ study, run }: WorkPanelProps) {
   const proposals = studyApproaches(study).length;
   const attempts = run?.sandbox_attempts ?? [];
@@ -263,7 +252,7 @@ export function ExperimentActivitySummary({ study, run }: WorkPanelProps) {
       { title: "Proposed approaches", icon: FileText, state: String(proposals),
         detail: "Ideas and their suggested tests." },
       { title: "Sandbox fixture attempts", icon: Box, state: String(attempts.length),
-        detail: `${receipts} with an execution receipt.` },
+        detail: `${receipts} with an execution receipt. Fixture checks are separate from generated-code experiments.` },
       { title: "Independently scored candidate versions", icon: FlaskConical, state: String(measured),
         detail: "Verified comparisons with a baseline.", tone: measured ? "ready" : "quiet" },
     ]} />
@@ -284,13 +273,16 @@ export function ResearchSynthesis({ study }: Pick<WorkPanelProps, "study">) {
     return check ? [check] : [];
   });
 
-  return <section className="studio-panel studio-content grid min-w-0 gap-3" aria-label="Research answer">
-    <h2 className="studio-heading">Research answer</h2>
+  return <section className="studio-panel studio-content study-answer grid min-w-0 gap-3" aria-label="Research answer">
+    <div className="flex flex-wrap items-baseline justify-between gap-2">
+      <h2 className="studio-heading">Research answer</h2>
+      <p className="text-xs text-muted">Model self-check, not an independent verdict</p>
+    </div>
     <ResearchDocument content={answer} />
-    {reasoning.length > 0 && <div className="grid gap-1">
-      <h3 className="font-semibold">Reasoning</h3>
+    {reasoning.length > 0 && <details className="study-disclosure border-t border-line pt-2 text-sm">
+      <summary>Supporting argument</summary>
       <ul className="ml-4 grid list-disc gap-1 break-words text-sm">{reasoning.map((item, index) => <li key={index}>{item}</li>)}</ul>
-    </div>}
+    </details>}
     {limitations.length > 0 && <div className="grid gap-1">
       <h3 className="font-semibold">Limitations</h3>
       <ul className="ml-4 grid list-disc gap-1 break-words text-sm text-muted">{limitations.map((item, index) => <li key={index}>{item}</li>)}</ul>
@@ -319,8 +311,9 @@ function textsFromReceipt(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.trim() !== "") : [];
 }
 
-export function ResearchOutputs({ study, run, recordId, path, children, reportAvailable = false }: WorkPanelProps & {
+export function ResearchOutputs({ study, run, recordId, path, children, reportAvailable = false, researchOnly = false }: WorkPanelProps & {
   reportAvailable?: boolean;
+  researchOnly?: boolean;
   children?: ReactNode;
 }) {
   const retained = new Map<string, string>();
@@ -333,6 +326,8 @@ export function ResearchOutputs({ study, run, recordId, path, children, reportAv
   const rounds = run?.experiment_history?.iterations ?? [];
   const latest = rounds.reduce<ResearchExperimentIteration | undefined>((max, item) =>
     !max || item.iteration > max.iteration ? item : max, undefined);
+  const reportScoreCount = new Set(rounds.filter(round =>
+    hash(round.candidate_version_sha256) && independentlyMeasured(round)).map(round => round.candidate_version_sha256)).size;
   const currentStatus = latest?.status ?? execution?.status;
   const evaluating = currentStatus === "scoring";
   const unfinished = evaluating || currentStatus === "running" || currentStatus === "queued" || currentStatus === "reconciling";
@@ -353,13 +348,14 @@ export function ResearchOutputs({ study, run, recordId, path, children, reportAv
         : "",
       tone: inProgress ? "active" : measured.size ? "ready" : unverified ? "attention" : "quiet" },
     { title: "Report", icon: ClipboardCheck,
-      state: reportAvailable ? "Investigation report ready" : "No investigation report ready",
+      state: !reportAvailable ? "No research report ready" : reportScoreCount ? "Research report includes verified scores" : "Investigation report ready",
+      detail: reportAvailable && reportScoreCount ? `${reportScoreCount} scored candidate ${reportScoreCount === 1 ? "version" : "versions"} included.` : undefined,
       tone: reportAvailable ? "ready" : "quiet" },
   ];
   return <div className="grid min-w-0 gap-3">
     <section className="studio-panel studio-content work-summary" aria-label="Output evidence summary">
       <h2 className="studio-heading">Outputs and verification</h2>
-      <WorkLedger stages={outputStages} label="Output verification stages" />
+      <WorkLedger stages={researchOnly ? outputStages.slice(-1) : outputStages} label="Output verification stages" />
       <EvidenceReview study={study} path={path} />
       {path && (interrupted || unverified
         ? <NextStep message={interrupted ? "Check the run status before interpreting this round." :
@@ -402,6 +398,6 @@ export function ResearchOutputs({ study, run, recordId, path, children, reportAv
       </section>}
     </section>
     {children}
-    <ExperimentalCode key={recordId ?? "versions"} study={study} recordId={recordId} />
+    {(!researchOnly || recordId || retained.size > 0) && <ExperimentalCode key={recordId ?? "versions"} study={study} recordId={recordId} />}
   </div>;
 }

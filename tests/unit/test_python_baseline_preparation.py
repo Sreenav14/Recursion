@@ -258,6 +258,37 @@ class PythonBaselinePreparationTests(TestCase):
         args, kwargs = self.source.copy_verified.call_args
         self.assertEqual((args[0].version_id, kwargs["max_bytes"]), ("selected-immutable-version", len(raw)))
 
+    def test_reference_staging_uses_only_exact_versioned_dedicated_read(self):
+        raw = json.dumps(self.manifest, sort_keys=True, separators=(",", ":")).encode("ascii")
+        digest = sha256(raw).hexdigest()
+        prefix = f"{self.scope.workspace_id}/{self.scope.project_id}/reference-workspaces/"
+        ref = ObjectRef("ar-artifacts", prefix + digest, "immutable", digest, len(raw))
+        dedicated = Mock()
+        dedicated.copy_verified.side_effect = lambda _, stream, max_bytes: stream.write(raw)
+        resolve = Mock(return_value=dedicated)
+        self.assertEqual(self._read_source(raw, ref=ref, reference_source_reader=resolve),
+                         (self.manifest, self.manifest["version_sha256"]))
+        resolve.assert_called_once_with(self.scope)
+        dedicated.copy_verified.assert_called_once()
+        self.assertEqual(dedicated.copy_verified.call_args.args[0], ref)
+        self.source.copy_verified.assert_not_called()
+
+        with self.assertRaises(PermissionError):
+            self._read_source(raw, ref=ref)
+        self.source.copy_verified.assert_not_called()
+        with self.assertRaises(PermissionError):
+            self._read_source(raw, ref=ref, reference_source_reader=lambda _: None)
+        self.source.copy_verified.assert_not_called()
+
+        for key in (prefix + "0" * 64, prefix + digest + ".json",
+                    f"{self.scope.workspace_id}/{uuid4()}/reference-workspaces/{digest}"):
+            resolve.reset_mock()
+            bad = ObjectRef("ar-artifacts", key, "immutable", digest, len(raw))
+            with self.assertRaises(PermissionError):
+                self._read_source(raw, ref=bad, reference_source_reader=resolve)
+            resolve.assert_not_called()
+            self.source.copy_verified.assert_not_called()
+
     def test_source_reader_rejects_pretty_json_raw_source_and_malformed_manifest(self):
         for raw in (json.dumps(self.manifest, indent=2).encode("ascii"), b"import math\n",
                     b'{"version_sha256":"duplicate","version_sha256":"value"}', b"{}"):

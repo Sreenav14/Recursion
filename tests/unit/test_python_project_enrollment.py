@@ -2,12 +2,13 @@
 
 import json
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 from uuid import UUID, uuid4
 
 from research.development.primary_profile import DATABASE, REGULAR_NEW_PROJECTS_SINCE, REGULAR_WORKSPACE
 from research.development.python_commissioning import (
-    active_commissioned_python_scopes, discover_regular_python_projects, plan_regular_python_enrollment,
+    active_commissioned_python_scopes, commissioned_python_scopes, discover_regular_python_projects,
+    explicit_python_scopes, plan_regular_python_enrollment,
 )
 from research.development.python_project_storage import python_project_storage_policies
 from research.kernel import Scope
@@ -66,3 +67,22 @@ class PythonProjectEnrollmentTests(TestCase):
                     self.assertIn(f"/{self.workspace}/{self.first.project_id}/", resource)
                 if role != "runner":
                     self.assertEqual(statement["Action"], ["s3:GetObjectVersion"])
+
+    def test_exact_allowlist_is_not_readiness_and_active_check_uses_both_ids(self):
+        scope = Scope(workspace_id=uuid4(), project_id=uuid4())
+        key = f"{scope.workspace_id}/{scope.project_id}"
+        config = {"RECURSION_ENABLE_PHASE1_PYTHON": "1", "RECURSION_PYTHON_PROJECT_SCOPES": key}
+        self.assertEqual(explicit_python_scopes(config), {scope})
+        self.assertEqual(commissioned_python_scopes(config, dsn=self.dsn), frozenset())
+        for value in (str(scope.project_id), key + "," + key, key.upper(), key + ","):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                explicit_python_scopes(config | {"RECURSION_PYTHON_PROJECT_SCOPES": value})
+
+        published = config | {"RECURSION_PYTHON_COMMISSIONED_PROJECT_SCOPES": json.dumps([key])}
+        connect = MagicMock()
+        cursor = connect.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+        cursor.fetchone.side_effect = [(True,), (False,)]
+        self.assertEqual(commissioned_python_scopes(published, dsn=self.dsn), {scope})
+        self.assertEqual(active_commissioned_python_scopes(connect, published, dsn=self.dsn), {scope})
+        self.assertEqual(active_commissioned_python_scopes(connect, published, dsn=self.dsn), frozenset())
+        self.assertEqual(cursor.execute.call_args.args[1], (scope.workspace_id, scope.project_id))

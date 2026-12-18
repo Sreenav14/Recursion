@@ -19,7 +19,11 @@ const states = [
   { state: "ready", label: "Ready", tone: "text-positive" },
 ] as const;
 
-export function SetupReadiness({ checks }: { checks: SetupCheck[] }) {
+export function SetupReadiness({ checks, review, hasProposedBaseline }: {
+  checks: SetupCheck[];
+  review?: PythonPlanReview | null;
+  hasProposedBaseline?: boolean;
+}) {
   if (!checks.length) return null;
   const groups = states.map(group => ({ ...group, items: checks.filter(check => check.state === group.state) }));
   return <section aria-label="Experiment readiness" className="grid gap-2 rounded-xl bg-raised p-3 text-sm">
@@ -34,6 +38,9 @@ export function SetupReadiness({ checks }: { checks: SetupCheck[] }) {
       : checks.some(item => item.state === "waiting")
         ? "Some requirements still need verification. Independent review is pending."
         : "These checks are ready. Independent approval is still required before execution."}</p>
+    {review?.evaluation_package_status === "unavailable" && <p className="text-muted">
+      Evaluation setup could not be checked. This does not establish that the objective is unsupported.
+    </p>}
     <ul className="grid gap-2">
       {groups.map(({ label, tone, items }) => items.map(item => <li key={item.key}
         className="grid gap-x-3 sm:grid-cols-[6rem_1fr]">
@@ -41,6 +48,11 @@ export function SetupReadiness({ checks }: { checks: SetupCheck[] }) {
         <div className="min-w-0 break-words">
           <strong>{item.key.replace(/_/g, " ").replace(/^./, first => first.toUpperCase())}</strong>
           {" "}<span className="text-muted">{item.detail}</span>
+          {item.key === "runtime" && item.state === "blocked" &&
+            ["approved_runtime_required", "runtime_catalog_needs_review"].includes(review?.automatic_setup_blocker ?? "") &&
+            <p>Ask the operator to check the approved environments for this project. This plan cannot run until a compatible environment is verified.</p>}
+          {item.key === "baseline" && item.state === "blocked" && hasProposedBaseline &&
+            <p>A baseline proposal is saved. The independent evaluator must verify and approve it before it can be used for scoring.</p>}
         </div>
       </li>))}
     </ul>

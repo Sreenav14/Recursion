@@ -45,6 +45,32 @@ class RegularWorkflowRoutes(TestCase):
         assert search.index_path(Scope(workspace_id=other, project_id=project), build).startswith(f"/ar-knowledge-{other.hex}-")
 
 
+    def test_explicit_knowledge_workspaces_extend_existing_exact_scope(self):
+        import json
+        from research.api.store import Store
+        from research.development.primary_profile import regular_knowledge_workspace, regular_knowledge_workspaces
+        from research.kernel import Scope
+        from research.knowledge.opensearch import OpenSearchKnowledgeIndex
+
+        extra, other, project, build = (uuid4() for _ in range(4))
+        env = {"RECURSION_ENABLE_SJ_KNOWLEDGE": "1",
+               "RECURSION_COMMISSIONED_KNOWLEDGE_WORKSPACES": json.dumps([str(extra)])}
+        scopes = regular_knowledge_workspaces(env)
+        assert scopes == {extra, regular_knowledge_workspace(env)}
+        source = Store(fresh_knowledge_workspaces=scopes)
+        search = OpenSearchKnowledgeIndex(None, fresh_knowledge_workspaces=scopes)
+        for workspace in scopes:
+            assert source.write_blob("ar-sources", workspace, project, b"source").key.startswith(
+                f"project-knowledge-v1/{workspace}/{project}/")
+            assert search.index_path(Scope(workspace_id=workspace, project_id=project), build).startswith(
+                f"/ar-project-v1-knowledge-{workspace.hex}-{project.hex}-")
+        assert source.write_blob("ar-sources", other, project, b"source").key.startswith(f"{other}/{project}/")
+        assert search.index_path(Scope(workspace_id=other, project_id=project), build).startswith(
+            f"/ar-knowledge-{other.hex}-{project.hex}-")
+        for invalid in ("true", '["*"]', json.dumps([str(extra)] * 2)):
+            with self.assertRaises(ValueError):
+                regular_knowledge_workspaces({"RECURSION_COMMISSIONED_KNOWLEDGE_WORKSPACES": invalid})
+
     def test_automatic_experiments_keep_their_existing_limits(self):
         from research.development.primary_profile import valid_local_experiment_approval
 
@@ -84,8 +110,7 @@ class RegularWorkflowRoutes(TestCase):
         with ExitStack() as stack:
             stack.enter_context(patch.dict(primary_app.os.environ, env, clear=True))
             stack.enter_context(patch.object(primary_app.Connection, "connect", return_value=connection))
-            stack.enter_context(patch.object(primary_app, "commissioned_python_scopes", return_value=()))
-            commissioned = stack.enter_context(patch.object(primary_app, "public_hot_python_projects", return_value=set()))
+            commissioned = stack.enter_context(patch.object(primary_app, "active_commissioned_python_scopes", return_value=set()))
             stack.enter_context(patch.object(primary_app, "private_directory", return_value=Path("unused")))
             stack.enter_context(patch.object(primary_app.bootstrap, "build_configured_application", return_value=app))
             connection.execute.return_value.fetchone.return_value = (DATABASE, False)
@@ -131,7 +156,7 @@ class RegularWorkflowRoutes(TestCase):
             result.fetchone.side_effect = [(True,)]
             auto = {**model_body, "automatic_restricted_execution": True}
             assert client.post(path, json=auto).json()["code"] == "WORKSPACE_EXECUTION_UNAVAILABLE"
-            commissioned.return_value = {str(project)}
+            commissioned.return_value = {primary_app.Scope.parse(REGULAR_WORKSPACE, project)}
             result.fetchone.side_effect = [(True,)]
             assert client.post(path, json=auto).json()["code"] == "LAB_BUDGET_REQUIRED"
 

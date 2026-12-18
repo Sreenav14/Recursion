@@ -140,6 +140,32 @@ def configured_sources():
         return ()
 
 
+def discovery_digest(adapter, source):
+    from ..kernel import fingerprint
+
+    return fingerprint([adapter.REVISION or "discover-v1", source])
+
+
+def verified_dataset_label(digest, *, declaration=None, title=None):
+    """Match server discovery receipts independently of user-supplied titles."""
+    if not digest:
+        return None
+    if isinstance(declaration, dict) and title:
+        from ..kernel import fingerprint
+        from .public_catalog import ROOT
+        url = declaration.get("reference")
+        if isinstance(url, str) and url.startswith(ROOT + "/dataset/"):
+            revision = fingerprint(["catalog-numeric-v1", declaration, title])
+            if digest == fingerprint([revision, url]):
+                return title
+    for adapter in (*SOURCES, *configured_sources()):
+        if adapter.ORIGIN == "public_web" and discovery_digest(adapter, adapter.SOURCE) == digest:
+            if adapter not in SOURCES:
+                return adapter.NAME
+            return f"{adapter.NAME} ({urlsplit(adapter.SOURCE).path.split('/')[-1]})"
+    return None
+
+
 def registered_source(reference):
     if re.fullmatch(r"recursion:temporal-retrieval-v1:[0-9a-f]{64}", reference):
         return RetrievalSource
@@ -228,7 +254,75 @@ def _instructions(plan):
     return objective, constraints, _text(objective, *constraints)
 
 
-def public_development_source(plan):
+def requested_development_versions(plan):
+    """Extract exact pins only from affirmative instructions written by the user."""
+    from uuid import UUID
+
+    review = getattr(plan, "objective_understanding", None)
+    supplied = [plan.objective, *getattr(plan, "constraints", ()),
+                *(answer.answer for answer in getattr(review, "clarification_answers", ()))]
+    pattern = re.compile(
+        r"^\s*(?:please\s+)?(?:use|reuse|select|bind|attach)\s+"
+        r"(?:only\s+)?(?:(?:the|this\s+project['’]s)\s+)?"
+        r"(?:existing\s+|registered\s+|frozen\s+|prepared\s+|approved\s+)+"
+        r"(?:[^;.!?\n]{0,160}?\s+)?(?:dataset\s+)?version\s+"
+        r"([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b",
+        re.I | re.M,
+    )
+    uuid_pattern = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", re.I)
+    chosen = []
+    for item in supplied:
+        for phrase in re.split(r"(?<=[.!?;])\s+", item):
+            match = pattern.match(phrase)
+            if match is None or re.search(r"\b(?:no|not|never|without|except)\b", phrase[:match.start(1)], re.I):
+                continue
+            # Do not choose between candidate identifiers in one directive.
+            # The API rejects a multi-pin request instead of selecting either.
+            chosen.extend(UUID(value) for value in uuid_pattern.findall(phrase))
+    return tuple(dict.fromkeys(chosen))
+
+
+# A restriction on synthetic data (or sandbox networking) is not a ban on
+# fetching permitted real development data outside the sandbox. Strip only
+# fully recognized deny-list clauses for that one check; never strip URLs,
+# public/host restrictions, or mixed lists with unrecognized items.
+_SYNTHETIC_WORD = re.compile(r"\bsynthetic\b")
+_SYNTHETIC_DENIAL = re.compile(
+    r"\b(?:no|not|without|never|avoid|don['’]t|real|measured)\s+(?:use\s+)?synthetic\b"
+)
+_SYNTHETIC_REQUEST = re.compile(r"\b(?:use|generate|create|with|using|on)\s+(?:a\s+)?synthetic\b")
+_NON_ACQUISITION_DENIAL = re.compile(
+    r"(?:do not|don['’]t|never|avoid|without|no) (?:use )?(.+)"
+)
+_NON_ACQUISITION_ITEMS = (
+    r"synthetic (?:observations?|data(?:sets?)?|records?|examples?|samples?)",
+    r"(?:reserved |protected )?holdout (?:rows?|cases?|labels?|data)",
+    r"network access (?:from|inside|in) (?:the )?sandbox",
+    r"new dependencies",
+)
+
+
+def _source_intent(limits):
+    parts = re.split(r"(?<=[.!?;])\s+", limits)
+    remaining = []
+    synthetic_denied = bool(_SYNTHETIC_DENIAL.search(limits))
+    for part in parts:
+        match = _NON_ACQUISITION_DENIAL.fullmatch(part.strip().rstrip(".!?;"))
+        if match:
+            items = [item.strip() for item in re.split(r",\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+", match[1])]
+            if all(any(re.fullmatch(pattern, item) for pattern in _NON_ACQUISITION_ITEMS)
+                   for item in items):
+                synthetic_denied |= any(_SYNTHETIC_WORD.search(item) for item in items)
+                continue
+        remaining.append(part)
+    # A positive request conflicts with an explicit prohibition. A name
+    # or mere mention of synthetic data never authorizes generation.
+    acquisition_limits = " ".join(remaining)
+    positive = _SYNTHETIC_REQUEST.search(_SYNTHETIC_DENIAL.sub("", acquisition_limits))
+    return bool(positive), synthetic_denied, acquisition_limits
+
+
+def public_development_source(plan, *, include_catalog=False):
     """Require a unique compatible adapter. Reviewed details cannot replace the user's target."""
     if not eligible(plan) or requested_project_names(plan):
         return None
@@ -238,22 +332,23 @@ def public_development_source(plan):
         return None
     needs = required_resources(plan)
     descriptions = [_text(n.resource, n.purpose) for n in needs]
+    generated, synthetic_denied, acquisition_limits = _source_intent(limits)
     retrieval = retrieval_source(objective, limits)
     if retrieval:
-        if any(re.search(r"\b(?:private|existing|local|real|uploaded|provided|production|proprietary)\b", text)
+        if synthetic_denied or any(re.search(r"\b(?:private|existing|local|real|uploaded|provided|production|proprietary)\b", text)
                for text in descriptions):
             return None
         return retrieval
-    generated = bool(re.search(r"\bsynthetic\b", limits))
     if generated:
-        if (not re.search(r"\b(?:use|generate|create|with|using|on)\s+(?:a\s+)?synthetic\b", limits)
-                or re.search(r"\b(?:no|not|without|never|avoid|don't|real|measured)\s+(?:use\s+)?synthetic\b", limits)):
+        if synthetic_denied:
             return None
+    elif _SYNTHETIC_WORD.search(acquisition_limits) and not synthetic_denied:
+        return None
     elif public_lookup_restricted({"objective": objective, "constraints": constraints}, adaptive=True) or re.search(
                    r"\b(?:only use|use only)\b|"
                    r"\b(?:offline|local.only|no (?:external|network|downloads?|public|internet)|without (?:network|internet)|"
                    r"(?:do not|don't|never|without|avoid) (?:use|fetch|download|retrieve|access)\w*|"
-                   r"uploaded (?:data|datasets?)|(?:local|project) (?:data|datasets?) only)\b", limits):
+                   r"uploaded (?:data|datasets?)|(?:local|project) (?:data|datasets?) only)\b", acquisition_limits):
         return None
 
     if review and review.interpretation.needs is not None and not needs:
@@ -300,6 +395,15 @@ def public_development_source(plan):
             source.supports_objective(_text(objective, description)) for description in relevant
         ):
             matches.append(source)
+    if include_catalog and not matches and not generated and review:
+        from .public_catalog import CatalogRequest, HOST
+        resources = tuple(n.resource for n in review.interpretation.needs or ()
+                          if getattr(n, "kind", None) in ("development_dataset", "public_reference") and n.required)
+        if (HOST in _allowed_hosts() and resources
+                and any(getattr(n, "kind", None) == "development_dataset" for n in needs)
+                and not re.search(r"https?://|\b(?:private|confidential|proprietary|time.series|forecasting)\b", limits)
+                and re.search(r"\b(?:public\w*|open data|uci)\b", objective)):
+            return CatalogRequest(objective, resources, tuple(constraints))
     return matches[0] if len(matches) == 1 else None
 
 
@@ -317,7 +421,12 @@ def source_diagnosis(plan, scope) -> tuple[str, str]:
             return "DATASET_NAME_AMBIGUOUS", "Choose one unambiguous dataset name from this project."
         return "DATASET_NAME_UNRESOLVED", "Resolve the named dataset in this project or select its exact prepared version."
 
-    source = public_development_source(plan)
+    from .public_catalog import CatalogRequest
+    source = public_development_source(plan, include_catalog=True)
+    if isinstance(source, CatalogRequest):
+        return "DATASET_CATALOG_AVAILABLE", (
+            "Search the UCI catalog for a compatible numeric regression dataset. "
+            "Matching happens locally. Preparation downloads and validates a matching CC BY 4.0 table.")
     if source is not None:
         if not source_allowed(source, scope):
             return "DATASET_SOURCE_DISABLED", "The matching source is disabled for this workspace or deployment. Select an authorized project dataset."
@@ -329,9 +438,10 @@ def source_diagnosis(plan, scope) -> tuple[str, str]:
     needs = required_resources(plan)
     if review and review.interpretation.needs is not None and not needs:
         return "DATASET_REQUIREMENTS_MISSING", "The review identified no required development dataset. Specify the data needed or select a prepared dataset."
-    if re.search(r"\bsynthetic\b", limits) or any(
+    generated, synthetic_denied, acquisition_limits = _source_intent(limits)
+    if generated or not synthetic_denied and (_SYNTHETIC_WORD.search(acquisition_limits) or any(
         re.search(r"\bsynthetic\b", _text(need.resource, need.purpose)) for need in needs
-    ):
+    )):
         return "DATASET_GENERATION_UNSUPPORTED", "No unique generator matches the explicit instructions and required data. Clarify whether simulated data is acceptable or select a prepared dataset."
     if public_lookup_restricted({"objective": objective, "constraints": constraints}, adaptive=True):
         return "DATASET_SOURCE_RESTRICTED", "The project instructions restrict public retrieval. Select a prepared dataset in this project."

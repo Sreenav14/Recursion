@@ -14,8 +14,9 @@ from .python_commissioning import plan_regular_python_enrollment
 from .python_project_storage import python_project_storage_policies
 
 
-Role = Literal["runner", "prediction", "cases", "manifest-reader", "manifest-writer", "feature-import", "case-import"]
-Recipient = Literal["execution", "independent_evaluator", "research"]
+Role = Literal["runner", "prediction", "cases", "manifest-reader", "manifest-writer", "feature-import", "case-import",
+               "baseline-writer", "review-feature", "reference-stage-writer", "reference-stage-reader"]
+Recipient = Literal["execution", "independent_evaluator", "research", "owner", "api"]
 MAX_PROJECTS_PER_PASS = 4
 
 
@@ -32,15 +33,21 @@ class MinioProjectGrant:
         ]}
 
 
-def python_project_grants(scope: Scope, *, manifest_exchange=False, development_import=False) -> tuple[MinioProjectGrant, ...]:
+def python_project_grants(scope: Scope, *, manifest_exchange=False, development_import=False,
+                          explicit=False, reference_staging=False) -> tuple[MinioProjectGrant, ...]:
     """Three disjoint identities, with no list/delete/admin or holdout access."""
-    policies = python_project_storage_policies(scope, manifest_exchange=manifest_exchange, development_import=development_import)
+    policies = python_project_storage_policies(scope, manifest_exchange=manifest_exchange,
+                                              development_import=development_import, explicit=explicit, reference_staging=reference_staging)
     recipients = (("runner", "execution"), ("prediction", "independent_evaluator"),
                   ("cases", "independent_evaluator"))
     if manifest_exchange:
         recipients += (("manifest-writer", "independent_evaluator"), ("manifest-reader", "research"))
     if development_import:
         recipients += (("feature-import", "independent_evaluator"), ("case-import", "independent_evaluator"))
+    if explicit:
+        recipients += (("baseline-writer", "owner"), ("review-feature", "api"))
+    if reference_staging:
+        recipients += (("reference-stage-writer", "api"), ("reference-stage-reader", "api"))
     return tuple(MinioProjectGrant(role, recipient, tuple(
         (tuple(statement["Action"]), resource)
         for statement in policies[role]["Statement"] for resource in statement["Resource"]

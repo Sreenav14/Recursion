@@ -33,7 +33,7 @@ class PythonPlanAuthorizationTests(TestCase):
         self.cursor.fetchone.side_effect = [
             (True,), (self.digest, 1, "true", "owner"), None, (True,), None, None,
             (True,), ("pending", None, datetime.now(timezone.utc), None), (True,), (True,),
-            (self.runtime, self.budget.model_dump(mode="json"), self.actor, "authorized"),
+            (self.runtime, self.budget.model_dump(mode="json"), self.actor, "authorized", None),
         ]
         result = self.reviews.request(self.scope, Mock(), self.plan, PythonPlanReviewRequest(
             plan_sha256=self.digest, revision=1, model_budget=self.budget,
@@ -44,6 +44,37 @@ class PythonPlanAuthorizationTests(TestCase):
         self.assertIn("ar.python_plan_review_requests", inserts[0])
         self.assertIn("ar.python_plan_authorizations", inserts[1])
         self.assertNotIn("ar.jobs", "\n".join(inserts))
+
+    def test_public_consent_cannot_mutate_existing_grant(self):
+        policy = "d" * 64
+        for stored in (policy, "e" * 64, None):
+            self.cursor.fetchone.side_effect = [
+                (True,), (self.digest, 1, "true", "owner"), None, (True,), None, None,
+                (True,), ("pending", None, datetime.now(timezone.utc), None), (True,),
+                (True,), (True,), (self.runtime, self.budget.model_dump(mode="json"), self.actor, "authorized", stored),
+            ]
+            req = PythonPlanReviewRequest(plan_sha256=self.digest, revision=1, model_budget=self.budget,
+                                          fetch_public_references=True)
+            if stored == policy:
+                result = self.reviews.request(self.scope, Mock(), self.plan, req, model_runtime_sha256=self.runtime,
+                                              public_hosts_sha256=policy)
+                self.assertEqual(result.automatic_start, "authorized")
+            else:
+                with self.assertRaises(Problem) as denied:
+                    self.reviews.request(self.scope, Mock(), self.plan, req, model_runtime_sha256=self.runtime,
+                                         public_hosts_sha256=policy)
+                self.assertEqual(denied.exception.code, "PYTHON_AUTO_AUTHORIZATION_CHANGED")
+
+    def test_public_consent_readiness_requires_owner_review_and_column(self):
+        for answers, expected in (
+            ([(False,)], False),
+            ([(True,), (False,)], False),
+            ([(True,), (True,), (False,)], False),
+            ([(True,), (True,), (True,), (False,)], False),
+            ([(True,), (True,), (True,), (True,)], True),
+        ):
+            self.cursor.fetchone.side_effect = answers
+            self.assertIs(self.reviews.public_consent_ready(self.scope, Mock()), expected)
 
     def test_worker_delegates_only_after_fresh_role_readiness_query_returns_exact_authorization(self):
         self.cursor.connection.transaction.return_value = nullcontext()
@@ -66,6 +97,22 @@ class PythonPlanAuthorizationTests(TestCase):
 
 
 
+    def test_web_requires_exact_current_public_policy_on_durable_resume(self):
+        from research.knowledge.web_search import public_reference_policy
+        policy = public_reference_policy([" docs.example.org ", "DOCS.EXAMPLE.ORG"], " Brave ")
+        self.assertEqual(policy, public_reference_policy(["docs.example.org"], "brave"))
+        changed = public_reference_policy(["docs.example.org", "other.example.org"], "brave")
+        control = PostgresResearchRuns(None, None)
+        self.cursor.connection.transaction.return_value = nullcontext()
+        budget = self.budget.model_dump(mode="json")
+        for stored, expected in ((policy, True), (changed, False), (None, False)):
+            self.cursor.fetchone.side_effect = [(True,), ("active",), (self.plan, self.digest, 2, self.actor, budget),
+                                                (True,), (self.runtime, budget, self.actor, "authorized", stored)]
+            with patch.dict("os.environ", {"RECURSION_ENABLE_PHASE1_PYTHON": "1"}), patch.object(control, "approve") as approve:
+                self.assertTrue(control.resume_authorized_python(self.cursor, self.scope, model_runtime_sha256=self.runtime,
+                                                                 public_policy=policy))
+                self.assertEqual(approve.call_args.args[3].fetch_public_references, expected)
+
     def test_metered_resume_keeps_authorization_and_execution_pins_separate(self):
         consent = "c" * 64
         self.cursor.connection.transaction.return_value = nullcontext()
@@ -79,6 +126,107 @@ class PythonPlanAuthorizationTests(TestCase):
         self.assertEqual(approve.call_args.kwargs["model_runtime_sha256"], self.runtime)
         self.assertEqual(approve.call_args.kwargs["_automatic_authorization_sha256"], consent)
 
+
+    def test_local_aggregate_opt_out_needs_new_exact_metered_pin_and_preserves_bounded_call_count(self):
+        from research.kernel import fingerprint
+        legacy = self.budget.model_dump(mode="json")
+        self.assertNotIn("disable_aggregate_token_cap", legacy)
+        uncapped = self.budget.model_copy(update={"disable_aggregate_token_cap": True})
+        with self.assertRaises(Problem):
+            validate_automatic_budget(uncapped)
+        with self.assertRaises(ValueError):
+            ObjectiveModelBudget.model_validate(legacy | {"disable_aggregate_token_cap": 1})
+        validate_automatic_budget(uncapped, metered_consent=True)
+        with self.assertRaises(Problem):
+            validate_automatic_budget(uncapped.model_copy(update={"max_calls": None}), metered_consent=True)
+        self.cursor.connection.transaction.return_value = nullcontext()
+        control = PostgresResearchRuns(None, None)
+        result = (self.plan, self.digest, 1, self.actor, uncapped.model_dump(mode="json"))
+        self.cursor.fetchone.side_effect = [(True,), ("active",), result]
+        with patch.dict("os.environ", {"RECURSION_ENABLE_PHASE1_PYTHON": "1"}), patch.object(control, "approve") as approve:
+            with self.assertRaises(Problem):
+                control.resume_authorized_python(self.cursor, self.scope, model_runtime_sha256=self.runtime)
+            approve.assert_not_called()
+
+            self.cursor.fetchone.side_effect = [(True,), ("active",), result]
+            metered_pin = fingerprint({"type": "python-plan-metered-consent-v1", "runtime_sha256": self.runtime})
+            self.assertTrue(control.resume_authorized_python(self.cursor, self.scope, model_runtime_sha256=self.runtime,
+                                                             authorization_sha256=metered_pin))
+            self.assertTrue(approve.call_args.args[3].model_budget.disable_aggregate_token_cap)
+
+    def test_aggregate_opt_out_cannot_overwrite_existing_grant(self):
+        self.cursor.fetchone.side_effect = [
+            (True,), (self.digest, 1, "true", "owner"), None, (True,), None, None,
+            (True,), ("pending", None, datetime.now(timezone.utc), None), (True,), (True,),
+            (self.runtime, self.budget.model_dump(mode="json"), self.actor, "authorized", None),
+        ]
+        with self.assertRaises(Problem) as denied:
+            self.reviews.request(self.scope, Mock(), self.plan, PythonPlanReviewRequest(
+                plan_sha256=self.digest, revision=1, accept_metered_usage=True,
+                model_budget=self.budget.model_copy(update={"disable_aggregate_token_cap": True}),
+            ), model_runtime_sha256=self.runtime)
+        self.assertEqual(denied.exception.code, "PYTHON_AUTO_AUTHORIZATION_CHANGED")
+
+
+    def test_locked_admission_threshold_still_enforces_calls_and_nonlocal_caps(self):
+        from research.persistence.objective_model_calls import (
+            _validate_aggregate_request_budget, ObjectiveModelBudgetExceeded, PolicyDeniedError,
+        )
+        capped = ObjectiveModelBudget(max_calls=6)
+        uncapped = capped.model_copy(update={"disable_aggregate_token_cap": True})
+        payload = {"automatic_restricted_execution": True, "python_evaluation_draft": True}
+        args = dict(local=True, metered=True, registered_revision=False, count=5, tokens=23000,
+                    estimated_tokens=2000)
+        _validate_aggregate_request_budget(uncapped, payload, **args)
+        with self.assertRaises(ObjectiveModelBudgetExceeded):
+            _validate_aggregate_request_budget(capped, payload, **args)
+        with self.assertRaises(ObjectiveModelBudgetExceeded):
+            _validate_aggregate_request_budget(uncapped, payload, **(args | {"count": 6}))
+        for forbidden in ({"local": False}, {"metered": False}, {"registered_revision": True}):
+            with self.assertRaises(PolicyDeniedError):
+                _validate_aggregate_request_budget(uncapped, payload, **(args | forbidden))
+        with self.assertRaises(PolicyDeniedError):
+            _validate_aggregate_request_budget(uncapped, {}, **args)
+
+
+    def test_explicit_call_opt_out_never_disables_other_lane_or_token_policy(self):
+        from research.persistence.objective_model_calls import (
+            _validate_aggregate_request_budget, ObjectiveModelBudgetExceeded, PolicyDeniedError,
+        )
+        capped = ObjectiveModelBudget(max_calls=6)
+        self.assertNotIn("disable_aggregate_call_cap", capped.model_dump())
+        no_calls = capped.model_copy(update={"disable_aggregate_call_cap": True})
+        with self.assertRaises(Problem):
+            validate_automatic_budget(no_calls)
+        validate_automatic_budget(no_calls, metered_consent=True)
+        payload = {"automatic_restricted_execution": True, "python_evaluation_draft": True}
+        args = dict(local=True, metered=True, registered_revision=False, count=6, tokens=100,
+                    estimated_tokens=2000)
+        _validate_aggregate_request_budget(no_calls, payload, **args)
+        with self.assertRaises(ObjectiveModelBudgetExceeded):
+            _validate_aggregate_request_budget(capped, payload, **args)
+        with self.assertRaises(ObjectiveModelBudgetExceeded):
+            _validate_aggregate_request_budget(no_calls, payload, **(args | {"tokens": 23000}))
+        both = no_calls.model_copy(update={"disable_aggregate_token_cap": True})
+        _validate_aggregate_request_budget(both, payload, **(args | {"tokens": 23000}))
+        for forbidden in ({"local": False}, {"metered": False}, {"registered_revision": True}):
+            with self.assertRaises(PolicyDeniedError):
+                _validate_aggregate_request_budget(no_calls, payload, **(args | forbidden))
+
+    def test_ordinary_investigation_opt_out_needs_exact_runtime_payload_pin(self):
+        from research.kernel import fingerprint
+        from research.persistence.objective_model_calls import _validate_aggregate_request_budget, PolicyDeniedError
+        both = ObjectiveModelBudget(max_calls=6, disable_aggregate_call_cap=True, disable_aggregate_token_cap=True)
+        args = dict(local=True, metered=True, registered_revision=False, count=7, tokens=25000,
+                    estimated_tokens=2000)
+        pin = fingerprint({"type": "python-plan-metered-consent-v1", "runtime_sha256": self.runtime})
+        request = {"model_runtime_sha256": self.runtime, "local_investigation_metered_pin": pin}
+        _validate_aggregate_request_budget(both, request, **args)
+        for invalid in ({}, request | {"model_runtime_sha256": "c"*64},
+                        request | {"automatic_restricted_execution": True},
+                        request | {"python_evaluation_draft": True}):
+            with self.assertRaises(PolicyDeniedError):
+                _validate_aggregate_request_budget(both, invalid, **args)
 
 class TestAutomaticModelEligibility(TestCase):
     def test_luna_metered_mode_cannot_mint_zero_cost_automatic_authorization(self):
@@ -122,10 +270,12 @@ class TestAutomaticModelEligibility(TestCase):
         catalog.python_plan_reviews.request.return_value = PythonPlanReviewView(
             status="approved", reason=None, requested_at=datetime.now(timezone.utc), decided_at=None)
         runtime = Mock(local_development=True)
+        runtime.config.spend_mode = "performance"
         runtime.config.routes = [Mock(charge_class="metered")]
         runtime.config.model_dump.return_value = {"routes": [{"model": "openai/luna"}]}
         app = create_app(verifier, report_catalog=catalog, objective_model_runtime=runtime,
-                         repository_fixture_enabled=True)
+                         repository_fixture_enabled=True, objective_public_references_enabled=True,
+                         objective_public_hosts="docs.example.org,api.crossref.org")
         client = TestClient(app, headers={"Authorization": "Bearer fixture"})
         url = f"/api/v1/workspaces/{w}/projects/{p}/research/intakes/{plan}/python-review"
         request = {"plan_sha256": "a" * 64, "revision": 1}
@@ -140,3 +290,20 @@ class TestAutomaticModelEligibility(TestCase):
         self.assertEqual(client.post(url, json=request | {
             "model_budget": budget, "accept_metered_usage": True}).status_code, 202)
         self.assertRegex(catalog.python_plan_reviews.request.call_args.kwargs["model_runtime_sha256"], r"^[0-9a-f]{64}$")
+        self.assertNotIn("public_hosts_sha256", catalog.python_plan_reviews.request.call_args.kwargs)
+        with patch.dict("os.environ", {"RECURSION_WEB_SEARCH_PROVIDER": "brave"}):
+            self.assertEqual(client.post(url, json=request | {
+                "model_budget": budget, "accept_metered_usage": True, "fetch_public_references": True}).status_code, 202)
+            from research.knowledge.web_search import public_reference_policy
+            self.assertEqual(catalog.python_plan_reviews.request.call_args.kwargs["public_hosts_sha256"],
+                             public_reference_policy(["api.crossref.org", "docs.example.org"]))
+        catalog.research_runs.objective_worker_ready.return_value = False
+        caps_url = f"/api/v1/workspaces/{w}/projects/{p}/research/capabilities"
+        with patch.dict("os.environ", {"RECURSION_WEB_SEARCH_PROVIDER": "brave"}):
+            for ready in (False, True):
+                catalog.python_plan_reviews.public_consent_ready.return_value = ready
+                caps = client.get(caps_url).json()
+                self.assertFalse(caps["python_experiment_available"])
+                self.assertIs(caps["python_public_reference_consent_available"], ready)
+        with patch.dict("os.environ", {"RECURSION_WEB_SEARCH_PROVIDER": "unconfigured"}):
+            self.assertFalse(client.get(caps_url).json()["python_public_reference_consent_available"])

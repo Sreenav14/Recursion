@@ -24,6 +24,7 @@ export function WorkspaceScreen({ workspaceId }: { workspaceId: string }) {
   const workspace = useWorkspace(workspaceId);
   const projects = useProjects(workspaceId);
   const role = useMe().data?.workspace_roles?.[workspaceId];
+  const canWrite = role === "owner" || role === "developer";
   const action = useIdempotentAction();
   const [name, setName] = useState("");
   const [createError, setCreateError] = useState<unknown>(null);
@@ -93,7 +94,8 @@ export function WorkspaceScreen({ workspaceId }: { workspaceId: string }) {
         ) : projects.data.items.length === 0 ? (
           <EmptyState
             title="No projects yet"
-            description="A project keeps objectives, sources, experiments and evidence together. Create a project to begin."
+            description={canWrite ? "A project keeps objectives, sources, experiments and evidence together. Create a project to begin." :
+              "Projects you can access will appear here."}
           />
         ) : (
           <ul className="surface-card px-4 sm:px-5">
@@ -110,7 +112,7 @@ export function WorkspaceScreen({ workspaceId }: { workspaceId: string }) {
                   </div>
                   <p className="mt-1 text-xs text-muted">{project.durable ? "Research, sources and reports" : "Project resources"}</p>
                 </div>
-                {project.durable ? <Link to={researchPath({ workspaceId, projectId: project.id })} className={buttonClass("default", "min-h-10")}
+                {project.durable && project.status === "active" && canWrite ? <Link to={researchPath({ workspaceId, projectId: project.id })} className={buttonClass("default", "min-h-10")}
                   aria-label={`Open research for ${project.name}`}>
                   Open research <ArrowRight size={15} aria-hidden />
                 </Link> : <Link to={`/w/${encodeURIComponent(workspaceId)}/p/${encodeURIComponent(project.id)}`}
@@ -121,7 +123,7 @@ export function WorkspaceScreen({ workspaceId }: { workspaceId: string }) {
         )}
       </section>
 
-      {(role === "owner" || role === "developer") && <section aria-label="Create project" className="surface-card p-5">
+      {canWrite && <section aria-label="Create project" className="surface-card p-5">
         <h2 className="studio-heading flex items-center gap-2"><FolderPlus className="text-brand" size={19} aria-hidden />Create a project</h2>
         <form
           className="mt-3 grid gap-3 sm:grid-cols-[1fr_auto] sm:items-end"

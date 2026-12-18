@@ -27,7 +27,7 @@ function ScoreComparison({ metric, rows, scale, scaleLabel }: {
             <td className="pr-4 font-mono tabular-nums">{text}</td>
             <td className="w-1/2">
               <div aria-hidden="true" className="h-2 overflow-hidden rounded-full bg-raised">
-                <div className={"h-full rounded-full " + (label === "Candidate" ? "bg-brand" : "bg-muted")}
+                <div className={"h-full " + (label === "Candidate" ? "bg-[var(--candidate-series)]" : "bg-[var(--reference-series)]")}
                   style={{ width: (scale === 0 ? 0 : value / scale * 100) + "%" }} />
               </div>
             </td>
@@ -39,8 +39,8 @@ function ScoreComparison({ metric, rows, scale, scaleLabel }: {
   </figure>;
 }
 
-function VerifiedReceipts({ baseline, candidate, expanded }: { baseline?: string; candidate?: string; expanded?: boolean }) {
-  return <details open={expanded} className="min-w-0 rounded-md border border-line px-3 py-2 text-xs text-muted">
+function VerifiedReceipts({ baseline, candidate }: { baseline?: string; candidate?: string }) {
+  return <details className="min-w-0 text-xs text-muted">
     <summary className="cursor-pointer font-medium text-ink">Verification receipts</summary>
     <div className="mt-2 grid gap-1 break-all">
       <p>Baseline receipt SHA-256: <code>{baseline}</code></p>
@@ -49,8 +49,8 @@ function VerifiedReceipts({ baseline, candidate, expanded }: { baseline?: string
   </details>;
 }
 
-export function NumericExecutionResult({ result, compactReceipts = false }: {
-  result: ResearchNumericResult; compactReceipts?: boolean;
+export function NumericExecutionResult({ result, summary = false }: {
+  result: ResearchNumericResult; summary?: boolean;
 }) {
   const { metric, k, samples, baseline_score: baseline, candidate_score: candidate,
     candidate_minus_baseline: delta, direction, baseline_receipt_sha256: baselineReceipt,
@@ -60,23 +60,23 @@ export function NumericExecutionResult({ result, compactReceipts = false }: {
   const label = metric === "mae" ? "MAE" : metric === "rmse" ? "RMSE" : metric === "recall_at_k" ? "Recall@" + k : "NDCG@" + k;
   const improvement = maximize ? delta : -delta;
   const scale = maximize ? 1 : Math.max(baseline, candidate);
-  return <div className="grid min-w-0 gap-2 rounded-lg border border-line bg-bg p-3" aria-label="Independent numeric evaluation">
-    <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+  return <div className={summary ? "score-summary" : "grid min-w-0 gap-2"} aria-label="Independent numeric evaluation">
+    <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
       <p className="font-semibold">Independent evaluation: {label} on {samples} {samples === 1 ? "sample" : "samples"}.</p>
-      <span className="rounded-full border border-line px-2 py-0.5 text-xs text-muted">{maximize ? "Higher" : "Lower"} is better</span>
+      {!summary && <span className="text-xs text-muted">{maximize ? "Higher" : "Lower"} is better</span>}
     </div>
-    <p className="text-sm text-muted">Baseline: {scoreFormat.format(baseline)}; candidate: {scoreFormat.format(candidate)} ({maximize ? "higher" : "lower"} is better).</p>
-    <ScoreComparison metric={label} scale={scale}
+    {summary && <p className="text-sm tabular-nums">Baseline: {scoreFormat.format(baseline)}; candidate: {scoreFormat.format(candidate)} ({maximize ? "higher" : "lower"} is better).</p>}
+    {!summary && <ScoreComparison metric={label} scale={scale}
       scaleLabel={maximize ? "Bars use the full 0–1 score range." : scale > 0
         ? "Bars start at zero and use this comparison’s largest observed error as the scale."
         : "Both observed errors are zero."}
       rows={[{ label: "Baseline", value: baseline, text: scoreFormat.format(baseline) },
-        { label: "Candidate", value: candidate, text: scoreFormat.format(candidate) }]} />
+        { label: "Candidate", value: candidate, text: scoreFormat.format(candidate) }]} />}
     <p className={"text-sm font-medium " + (improvement > 0 ? "text-positive" : improvement < 0 ? "text-failure" : "text-muted")}>
       Candidate minus baseline: {delta > 0 ? "+" : ""}{scoreFormat.format(delta === 0 ? 0 : delta)}. {improvement > 0
         ? "Candidate performed better." : improvement < 0 ? "Candidate performed worse." : "Scores tied."}
     </p>
-    <VerifiedReceipts baseline={baselineReceipt} candidate={candidateReceipt} expanded={!compactReceipts} />
+    <VerifiedReceipts baseline={baselineReceipt} candidate={candidateReceipt} />
   </div>;
 }
 const units = new Intl.NumberFormat("en-US");
@@ -92,6 +92,10 @@ const labels = [
 const executionStatuses = new Set(["eligible", "queued", "running", "scoring", "reconciling", "completed", "failed", "cancelled", "blocked"]);
 
 function describeStopReason(reason: string) {
+  if (reason === "owner_cancelled") return "The owner canceled this experiment.";
+  if (reason === "no_admissible_model_revision") return "No eligible edit was proposed. The baseline was retained and no second experiment ran.";
+  if (reason === "iteration_limit_without_threshold_improvement") return "The revised candidate missed the required improvement. The baseline was retained.";
+  if (reason === "revision_not_authorized_or_time_expired") return "The run lacked approval or time for another attempt. Review the plan’s work limits.";
   return reason === "development_improvement_threshold_met"
     ? "The candidate met the required improvement on the development cases."
     : reason;
@@ -148,7 +152,7 @@ function ExperimentIteration({ iteration, anchor, nextRevision, historyReason }:
           { label: "Candidate", value: result.candidate_correct!, text: result.candidate_correct + "/" + result.cases }]} />
       <VerifiedReceipts baseline={result.baseline_receipt_sha256} candidate={result.candidate_receipt_sha256} />
     </div>}
-    {verifiedNumeric && <NumericExecutionResult result={numeric} compactReceipts />}
+    {verifiedNumeric && <NumericExecutionResult result={numeric} />}
     {revision && (revision.action === "revise" || revision.action === "stop") && <div className="grid gap-1 rounded-md bg-raised px-3 py-2">
       <p><strong>Revision decision:</strong> {revision.action === "revise" ? "Revise" : "Stop"}</p>
       {revisionReason && <p>{describeStopReason(revisionReason)}</p>}

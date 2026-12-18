@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { ArrowRight, FlaskConical, KeyRound } from "lucide-react";
-import { DiscoveryArt } from "./DiscoveryArt";
+import { BrandMark } from "../components/ui/BrandMark";
 import "./dashboard.css";
 import { useHealth } from "../api/queries";
 import { useSession } from "../api/session";
@@ -66,16 +66,15 @@ export function Login() {
       <div className="sign-in-panel surface-card">
       <header className="sign-in-art">
         <p className="eyebrow">Local workspace</p>
-        <h1 className="text-4xl font-bold tracking-tight">Recursion</h1>
+        <h1 className="workspace-title flex items-center gap-3"><BrandMark /> Recursion</h1>
         <p className="max-w-sm text-muted">
           Plan research, review evidence, and compare experiments in your workspace.
         </p>
-        <DiscoveryArt />
       </header>
       <section className="grid min-w-0 content-center gap-5 p-5 sm:p-10">
       <div className="flex items-center gap-3">
         <span className="icon-tile"><KeyRound size={19} aria-hidden /></span>
-        <h2 className="text-xl font-semibold tracking-tight">Access your workspace</h2>
+        <h2 className="studio-heading">Access your workspace</h2>
       </div>
       {health.data === false || health.isError ? (
         <Notice tone="warning">

@@ -851,6 +851,8 @@ def cmd_up(args) -> int:
                        "--factory", "--host", "127.0.0.1", "--port", "18000", "--no-access-log"]
             api_env = primary["PRIMARY_API_ENV"]
             local_sign_in_enabled = True
+        if os.environ.get("RECURSION_LOCAL_READINESS_TIMING") == "1":
+            api_env["RECURSION_LOCAL_READINESS_TIMING"] = "1"
         _spawn("api", api_cmd, cwd=root, env=api_env)
 
         web_cmd = _web_dev_command(settings, web_dir)
@@ -902,7 +904,9 @@ def cmd_up(args) -> int:
             while not research_ready():
                 if (stop_requested or time.monotonic() >= deadline
                         or any(child.poll() is not None for child in children.values())):
-                    print("The research worker did not complete its initial health check.", file=sys.stderr)
+                    stopped = [name for name, child in children.items() if child.poll() is not None]
+                    print("Startup process exited: " + ", ".join(stopped) if stopped else
+                          "The research worker did not complete its initial health check.", file=sys.stderr)
                     shutdown_all()
                     return 1
                 time.sleep(0.5)

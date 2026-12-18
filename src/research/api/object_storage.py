@@ -16,10 +16,14 @@ def baseline_source_metadata_eligible(workspace_id, project_id, ref, media_type)
     """One bounded versioned manual workspace candidate; not executable approval."""
     version = ref.version_id
     prefix = f"{workspace_id}/{project_id}/manual/"
+    staged = f"{workspace_id}/{project_id}/reference-workspaces/"
+    manual_path = (isinstance(ref.key, str) and ref.key.startswith(prefix)
+                   and re.fullmatch(r"[0-9a-f]{64}", ref.key[len(prefix):]) is not None)
+    staged_path = (isinstance(ref.sha256, str) and re.fullmatch(r"[0-9a-f]{64}", ref.sha256) is not None
+                   and ref.key == staged + ref.sha256)
     return (ref.bucket == "ar-artifacts" and media_type == "application/json"
             and type(ref.size_bytes) is int and 2 <= ref.size_bytes <= 48_000
-            and type(ref.key) is str and ref.key.startswith(prefix)
-            and re.fullmatch(r"[0-9a-f]{64}", ref.key[len(prefix):]) is not None
+            and (manual_path or staged_path)
             and type(version) is str and 1 <= len(version) <= 256 and version.isprintable()
             and version == version.strip() and version.casefold() != "null")
 

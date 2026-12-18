@@ -51,10 +51,27 @@ def documents(run):
                 or parts.username is not None or parts.password is not None or parts.port not in (None, 443)
                 or parts.query or parts.fragment or len(url) > 1000 or not item.get("retrieved_at")
                 or not excerpt.strip() or len(excerpt) > 2200 or item["excerpt_sha256"] != digest
-                or item["id"] != f"public:{digest}" or (url in result and result[url] != excerpt)):
+                or item["id"] != f"public:{digest}"):
             raise Problem(409, "INVALID_REFERENCE", "Conflict", "The saved passage or its provenance is inconsistent.")
-        result[url] = excerpt
-    return result
+        passages = result.setdefault(url, {})
+        if digest in passages and content_bytes(url, excerpt, passages[digest]) != content_bytes(url, excerpt, item):
+            raise Problem(409, "INVALID_REFERENCE", "Conflict", "Conflicting provenance for a saved passage.")
+        passages[digest] = item
+    payloads = {}
+    for url, passages in result.items():
+        items = sorted(passages.items())
+        if len(items) == 1:
+            _, item = items[0]
+            payloads[url] = content_bytes(url, item["excerpt"], item)
+            continue
+        if any(item.get("source_kind") is not None for _, item in items) or sum(
+                len(item["excerpt"]) for _, item in items) > 2200:
+            raise Problem(409, "INVALID_REFERENCE", "Conflict", "The saved passages exceeded their source policy.")
+        # One document per URL: the corpus permits only one source revision.
+        # The investigation still retains the separately quotable receipts.
+        payloads[url] = (f"Public excerpts from {url}\n\n" + "\n\n".join(
+            f"--- Excerpt SHA-256: {digest} ---\n{item['excerpt']}" for digest, item in items)).encode()
+    return payloads
 
 
 def content_bytes(url, excerpt, provenance=None):
@@ -69,15 +86,10 @@ def content_bytes(url, excerpt, provenance=None):
     return f"{prefix}\n\n{excerpt}".encode()
 
 
-def _source_provenance(run):
-    return {item["url"]: item for item in run.investigation.evidence.get("collected_public_sources", [])}
-
-
 def registration_status(run, catalog, scope, who, index):
     passages = documents(run)
-    provenance = _source_provenance(run)
-    versions = sorted(reference_ids(scope, url, sha256(content_bytes(url, excerpt, provenance[url])).hexdigest())[1]
-                      for url, excerpt in passages.items())
+    versions = sorted(reference_ids(scope, url, sha256(content).hexdigest())[1]
+                      for url, content in passages.items())
     if not versions:
         return {"status": "empty"}
     with catalog._authorized(scope.workspace_id, who) as authorized:
@@ -107,9 +119,7 @@ def register(run, catalog, scope, who, storage, index):
     if not passages:
         return {"status": "empty"}
     versions = []
-    provenance = _source_provenance(run)
-    for url, excerpt in sorted(passages.items()):
-        content = content_bytes(url, excerpt, provenance[url])
+    for url, content in sorted(passages.items()):
         version = catalog.content.upload(scope, who, storage, content, None, name=url[:120],
                                          kind="text", reference_url=url)
         if version is None:

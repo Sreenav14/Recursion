@@ -134,11 +134,14 @@ export function CampaignsTab({ scope, durable = false, archived = false, initial
         {campaigns.isPending ? (
           <SkeletonRows rows={2} />
         ) : campaigns.isError ? (
-          <ProblemNotice error={campaigns.error} />
+          <div className="grid justify-items-start gap-2">
+            <ProblemNotice error={campaigns.error} />
+            <Button disabled={campaigns.isFetching} onClick={() => void campaigns.refetch()}>Retry campaigns</Button>
+          </div>
         ) : campaigns.data.items.length === 0 ? (
           <EmptyState
-            title="No campaigns yet"
-            description="Create a draft to compare retrieval configurations on public or synthetic data."
+            title="No retrieval campaigns yet"
+            description={durable ? "This section compares retrieval configurations. General research plans and experiments are in Research." : "Retrieval campaigns compare search configurations on public or synthetic data."}
           />
         ) : (
           campaigns.data.items.map((campaign) => (
@@ -146,11 +149,12 @@ export function CampaignsTab({ scope, durable = false, archived = false, initial
               key={campaign.id}
               className="flex flex-wrap items-center gap-3 rounded-lg border border-line bg-panel px-4 py-3.5"
             >
-              <div className="min-w-0 flex-1">
-                <p className="truncate font-medium">{campaign.objective}</p>
-                <p className="tnum truncate font-mono text-[11px] text-subtle">
-                  {campaign.id} · v{campaign.row_version} · {campaign.event_sequence} events
-                </p>
+              <div className="min-w-0 flex-1 basis-56">
+                <p className="break-words font-medium">{campaign.objective}</p>
+                <details className="tnum text-xs text-subtle">
+                  <summary>Revision {campaign.row_version} · {campaign.event_sequence} events</summary>
+                  <code className="break-all">{campaign.id}</code>
+                </details>
               </div>
               <span className="tnum text-sm text-muted">
                 cap {formatMicros(campaign.budget_limit_micros)}
@@ -158,7 +162,7 @@ export function CampaignsTab({ scope, durable = false, archived = false, initial
               <StatusChip status={campaign.status} />
               {campaign.outcome ? <OutcomeChip outcome={campaign.outcome}
                 independentlyEvaluated={campaign.verification_status === "independently_evaluated"} /> : null}
-              <Link to={`/w/${scope.workspaceId}/p/${scope.projectId}/c/${campaign.id}`} className={buttonClass()}>Open <ArrowRight size={15} aria-hidden /></Link>
+              <Link to={`/w/${scope.workspaceId}/p/${scope.projectId}/c/${campaign.id}`} className={buttonClass()} aria-label={`Open campaign: ${campaign.objective}`}>Open <ArrowRight size={15} aria-hidden /></Link>
             </div>
           ))
         )}
@@ -170,7 +174,7 @@ export function CampaignsTab({ scope, durable = false, archived = false, initial
         </p>
       )}
       {writable && <section aria-label="New campaign" className="rounded-lg border border-line bg-panel p-5">
-        <h2 className="text-[15px] font-semibold">{initialObjective !== undefined ? "Retrieval experiment setup" : durable ? "New campaign" : "New campaign draft"}</h2>
+        <h2 className="text-[15px] font-semibold">{initialObjective !== undefined ? "Retrieval experiment setup" : durable ? "New retrieval campaign" : "New retrieval campaign draft"}</h2>
         <p className="mt-1 text-sm text-muted">
           A candidate must clear the minimum Recall@10 gain on validation and confirmation to qualify.
         </p>

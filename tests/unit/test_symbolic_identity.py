@@ -30,3 +30,27 @@ class SymbolicIdentityTests(TestCase):
         self.assertEqual(receipt["symbolic_identity"]["status"], "verified_identity")
         self.assertFalse(receipt["experiment_executed"])
         self.assertEqual(receipt["matching_quotes"], 0)
+
+    def test_explicit_builtin_request_uses_bounded_pairs_and_independent_verdicts(self):
+        from pydantic import ValidationError
+        from research.orchestration.objective_research import (
+            SymbolicSpecialistResult, _requests_symbolic_verifier, _symbolic_request_audits,
+        )
+
+        self.assertTrue(_requests_symbolic_verifier(
+            "Use Recursion’s built-in exact rational polynomial equality verifier to check three separate claims."))
+        self.assertFalse(_requests_symbolic_verifier("Prove a claim about rational polynomial equality."))
+        self.assertFalse(_requests_symbolic_verifier("Do not use the built-in polynomial verifier."))
+        pairs = [{"left": left, "right": right} for left, right in (
+            ("(x+y)**2", "x*x+2*x*y+y*y"), ("(x+y)**2", "x*x+y*y"), ("sin(x)", "x"),
+        )]
+        fields = {"approaches": [{"title": "Check", "hypothesis": "Test the three expressions.",
+                                "proposed_test": "Use exact coefficient comparison.", "claims": []}],
+                  "open_questions": []}
+        result = SymbolicSpecialistResult(**fields, symbolic_checks=pairs)
+        audits = _symbolic_request_audits("one", result)
+        self.assertEqual([a["symbolic_identity"]["status"] for a in audits],
+                         ["verified_identity", "nonidentity", "unsupported"])
+        self.assertTrue(all(not a["experiment_executed"] for a in audits))
+        with self.assertRaises(ValidationError):
+            SymbolicSpecialistResult(**fields, symbolic_checks=pairs + pairs[:1])

@@ -47,6 +47,23 @@ def project_source_versions_active(jobs, scope, version_ids):
         return {row[0] for row in cursor.fetchall()} == versions
 
 
+def selected_source_excerpts(jobs, scope, index, query, version_ids):
+    """Resolve only explicitly pinned versions. Never substitute another project hit."""
+    if index is None:
+        raise ProjectEvidenceUnavailable("Document search is unavailable for this worker.")
+    selected = []
+    for value in version_ids:
+        version = UUID(str(value))
+        hits = search_project_sources(jobs, scope, index, query, source_id=version)
+        if not hits or hits[0].source_version_id != version:
+            raise ProjectEvidenceUnavailable("A selected document is unavailable. Check its project index.")
+        source = hits[0]
+        excerpt = source.excerpt[:min(900, 3600 // len(version_ids))]
+        selected.append({"id": str(source.chunk_id), "version_id": str(version), "name": source.name,
+                         "excerpt": excerpt, "excerpt_sha256": sha256(excerpt.encode()).hexdigest()})
+    return selected
+
+
 def search_project_sources(jobs, scope, index, query, *, source_id=None):
     ids = scope.workspace_id, scope.project_id
     with jobs._transaction() as cursor:

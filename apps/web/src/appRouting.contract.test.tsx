@@ -73,7 +73,7 @@ describe("app routing and transport recovery", () => {
   });
 });
 
-it.each(["owner", "viewer"] as const)("keeps the project notebook and recent research scoped for a %s", async (role) => {
+it.each(["owner", "developer", "viewer"] as const)("keeps the project notebook and recent research scoped for a %s", async (role) => {
   const id = "project-only-plan";
   const project = "/w/w/p/p";
   localRoute(project);
@@ -121,16 +121,16 @@ it("does not request durable research history on a demo project", async () => {
   expect(fetchMock.mock.calls.some(([url]) => String(url).startsWith(projectApi + "/research/intakes"))).toBe(false);
 });
 
-it("shows a workspace project ledger with explicit scope and management consequences", async () => {
+it.each(["owner", "developer", "viewer"] as const)("shows write actions only for eligible projects and a %s", async (role) => {
   localRoute("/w/ledger");
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const url = input.toString();
     if (url === "/_local/session") return json({ token: "workspace-ledger-token" });
-    if (url === "/api/v1/users/me") return json({ id: "owner", workspace_ids: ["ledger"], workspace_roles: { ledger: "owner" } });
+    if (url === "/api/v1/users/me") return json({ id: "owner", workspace_ids: ["ledger"], workspace_roles: { ledger: role } });
     if (url === "/api/v1/workspaces/ledger") return json({ id: "ledger", name: "Field notes", durable: true });
     if (url.startsWith("/api/v1/workspaces/ledger/projects?")) return json({ items: [
       { id: "open", name: "River study", status: "active", durable: true },
-      { id: "previous", name: "Past study", status: "archived", durable: false },
+      { id: "previous", name: "Past study", status: "archived", durable: true },
     ] });
     return json({ items: [] });
   }));
@@ -138,9 +138,21 @@ it("shows a workspace project ledger with explicit scope and management conseque
   render(<App />);
   const projects = within(await screen.findByRole("region", { name: "Projects" }));
   expect(await projects.findByRole("link", { name: "River study" })).toHaveAttribute("href", "/w/ledger/p/open");
-  expect(projects.getByRole("link", { name: "Open research for River study" })).toHaveAttribute("href", "/w/ledger/p/open/research");
+  if (role === "viewer") {
+    expect(projects.queryByRole("link", { name: "Open research for River study" })).not.toBeInTheDocument();
+    expect(projects.getByRole("link", { name: "Open project River study" })).toHaveAttribute("href", "/w/ledger/p/open");
+    expect(screen.queryByRole("region", { name: "Create project" })).not.toBeInTheDocument();
+  } else {
+    expect(projects.getByRole("link", { name: "Open research for River study" })).toHaveAttribute("href", "/w/ledger/p/open/research");
+    expect(screen.getByRole("region", { name: "Create project" })).toBeInTheDocument();
+  }
   expect(projects.getByRole("link", { name: "Past study" }).closest("li")).toHaveTextContent("Archived");
   expect(projects.queryByRole("link", { name: "Open research for Past study" })).not.toBeInTheDocument();
+  expect(projects.getByRole("link", { name: "Open project Past study" })).toHaveAttribute("href", "/w/ledger/p/previous");
+  if (role !== "owner") {
+    expect(screen.queryByRole("button", { name: "Delete workspace" })).not.toBeInTheDocument();
+    return;
+  }
   const dialog = document.querySelector<HTMLDialogElement>('dialog[aria-label="Delete workspace?"]')!;
   dialog.showModal = () => { dialog.open = true; };
   fireEvent.click(await screen.findByRole("button", { name: "Delete workspace" }));

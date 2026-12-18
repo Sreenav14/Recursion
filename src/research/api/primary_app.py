@@ -1,6 +1,8 @@
+import logging
 import os,re
 from functools import partial
 from research.development.objective_preview_grant import claim_preview_batch, consume_ui_preview
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 from psycopg.conninfo import conninfo_to_dict
@@ -8,17 +10,33 @@ from psycopg import Connection
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 from research.development.primary_profile import (
-    REGULAR_NEW_PROJECTS_SINCE, REGULAR_WORKSPACE, private_directory, regular_feature_for_write, regular_knowledge_workspace,
+    REGULAR_NEW_PROJECTS_SINCE, REGULAR_WORKSPACE, private_directory, regular_feature_for_write, regular_knowledge_workspaces,
     valid_local_experiment_approval, valid_local_fixture_approval, valid_local_offline_investigation,
 )
-from research.development.python_commissioning import commissioned_python_scopes
-from research.development.python_storage_live import public_hot_python_projects
+from research.development.python_commissioning import (
+    active_commissioned_python_scopes, additional_import_scopes, discover_regular_python_projects,
+)
+from research.development.reference_feature_store import ReferenceFeatureStore
+from research.kernel import Problem, Scope
 from research.api import bootstrap
 from research.api.settings import load_settings, repo_root
 from research.api.object_storage import API_BUCKETS
 
 WORKSPACE='91cce7eb-ed65-41c3-a476-c4cdc7396ce3'
 COMMIT=ContextVar('allow_live_lab_commit',default=False)
+
+
+@contextmanager
+def commit_dataset_setup():
+    # Only the commissioned reconciliation loop uses this. Its normal
+    # repository checks still bind the recorded owner, plan and import.
+    token = COMMIT.set(True)
+    try:
+        yield
+    finally:
+        COMMIT.reset(token)
+
+
 WORKSPACES='/api/v1/workspaces'
 WORKSPACE_ROOT=WORKSPACES+'/'+WORKSPACE
 PROJECT_ROOT=WORKSPACE_ROOT+'/projects'
@@ -31,6 +49,57 @@ REGULAR_RESEARCH=re.compile(r'/research/intakes(?:/[0-9a-f-]{36}(?:/approve|/run
 PROJECT_DETAIL=re.compile(re.escape(PROJECT_ROOT)+r'/[0-9a-f-]{36}')
 PROJECT_SCOPED=re.compile(re.escape(PROJECT_ROOT)+r'/[0-9a-f-]{36}(/.*)')
 APPROVE=re.compile(r'/research/intakes/[0-9a-f-]{36}/approve')
+REFERENCE_WORKSPACE = re.compile(r'/research/intakes/[0-9a-f-]{36}/run/reference-workspaces/[0-9a-f]{64}')
+
+
+def reference_staging_writer_for_request(method, project_path, configured_scope, commissioned, active_project,
+                                         resolve_writer, denied=None):
+    """Resolve current credentials only for an admitted exact-project operation."""
+    if (method != "POST" or not project_path
+            or REFERENCE_WORKSPACE.fullmatch(project_path['suffix'] or '') is None):
+        return None
+    workspace, project = project_path['workspace'], project_path['project']
+    if configured_scope != f"{workspace}/{project}":
+        return None
+    if not commissioned(workspace, project):
+        if denied is not None:
+            denied("not_commissioned")
+        return None
+    if not active_project(workspace, project, knowledge_write=False):
+        if denied is not None:
+            denied("not_active")
+        return None
+    writer = resolve_writer()
+    if writer is None and denied is not None:
+        denied("writer_unavailable")
+    return writer
+
+
+def reference_staging_startup_status(configured_scope, commissioned, active_project, resolve_writer):
+    """One local operator diagnostic; probes only the explicit canonical scope."""
+    if not configured_scope:
+        return None
+
+    status = {"selector_present": True, "active": False, "commissioned": False, "writer_available": False}
+    try:
+        workspace, project = configured_scope.split("/")
+        scope = Scope.parse(workspace, project)
+        if configured_scope != f"{scope.workspace_id}/{scope.project_id}":
+            return status
+    except (ValueError, TypeError):
+        return status
+
+    # These are independent operator signals, not a new admission path.
+    for name, probe in (
+        ("active", lambda: active_project(workspace, project, knowledge_write=False)),
+        ("commissioned", lambda: commissioned(workspace, project)),
+        ("writer_available", lambda: resolve_writer() is not None),
+    ):
+        try:
+            status[name] = probe() is True
+        except Exception:
+            pass  # Intentionally do not log raw provider/configuration failures.
+    return status
 ADMITTED={
     ('POST','/sources'),('POST','/corpora'),('POST','/research/intakes'),('POST','/research/objective-interpretation'),
     ('POST','/research/repositories'),('POST','/research/repository-uploads'),
@@ -46,7 +115,8 @@ def support_path(verb,suffix):
 
 def create():
     env={k:v for k,v in os.environ.items() if k.startswith('RECURSION_') or k=='OPENAI_API_KEY'}
-    fresh_knowledge = regular_knowledge_workspace(env)
+    fresh_knowledge = regular_knowledge_workspaces(env)
+    fresh_knowledge_ids = frozenset(map(str, fresh_knowledge))
     target=conninfo_to_dict(env['RECURSION_API_REPORT_CATALOG_DSN'])
     if target.get('host')!='127.0.0.1' or target.get('dbname')!='recursion_rehearsal_071_087' or target.get('port') in ('15432','25432') or env.get('RECURSION_API_S3_ENDPOINT')!='http://127.0.0.1:19000':
         raise RuntimeError('Unexpected lab resource scope')
@@ -65,18 +135,28 @@ def create():
                 raise
             return conn
         return connect
-    python_scopes = commissioned_python_scopes(env, dsn=env['RECURSION_API_REPORT_CATALOG_DSN'])
-    regular_python_ids = {str(scope.project_id) for scope in python_scopes if str(scope.workspace_id) == REGULAR_WORKSPACE}
+    def commissioned(workspace, project):
+        dsn = env['RECURSION_API_REPORT_CATALOG_DSN']
+        control = bootstrap.build_role_connector(connector(dsn), "control")
+        return Scope.parse(workspace, project) in active_commissioned_python_scopes(control, env, dsn=dsn)
+    def dataset_setup_scopes(control):
+        dsn = env['RECURSION_API_REPORT_CATALOG_DSN']
+        yield from discover_regular_python_projects(control, env, dsn=dsn, import_only=True)
+        yield from additional_import_scopes(control, env, dsn=dsn)
+
     old_connector=bootstrap.build_scoped_connector; old_s3=bootstrap.build_s3_client
+    from research.development.reference_staging import build_reference_staging_writer
+
+    reference_scope = env.get("RECURSION_REFERENCE_STAGING_PROJECT_SCOPE")
     @wraps(old_s3)
     def storage(*a,**k):
         client=old_s3(*a,**k)
         def protect(params,model,**kw):
             if model.name=='GetBucketVersioning' and params.get('Bucket') in API_BUCKETS: return
             key=str(params.get('Key',''))
-            regular_source = (fresh_knowledge is not None and params.get('Bucket') == 'ar-sources'
-                              and re.fullmatch(r'project-knowledge-v1/'+str(fresh_knowledge)+
-                                               r'/[0-9a-f-]{36}/[0-9a-f]{64}', key))
+            source_path = re.fullmatch(r'project-knowledge-v1/([0-9a-f-]{36})/[0-9a-f-]{36}/[0-9a-f]{64}', key)
+            regular_source = (params.get('Bucket') == 'ar-sources' and source_path is not None
+                              and source_path[1] in fresh_knowledge_ids)
             if (model.name not in {'HeadObject','GetObject','PutObject'} or params.get('Bucket') not in API_BUCKETS
                 or not (regular_source or key.startswith(WORKSPACE+'/'))
                 or any(s in key.lower() for s in ('holdout','confirmation','protected'))):
@@ -85,7 +165,9 @@ def create():
         return client
     bootstrap.build_scoped_connector=connector; bootstrap.build_s3_client=storage
     try:
-        application=bootstrap.build_configured_application(load_settings(env,use_dotenv=False),env=env)
+        application=bootstrap.build_configured_application(load_settings(env,use_dotenv=False),env=env,
+            reference_feature_store=ReferenceFeatureStore(env, old_s3),
+            dataset_setup_transaction=commit_dataset_setup, dataset_setup_scope_resolver=dataset_setup_scopes)
     finally:
         bootstrap.build_scoped_connector=old_connector; bootstrap.build_s3_client=old_s3
     preview_grant = private_directory(repo_root()) / "objective-preview-approval.json"
@@ -102,9 +184,22 @@ def create():
                 (workspace_id,project_id,knowledge_write,REGULAR_NEW_PROJECTS_SINCE),
             ).fetchone() == (True,)
 
+    staging_logger = logging.getLogger("uvicorn.error")
+    staging_status = reference_staging_startup_status(
+        reference_scope, commissioned, active_project, lambda: build_reference_staging_writer(env, old_s3),
+    )
+    if staging_status is not None:
+        staging_logger.info("Reference staging startup selector_present=%s active=%s commissioned=%s writer_available=%s",
+                            staging_status["selector_present"], staging_status["active"],
+                            staging_status["commissioned"], staging_status["writer_available"])
+
+    application.state.reference_workspace_staging = lambda scope, request: (
+        getattr(request.state, "reference_staging_writer", None)
+        if COMMIT.get() and reference_scope == f"{scope.workspace_id}/{scope.project_id}" else None
+    )
     application.state.reference_storage_allowed = lambda scope: (
         str(scope.workspace_id) == WORKSPACE or
-        (scope.workspace_id == fresh_knowledge and active_project(str(scope.workspace_id), str(scope.project_id), knowledge_write=True))
+        (scope.workspace_id in fresh_knowledge and active_project(str(scope.workspace_id), str(scope.project_id), knowledge_write=True))
     )
 
     def offline_plan(workspace_id, project_id, plan_id):
@@ -127,11 +222,24 @@ def create():
         suffix=scoped[1] if scoped else ''
         commit=commit or bool(scoped and support_path(verb,suffix))
         regular=PROJECT_PATH.fullmatch(path)
+        if verb == "POST" and regular and REFERENCE_WORKSPACE.fullmatch(regular['suffix'] or ''):
+            writer = await run_in_threadpool(
+                reference_staging_writer_for_request, verb, regular, reference_scope, commissioned, active_project,
+                lambda: build_reference_staging_writer(env, old_s3),
+                lambda reason: staging_logger.info("Reference staging denied: %s", reason),
+            )
+            if writer is None:
+                problem = Problem(403, "REFERENCE_STAGING_UNAVAILABLE", "Reference staging unavailable",
+                                  "Generated references may be saved only in the approved active project.")
+                return JSONResponse(problem.to_dict(getattr(request.state, "request_id", None)),
+                                    status_code=problem.status)
+            request.state.reference_staging_writer = writer
+            commit=True
         if regular and regular['workspace'] == WORKSPACE:
             regular=None
         if regular and verb in {'POST','PATCH','PUT'}:
             sub=regular['suffix'] or ''
-            knowledge_write = (regular['workspace'] == str(fresh_knowledge) and fresh_knowledge is not None and regular_feature_for_write(verb, sub) == 'knowledge')
+            knowledge_write = (regular['workspace'] in fresh_knowledge_ids and regular_feature_for_write(verb, sub) == 'knowledge')
             if regular_feature_for_write(verb, sub) == 'numeric_import':
                 # The queue transaction verifies write membership and live importer readiness for this project.
                 commit=True
@@ -158,7 +266,7 @@ def create():
                 body=None  # The approval route handles malformed bodies.
             # The UI relies on ResearchApproval's offline default.
             if regular and isinstance(body, dict) and body.get('save_public_references') is True:
-                if (regular['workspace'] != str(fresh_knowledge) or fresh_knowledge is None or not
+                if (regular['workspace'] not in fresh_knowledge_ids or not
                         await run_in_threadpool(active_project,regular['workspace'],regular['project'],knowledge_write=True)):
                     return JSONResponse({'title':'Document storage unavailable','detail':'This project cannot save public references.',
                                          'code':'WORKSPACE_KNOWLEDGE_UNAVAILABLE','status':403},403)
@@ -174,9 +282,7 @@ def create():
                     return JSONResponse({'title':'Offline investigation required','detail':'Offline approval requires a saved investigation-only plan without model use or external reference reads.','status':422,'code':'OFFLINE_INVESTIGATION_REQUIRED'},422)
             elif isinstance(body, dict) and body.get('automatic_restricted_execution') is True:
                 if regular:
-                    hot_scopes = await run_in_threadpool(public_hot_python_projects, env)
-                    current_scopes = regular_python_ids if hot_scopes is None else hot_scopes
-                    if regular['workspace'] != REGULAR_WORKSPACE or regular['project'] not in current_scopes:
+                    if not await run_in_threadpool(commissioned, regular['workspace'], regular['project']):
                         return JSONResponse({'title':'Automatic execution is not enabled','detail':'Automatic experiments require a commissioned project.','status':403,'code':'WORKSPACE_EXECUTION_UNAVAILABLE'},403)
                 if not valid_local_experiment_approval(body):
                     return JSONResponse({'title':'Bounded experiment approval required','detail':'Automatic experiments require the configured local model route, 2 to 6 model calls, at most 24,000 tokens and one follow-up, and no external reference reads.','status':422,'code':'LAB_BUDGET_REQUIRED'},422)

@@ -56,15 +56,62 @@ def reviewed_python_draft(body):
                 (body.work_limits.max_stages != 4 or body.work_limits.max_elapsed_seconds > 900))):
         return False
     kinds = {need.kind for need in (review.interpretation.needs or ()) if need.required}
-    if not {"development_dataset", "evaluation_data", "runtime"} <= kinds:
-        return False
     # An inferred requirement must never override a user's explicit exclusion.
     instructions = [body.objective, *body.constraints, *review.interpretation.explicit_constraint_quotes,
                     *(answer.answer for answer in review.clarification_answers)]
-    if any(re.search(r"\b(?:no|not|never|without|avoid|exclude|don't|do not)\b[^.!?\n]*"
-                     r"\b(?:code|coding|experiment\w*|execut\w*|runtime|dataset\w*|simulation\w*)\b",
-                     text, re.I) for text in instructions):
+    # Match a prohibited action or resource directly, not any mention later
+    # in the clause (e.g. "no other experimental decision needs clarification").
+    excluded = r"(?:code|coding|experiment\w*|execution|runtime|dataset\w*|simulation\w*)"
+    verb = r"(?:writ\w*|generat\w*|produc\w*|run\w*|execut\w*|perform\w*|conduct\w*|us(?:e|ing)|requir\w*)"
+    modifiers = r"(?:(?:any|a|an|the|actual|new|conventional|additional|external|further)\s+)*"
+    resource = r"(?:split|runtime|metric|baseline|dataset|dependency|profile|evaluation contract|experiments?)"
+    decision_note = re.compile(
+        rf"\bno new {resource}(?:(?:\s*,\s*|\s+(?:and|or)\s+){resource})*"
+        r" decision (?:is (?:needed|required)|needs to be made)\b", re.I,
+    )
+    prohibition = re.compile(
+        rf"\b(?:no\s+{modifiers}{excluded}"
+        rf"|(?:not|never|without|avoid|exclude|don't|do not)\s+"
+        rf"(?:{verb}(?:\s*(?:,|\band\b|\bor\b)\s*{verb})*\s+)?{modifiers}{excluded})\b", re.I,
+    )
+    if any(prohibition.search(decision_note.sub("", text)) for text in instructions):
         return False
+    if not {"development_dataset", "evaluation_data"} <= kinds:
+        return False
+    if "runtime" not in kinds:
+        # Reviewed needs are advisory. An explicit user-authored runtime and
+        # measured build can supply intent the model left out of that list;
+        # this does not supply an approved runtime or comparator.
+        authored = [body.objective, *body.constraints, *(answer.answer for answer in review.clarification_answers)]
+        explicit = " ".join(authored)
+        if ("dependency" in kinds or re.search(
+                r"\b(?:literature[- ]only|review[- ]only|reported results|"
+                r"(?:use|in|using|requires?)\s+(?:r|julia|java(?:script)?|node(?:\.js)?|"
+                r"matlab|rust|pytorch|tensorflow|scikit[- ]learn|numpy|pandas)\b|"
+                r"(?:no|not|never|without|avoid|exclude|don['’]t)\s+(?:(?:use|using)\s+)?"
+                r"(?:any\s+|the\s+)?python\b)", explicit, re.I)):
+            return False
+        explicit_python_experiment = (
+            any(re.search(r"(?:^|[.!?;\n]\s*)(?:please\s+)?(?:use|run in|implement in)\s+"
+                          r"(?:the\s+)?(?:cpu(?:[- ]only)?\s+and\s+)?(?:the\s+)?"
+                          r"python\s+(?:standard library|stdlib)\b", text, re.I)
+                for text in authored)
+            and any(re.search(r"(?:^|[.!?;\n]\s*)(?:please\s+)?"
+                              r"(?:build|implement|develop|fit|train)\b[^.!?;\n]{0,120}"
+                              r"\b(?:experimentally evaluate|independently (?:evaluate|score))\b",
+                              text, re.I) for text in authored)
+        )
+        if not explicit_python_experiment:
+            # If the user did not specify a Python runtime, require a local
+            # empirical comparison in the verified interpretation.
+            reviewed = review.interpretation
+            comparison = " ".join([reviewed.intent, *reviewed.expected_outcomes,
+                                   *reviewed.deliverables, *reviewed.success_criteria])
+            if ("baseline" not in kinds or not re.search(r"\b(?:cpu|local(?:ly)?)\b", explicit, re.I)
+                    or not re.search(r"\b(?:train\w*|fit|develop\w*|implement\w*|execut\w*|run)\b", comparison, re.I)
+                    or not re.search(r"\bbaseline\b", comparison, re.I)
+                    or not re.search(r"\b(?:measur\w*|evaluat\w*|scor\w*)\b", comparison, re.I)):
+                return False
     from ..persistence.python_evaluation_packages import infer_development_metric
 
     return infer_development_metric(body.objective, clarification_answers=review.clarification_answers) is not None
@@ -151,14 +198,17 @@ def _verbatim_constraint(quote, sources):
 OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS_ENV = "RECURSION_OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS"
 
 
-def objective_interpretation_output_tokens(runtime=None, *, environ: Mapping[str, str] | None = None) -> int:
-    """Return the configured preview cap or the standard plan allowance."""
-    from ..intelligence.gateway import PLAN_MAX_OUTPUT_TOKENS
+def objective_interpretation_output_tokens(runtime=None, *, environ: Mapping[str, str] | None = None,
+                                           interactive=False) -> int:
+    """Advertise a larger ceiling only for individually approved interactive previews."""
+    from ..intelligence.gateway import PLAN_MAX_OUTPUT_TOKENS, WORKSPACE_OUTPUT_CEILING
 
     raw_env = environ if environ is not None else getattr(runtime, "_environ", None)
     raw = raw_env.get(OBJECTIVE_INTERPRETATION_MAX_OUTPUT_TOKENS_ENV, "") if isinstance(raw_env, Mapping) else ""
     cleaned = raw.strip() if isinstance(raw, str) else ""
     if not cleaned:
+        if interactive and getattr(runtime, "local_development", False):
+            return 2 * WORKSPACE_OUTPUT_CEILING
         return PLAN_MAX_OUTPUT_TOKENS
     if not cleaned.isascii() or not cleaned.isdecimal():
         raise ValueError(
@@ -177,29 +227,59 @@ class PreviewGroundingError(ValueError):
 
 
 def _constraint_spans(body):
-    # Preserve original sentences. Never resolve an identifier to model-authored text.
-    candidates = [*body.constraints, *(item.answer for item in body.clarification_answers)]
-    candidates.extend(re.split(r"(?<=[.!?])\s+|\n+", body.objective))
+    from ..kernel.research_contracts import OBJECTIVE_QUOTE_LIMIT
+
+    # Declared constraints already pass through exactly. Offer IDs only for
+    # additional text, never an identifier mapped to model-authored wording.
+    declared = {_section_key(item) for item in body.constraints}
+    candidates = [*(item.answer for item in body.clarification_answers),
+                  *re.split(r"(?<=[.!?])\s+|\n+", body.objective)]
     return {f"span-{index}": span for index, span in enumerate(dict.fromkeys(
         item.strip() for item in candidates if item.strip() and len(item.strip()) <= 240
-        and _section_key(item) != _section_key(body.objective)
-    )) if index < 24}
+        and _section_key(item) not in declared and _section_key(item) != _section_key(body.objective)
+    )) if index < OBJECTIVE_QUOTE_LIMIT}
 
 
-def interpret_objective(runtime, route, body, *, scope, operation_key, admit_operation=None, project_context=None):
+def _offered_span(quote, spans):
+    # Presentation-only wrappers around a known exact ID; no fuzzy or
+    # semantic inference, no composite ID-plus-explanation strings.
+    if quote in spans:
+        return spans[quote]
+    if len(quote) >= 2 and (quote[0], quote[-1]) in {
+            ("[", "]"), ('"', '"'), ("'", "'"), ("“", "”"), ("`", "`")}:
+        return spans.get(quote[1:-1], quote)
+    return quote
+
+
+def interpret_objective(runtime, route, body, *, scope, operation_key, admit_operation=None, project_context=None,
+                        approved_max_output_tokens=None):
     from ..intelligence.gateway import GatewayRequest
+    from ..kernel.research_contracts import OBJECTIVE_QUOTE_LIMIT
 
     spans = _constraint_spans(body)
-    excluded = {"snapshot_id"}
+    excluded = {"snapshot_id", "source_version_ids", "repo_context_id", "dataset_version_id",
+                "reference_baseline_artifact_id"}
     if route.charge_class == "metered":
         excluded.add("restricted_contract_id")
-    output_allowance = objective_interpretation_output_tokens(runtime)
+    # Old browser tabs and acceptance batches may have approved the smaller
+    # default. Never widen their allowance, or a configured limit, on dispatch.
+    pinned = route.charge_class == "metered" and approved_max_output_tokens is not None
+    output_allowance = objective_interpretation_output_tokens(runtime, interactive=pinned)
+    if pinned:
+        output_allowance = min(output_allowance, approved_max_output_tokens)
     request = GatewayRequest(kind="plan", max_output_tokens=output_allowance, structured_contract=ObjectiveInterpretation,
         structured_input=json.dumps({
-            "task": ("Interpret the request without proposing or authorizing execution. Preserve intent, problem, expected "
-                     "outcomes, deliverables and verifiable success criteria. Keep these disjoint: explicit constraint quotes "
-                     "are continuous, verbatim spans copied from user text without surrounding quotation marks or added "
-                     "punctuation (not the entire goal); inferred constraints are justified "
+            "task": (f"Complete one concise structured response within {output_allowance} output tokens. "
+                     "Use short entries and avoid repeating content across fields. "
+                     "Interpret the request without proposing or authorizing execution. Preserve intent, problem, expected "
+                     "outcomes, deliverables and verifiable success criteria. Keep these fields disjoint. "
+                     f"For explicit_constraint_quotes (at most {OBJECTIVE_QUOTE_LIMIT} entries), choose the key "
+                     "of any item in user_spans that states an "
+                     "additional restriction. Output only the key (for example span-2), with no explanation. "
+                     "If there is no key covering a restriction, copy a continuous literal substring from the "
+                     "objective or clarification answer, not the entire goal. Never summarize or paraphrase a quote. "
+                     "The application already preserves every input.constraints item verbatim; follow these "
+                     "constraints but do not repeat them in explicit_constraint_quotes. Inferred constraints are justified "
                      "non-user requirements; assumptions are provisional defaults; unspecified information is unknown, "
                      "not a requirement or an assumption. Preserve every stated restriction, including negations. "
                      "Consider already supplied answers, references and scoped attachment metadata before asking. "
@@ -211,10 +291,17 @@ def interpret_objective(runtime, route, body, *, scope, operation_key, admit_ope
                      "missing_information without paraphrasing. Explain why progress needs the answer. "
                      "Never re-ask an answered question. Do not solve the objective or choose a methodology. "
                      "Return needs as a list of up to six distinct resources relevant to the success criteria. "
-                     "Set kind for each need using the schema. Distinguish literature, public references and "
+                     "Every needs entry must include all four keys: kind (schema value), resource (specific name), "
+                     "purpose (why it matters), required (JSON boolean true or false). Check each entry before returning. "
+                     "Distinguish literature, public references and "
                      "project knowledge from actual datasets, repositories, dependencies, runtimes, metrics, "
                      "test cases, baselines and specialist expertise. Only request what this task depends on. "
                      "Keep development_dataset separate from evaluation_data. Do not put evaluation labels in needs. "
+                     "If selected_inputs.frozen_development_binding is true, the selected dataset already has fixed "
+                     "training and development assignments; do not ask the user for case IDs or another split. "
+                     "That binding is not evaluator approval and does not grant access to labels or other partitions. "
+                     "If selected_inputs.selected_reference_present is true, a reference is already selected. "
+                     "Do not ask the user to identify or replace it; independent approval is still required. "
                      "When a claim requires measured model performance, name the task-specific development dataset "
                      "and its inputs and targets, the comparison baseline and independent evaluation data. "
                      "Distinguish synthetic development examples from representative evidence. Literature alone "
@@ -224,11 +311,9 @@ def interpret_objective(runtime, route, body, *, scope, operation_key, admit_ope
                      "Consider supplied materials without assuming availability or access. Do not assume a dataset, "
                      "runtime, external search or experiment is needed. Return [] for self-contained work. "
                      "Do not request permission, issue commands, or claim anything was obtained. "
-                     "Keep the preview compact. Prefer one short sentence per item and at most three items per "
-                     "section unless needed to preserve explicit constraints. In explicit_constraint_quotes prefer "
-                     "the exact span identifiers from user_spans for sentences that state restrictions. "
-                     "Never paraphrase quotes. If there is no appropriate span, copy a literal substring. "
-                     "Do not repeat separately declared constraints. Return only the JSON object."),
+                     "Keep the preview compact. Prefer one short phrase per item. Group related needs and avoid "
+                     "repeating the goal or background. Use empty lists for optional sections without evidence. "
+                     "Return only the JSON object."),
             "user_spans": spans,
             "input": body.model_dump(mode="json", exclude=excluded, exclude_defaults=True),
             "project_context": project_context or {},
@@ -240,7 +325,7 @@ def interpret_objective(runtime, route, body, *, scope, operation_key, admit_ope
     sources = (body.objective, *declared, *(item.answer for item in body.clarification_answers))
     quotes = []
     for quote in result.explicit_constraint_quotes:
-        quote = _verbatim_constraint(spans.get(quote, quote), sources)
+        quote = _verbatim_constraint(_offered_span(quote, spans), sources)
         if quote is None:
             raise PreviewGroundingError("The planner attributed a restriction that could not be matched to your wording.")
         if _section_key(quote) == _section_key(body.objective) and quote not in declared:

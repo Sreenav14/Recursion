@@ -18,7 +18,7 @@ const statuses: Record<string, string> = {
   missing_recipe: "No runnable candidate",
 };
 
-export function studyApproaches(study: Receipt | null, execution?: RestrictedResearchExecution | null) {
+export function studyApproaches(study: Receipt | null, execution?: RestrictedResearchExecution | null, scoredVersions?: ReadonlySet<string>) {
   const audits = records(study?.citation_audit);
   const versions = records(study?.experimental_workspaces);
   return records(study?.specialists).flatMap(agent => {
@@ -36,12 +36,14 @@ export function studyApproaches(study: Receipt | null, execution?: RestrictedRes
       const version = index === 0 ? versions.find(item => item.specialist_id === agentId && item.title === title) : undefined;
       const versionSha = text(version?.version_sha256);
       const live = versionSha && execution?.workspace_version_sha256 === versionSha ? execution : undefined;
+      const independentlyScored = (versionSha !== undefined && scoredVersions?.has(versionSha) === true) ||
+        (live !== undefined && hasIndependentExperimentResult(live));
       return {
         id: `${agentId}:${index + 1}`, agentId, title: title ?? "Untitled approach", approach, audit,
-        experiment, independentlyScored: live ? hasIndependentExperimentResult(live) : false, measurement: audit?.experiment_executed === true && (status === "development_gain" || status === "no_development_gain")
+        experiment, independentlyScored, measurement: audit?.experiment_executed === true && (status === "development_gain" || status === "no_development_gain")
           ? decisionMeasurement(experiment) : undefined,
         version: versionSha,
-        status: live ? experimentExecutionLabel(live) :
+        status: independentlyScored ? "Independent evaluation recorded" : live ? experimentExecutionLabel(live) :
           statuses[status ?? ""] ?? (experiment ? "Evaluation status unavailable" : version ? "Code generated" : "Proposed"),
       };
     });
@@ -63,19 +65,21 @@ function ApproachesTable({ rows, path, selected, toggle }: {
   rows: Approach[]; path: string; selected?: string[]; toggle?: (id: string) => void;
 }) {
   if (!rows.length) return <p className="studio-empty">No approaches match this view.</p>;
+  const decisionScores = rows.some(item => item.measurement);
   return <div className="table-scroll" tabIndex={0} role="region" aria-label="Experimental approaches table">
     <table className="studio-table">
       <thead><tr>
         {selected && <th scope="col">Compare</th>}
-        <th scope="col">Approach</th><th scope="col">Evaluation</th><th scope="col">Correct cases</th><th scope="col">Change vs. baseline</th>
+        <th scope="col">Approach</th><th scope="col">Evaluation</th><th scope="col">{decisionScores ? "Correct cases" : "Measurement"}</th>
+        {decisionScores && <th scope="col">Change vs. baseline</th>}
       </tr></thead>
       <tbody>{rows.map(item => <tr key={item.id}>
         {selected && <td><input type="checkbox" aria-label={`Compare ${item.title}`} checked={selected.includes(item.id)}
           disabled={selected.length === 4 && !selected.includes(item.id)} onChange={() => toggle?.(item.id)} /></td>}
         <th scope="row"><Link to={researchRecordPath(path, "experiments", item.id)}>{item.title}</Link></th>
         <td><span className={item.measurement?.difference && item.measurement.difference > 0 ? "text-positive" : undefined}>{item.status}</span></td>
-        <td>{item.measurement ? fraction(item.measurement.candidate, item.measurement.size) : item.independentlyScored ? "See iteration history" : "Not measured"}</td>
-        <td>{item.measurement ? signedPoints(item.measurement.difference) : "—"}</td>
+        <td>{item.measurement ? fraction(item.measurement.candidate, item.measurement.size) : item.independentlyScored ? <Link to={researchRecordPath(path, "experiments")}>See iteration history</Link> : "Not measured"}</td>
+        {decisionScores && <td>{item.measurement ? signedPoints(item.measurement.difference) : "—"}</td>}
       </tr>)}</tbody>
     </table>
   </div>;
@@ -95,11 +99,11 @@ function SplitReceipts({ selection }: { selection?: Receipt }) {
   })}</>;
 }
 
-export function ExperimentLaboratory({ study, execution, path, recordId, selected, setSelected }: {
-  study: Receipt | null; execution?: RestrictedResearchExecution | null; path: string; recordId?: string;
+export function ExperimentLaboratory({ study, execution, scoredVersions, path, recordId, selected, setSelected }: {
+  study: Receipt | null; execution?: RestrictedResearchExecution | null; scoredVersions?: ReadonlySet<string>; path: string; recordId?: string;
   selected: string[]; setSelected: Dispatch<SetStateAction<string[]>>;
 }) {
-  const all = studyApproaches(study, execution);
+  const all = studyApproaches(study, execution, scoredVersions);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("all");
   const [comparing, setComparing] = useState(false);
@@ -212,10 +216,12 @@ export function ExperimentLaboratory({ study, execution, path, recordId, selecte
   </section>;
 }
 
-export function ResearchOutcome({ study, path, state, nextAction, researchOnly, independentMeasurement = false, awaitingAdmission = false }: {
-  study: Receipt | null; path: string; state: string; nextAction: string; researchOnly: boolean; independentMeasurement?: boolean; awaitingAdmission?: boolean;
+export function ResearchOutcome({ study, execution, scoredVersions, path, state, nextAction, researchOnly, independentMeasurement = false, awaitingAdmission = false }: {
+  study: Receipt | null; execution?: RestrictedResearchExecution | null; scoredVersions?: ReadonlySet<string>;
+  path: string; state: string; nextAction: string; researchOnly: boolean; independentMeasurement?: boolean; awaitingAdmission?: boolean;
 }) {
-  const approaches = studyApproaches(study);
+  const approaches = studyApproaches(study, execution, scoredVersions);
+  const workspaceCount = records(study?.experimental_workspaces).length;
   const measured = approaches.filter(item => item.measurement);
   const sources = objectiveSources(study);
   const selection = record(study?.experiment_selection);
@@ -253,34 +259,37 @@ export function ResearchOutcome({ study, path, state, nextAction, researchOnly, 
         <Link className={buttonClass()} to={researchRecordPath(path, "findings")}>Review findings</Link>
       </div>
     </section>
-    {(!independentMeasurement || measured.length > 0) && (!researchOnly || measured.length > 0) && <section aria-label="Overall improvements">
+    {measured.length > 0 && <section aria-label="Overall improvements">
       <div className="mb-2"><h2 className="studio-heading">Overall improvements</h2><p className="text-sm text-muted">Comparisons on recorded evaluation inputs.</p></div>
       <div className="studio-panel studio-metrics">
-        <div><span>Development accuracy change</span><strong className={result && result.difference > 0 ? "text-positive" : undefined}>{result ? signedPoints(result.difference) : "Not measured"}</strong>
-          {result && <><small>{result.relative === undefined ? "Relative change undefined" : `${number.format(result.relative)}% relative change`}</small>
-            <Link to={bestPath}>Supporting measurement</Link></>}</div>
-        <div><span>Correct cases · selected candidate</span><strong>{result ? fraction(result.candidate, result.size) : "Not measured"}</strong>
-          {result && <small>Baseline {fraction(result.baseline, result.size)}</small>}</div>
-        <div><span>Development gains</span><strong>{measured.length ? `${measured.filter(item => (item.measurement?.difference ?? 0) > 0).length}/${measured.length}` : "Not measured"}</strong>
+        {result && <>
+          <div><span>Development accuracy change</span><strong className={result.difference > 0 ? "text-positive" : undefined}>{signedPoints(result.difference)}</strong>
+            <small>{result.relative === undefined ? "Relative change undefined" : `${number.format(result.relative)}% relative change`}</small>
+            <Link to={bestPath}>Supporting measurement</Link></div>
+          <div><span>Correct cases · selected candidate</span><strong>{fraction(result.candidate, result.size)}</strong>
+            <small>Baseline {fraction(result.baseline, result.size)}</small></div>
+        </>}
+        <div><span>Development gains</span><strong>{measured.filter(item => (item.measurement?.difference ?? 0) > 0).length}/{measured.length}</strong>
           <Link to={researchRecordPath(path, "experiments")}>Review experiment outcomes</Link></div>
       </div>
     </section>}
-    <div className="studio-overview-grid">
-      <section className="min-w-0">
+    {(!researchOnly || measured.length > 0 || independentMeasurement || awaitingAdmission) &&
+      (approaches.length > 0 || workspaceCount > 0 || independentMeasurement) && <div className="studio-overview-grid">
+      {approaches.length > 0 && <section className="min-w-0">
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <h2 className="studio-heading">Experimental work <span className="ml-1 text-xs text-muted">{approaches.length}</span></h2>
           <Link className={buttonClass()} to={researchRecordPath(path, "experiments")}>Open laboratory <ChevronRight size={15} aria-hidden /></Link>
         </div>
         <div className="studio-panel"><ApproachesTable rows={approaches.slice(0, 6)} path={path} /></div>
-      </section>
+      </section>}
       <section className="studio-panel studio-content">
         <h2 className="studio-heading">Execution inventory</h2>
         {[[approaches.length, "Recorded approaches", "experiments"], ...(independentMeasurement ? [] : [[measured.length, "Measured candidates", "experiments"]]),
-          [records(study?.experimental_workspaces).length, "Generated workspace versions", "code"]].map(([value, label, view]) =>
+          [workspaceCount, "Generated workspace versions", "code"]].map(([value, label, view]) =>
           <Link className="studio-inventory-row" key={label} to={researchRecordPath(path, String(view))}><strong>{value}</strong><span>{label}</span><ChevronRight size={14} aria-hidden /></Link>)}
         <Link className="studio-inventory-row" to={researchRecordPath(path, "sandboxes")}><Box size={17} aria-hidden /><span>Sandbox availability</span><ChevronRight size={14} aria-hidden /></Link>
       </section>
-    </div>
+    </div>}
   </div>;
 }
 

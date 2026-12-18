@@ -5,7 +5,7 @@ import { ApiError, networkProblem } from "../../lib/problem";
 import { ResearchScreen } from "./ResearchScreen";
 
 const currentRole = vi.hoisted(() => ({ value: "developer" }));
-const client = vi.hoisted(() => ({ researchCapabilities: vi.fn(), createResearchPlan: vi.fn(), interpretObjective: vi.fn(), getResearchPlan: vi.fn(), listDatasets: vi.fn().mockResolvedValue({ items: [] }), listArtifacts: vi.fn().mockResolvedValue({ items: [] }) }));
+const client = vi.hoisted(() => ({ researchCapabilities: vi.fn(), createResearchPlan: vi.fn(), reviseResearchPlan: vi.fn(), interpretObjective: vi.fn(), getResearchPlan: vi.fn(), listDatasets: vi.fn().mockResolvedValue({ items: [] }), listArtifacts: vi.fn().mockResolvedValue({ items: [] }) }));
 vi.mock("../../api/session", () => ({ useSession: () => ({ client }) }));
 vi.mock("../../api/queries", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../api/queries")>(),
@@ -108,7 +108,7 @@ it("opts in explicitly without sending labeled cases or attaching a repository",
   }), expect.any(String)));
 });
 
-it("creates an owner-opted complete Python draft without carrying references, labels or repositories", async () => {
+it("creates an owner-opted complete Python draft with references and without benchmark labels", async () => {
   currentRole.value = "owner";
   const scope = { workspaceId: "workspace", projectId: "project" };
   client.researchCapabilities.mockResolvedValue({ python_experiment_available: true });
@@ -124,12 +124,12 @@ it("creates an owner-opted complete Python draft without carrying references, la
   fireEvent.change(screen.getByLabelText("Research time limit"), { target: { value: "3600" } });
   fireEvent.change(screen.getByLabelText("Maximum work stages"), { target: { value: "2" } });
   fireEvent.click(optIn);
-  expect(screen.queryByLabelText("Reference or URL")).toBeNull();
+  expect(screen.getByLabelText("Reference or URL")).toHaveValue("https://example.com");
   expect(screen.queryByLabelText("Optional decision benchmark (JSON)")).toBeNull();
   fireEvent.click(await screen.findByRole("button", { name: "Save objective as pending" }));
   await waitFor(() => expect(client.createResearchPlan).toHaveBeenCalledWith(scope, expect.objectContaining({
     domain: "auto", generate_workspace: true, require_objective_completeness: true,
-    python_evaluation_draft: true, decision_benchmark: undefined, external_references: undefined, snapshot_id: null,
+    python_evaluation_draft: true, decision_benchmark: undefined, external_references: ["https://example.com"], snapshot_id: null,
     work_limits: { max_stages: 4, max_elapsed_seconds: 900 },
   }), expect.any(String)));
 });
@@ -218,6 +218,47 @@ it("offers only project-scoped reference sources positively marked eligible by t
   await waitFor(() => expect(client.createResearchPlan).toHaveBeenCalledWith(scope, expect.objectContaining({
     dataset_version_id: "prepared-version", reference_baseline_artifact_id: "eligible", python_evaluation_draft: true,
   }), expect.any(String)));
+});
+
+it("refreshes the interpretation when only the selected reference changes or is cleared", async () => {
+  currentRole.value = "owner";
+  const scope = { workspaceId: "workspace", projectId: "project" };
+  client.researchCapabilities.mockResolvedValue({ python_experiment_available: true, objective_preview_available: true });
+  client.listDatasets.mockResolvedValueOnce({ items: [
+    { name: "Prepared values", latest: { id: "prepared-version", corpus_version_id: null } },
+  ], next_cursor: null });
+  client.listArtifacts.mockResolvedValueOnce({ items: [{
+    id: "eligible", name: "Versioned comparator", workspace_id: "workspace", project_id: "project",
+    media_type: "application/json", content_sha256: "a".repeat(64), size_bytes: 110,
+    reference_baseline_source_eligible: true,
+  }], next_cursor: null });
+  client.interpretObjective.mockResolvedValue({
+    intent: "Compare predictions", problem: "Predict a scalar", expected_outcomes: [], deliverables: [],
+    explicit_constraint_quotes: [], inferred_constraints: [], assumptions: [], success_criteria: [],
+    declared_constraints: [], unspecified_information: [], clarifying_questions: [], receipt: "receipt",
+  });
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ResearchScreen scope={scope} initialObjective="Compare predictions on fixed inputs." />
+  </QueryClientProvider>);
+  fireEvent.click(await screen.findByText(/Method and experiment settings/));
+  fireEvent.click(await screen.findByLabelText("Request an independently evaluated Python experiment"));
+  fireEvent.change(await screen.findByLabelText("Prepared development dataset (optional)"),
+    { target: { value: "prepared-version" } });
+  const lookup = await screen.findByLabelText("Use an existing reference workspace (optional)");
+  const interpret = () => screen.findByRole("button", { name: "Interpret objective" });
+  fireEvent.click(await interpret());
+  expect(await screen.findByRole("heading", { name: "Objective interpretation" })).toBeVisible();
+  expect(client.interpretObjective.mock.lastCall?.[1]).not.toHaveProperty("reference_baseline_artifact_id");
+  fireEvent.change(lookup, { target: { value: "eligible" } });
+  expect(screen.queryByRole("heading", { name: "Objective interpretation" })).toBeNull();
+  fireEvent.click(await interpret());
+  expect(await screen.findByRole("heading", { name: "Objective interpretation" })).toBeVisible();
+  expect(client.interpretObjective.mock.lastCall?.[1]).toMatchObject({
+    dataset_version_id: "prepared-version", reference_baseline_artifact_id: "eligible",
+  });
+  fireEvent.change(lookup, { target: { value: "" } });
+  expect(screen.queryByRole("heading", { name: "Objective interpretation" })).toBeNull();
+  expect(client.createResearchPlan).not.toHaveBeenCalled();
 });
 
 it("does not carry a previous reference selection after changing the prepared dataset", async () => {
@@ -469,6 +510,43 @@ it("rotates the idempotency key after a server preview error while preserving it
   expect(keys[2]).not.toBe(keys[1]);
 });
 
+it("keeps a truncated draft, offers pending save and asks again before another metered preview", async () => {
+  currentRole.value = "owner";
+  const scope = { workspaceId: "workspace", projectId: "project" };
+  client.researchCapabilities.mockResolvedValue({
+    objective_preview_available: true, local_objective_models: true, objective_preview_max_output_tokens: 3500,
+    objective_preview_accepts_token_cap: true,
+  });
+  client.interpretObjective.mockRejectedValueOnce(new ApiError({
+    type: "about:blank", title: "Preview unavailable", status: 503, detail: "Response cut short.",
+    code: "OBJECTIVE_PREVIEW_OUTPUT_TRUNCATED", request_id: "req-preview",
+  }));
+  const objective = "Forecast monthly demand.";
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ResearchScreen scope={scope} initialObjective={objective} />
+  </QueryClientProvider>);
+  const interpret = await screen.findByRole("button", { name: "Interpret objective" });
+  await waitFor(() => expect(interpret).toBeEnabled());
+  fireEvent.click(interpret);
+  fireEvent.click(await screen.findByText("Authorize and interpret"));
+  await screen.findByText(/before dataset preparation.*3,500-token/);
+  expect(screen.getByDisplayValue(objective)).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: /Go to “Save objective/ }));
+  expect(screen.getByRole("button", { name: "Save objective as pending" })).toHaveFocus();
+  expect(client.createResearchPlan).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Retry interpretation" }));
+  await screen.findByText("Authorize and interpret");
+  const tokens = await screen.findByLabelText(/Preview output tokens/);
+  fireEvent.change(tokens, { target: { value: "3501" } });
+  expect(screen.getByText("Authorize and interpret")).toBeDisabled();
+  fireEvent.change(tokens, { target: { value: "3000" } });
+  expect(client.interpretObjective).toHaveBeenCalledExactlyOnceWith(
+    scope, expect.objectContaining({ objective }), expect.any(String), true, 3500,
+  );
+  fireEvent.click(screen.getByText("Authorize and interpret"));
+  await waitFor(() => expect(client.interpretObjective).toHaveBeenLastCalledWith(scope, expect.anything(), expect.any(String), true, 3000));
+});
+
 it("displays the configured effective interpretation token allowance in the consent dialog", async () => {
   currentRole.value = "owner";
   const scope = { workspaceId: "workspace", projectId: "project" };
@@ -483,4 +561,55 @@ it("displays the configured effective interpretation token allowance in the cons
   await waitFor(() => expect(button).toBeEnabled());
   fireEvent.click(button);
   expect(screen.getByText(/capped at 3,072 output tokens/)).toBeInTheDocument();
+});
+
+it("shows a superseded pending record as history, not an actionable objective", async () => {
+  const scope = { workspaceId: "workspace", projectId: "project" };
+  client.getResearchPlan.mockResolvedValueOnce({
+    id: "prior", revision: 1, objective: "Compare approaches.", domain: "auto",
+    objective_review_pending: true, superseded_by_id: "revised",
+  });
+  client.researchCapabilities.mockResolvedValue({ objective_preview_available: true });
+  render(<QueryClientProvider client={new QueryClient()}><ResearchScreen scope={scope} planId="prior" /></QueryClientProvider>);
+
+  expect(await screen.findByRole("heading", { name: "Superseded objective draft" })).toBeVisible();
+  expect(screen.getByText("Compare approaches.")).toBeVisible();
+  expect(screen.getByRole("link", { name: "Open revised plan" })).toHaveAttribute("href", "/w/workspace/p/project/research/revised");
+  expect(screen.queryByRole("list", { name: "Research setup" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Interpret objective" })).not.toBeInTheDocument();
+  expect(client.interpretObjective).not.toHaveBeenCalled();
+});
+
+it("reopens exact saved versions and previews the revision without granting execution", async () => {
+  const scope = { workspaceId: "workspace", projectId: "project" };
+  const plan = {
+    id: "pending", revision: 3, objective: "Compare approaches.", domain: "auto", objective_review_pending: true,
+    source_version_ids: ["doc-a", "doc-b"], repo_context_id: "repo-version", python_evaluation_draft: true,
+    development_dataset: { name: "Observations", version_id: "dataset-v2", verified_source: "Published collection", manifest_sha256: "d".repeat(64) },
+  };
+  client.getResearchPlan.mockResolvedValueOnce(plan);
+  client.researchCapabilities.mockResolvedValue({ objective_preview_available: true });
+  client.interpretObjective.mockResolvedValueOnce({
+    intent: "Compare approaches.", problem: "Compare alternatives.", expected_outcomes: [], deliverables: [],
+    explicit_constraint_quotes: [], inferred_constraints: [], assumptions: [], success_criteria: [],
+    declared_constraints: [], unspecified_information: [], clarifying_questions: [], receipt: "a".repeat(64),
+  });
+  client.reviseResearchPlan.mockResolvedValueOnce({ id: "next" });
+  render(<QueryClientProvider client={new QueryClient()}>
+    <ResearchScreen scope={scope} planId={plan.id} />
+  </QueryClientProvider>);
+  expect(await screen.findByText("Verified source: Published collection")).toBeVisible();
+  fireEvent.click(screen.getByText("Saved inputs for revision 3"));
+  for (const id of ["doc-a", "doc-b", "repo-version", "dataset-v2", "d".repeat(64)]) expect(screen.getByText(id)).toBeVisible();
+  const button = screen.getByRole("button", { name: "Interpret objective" });
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
+  fireEvent.click(await screen.findByRole("button", { name: "Save interpretation" }));
+  expect(client.interpretObjective.mock.lastCall?.[1]).toMatchObject({
+    source_version_ids: plan.source_version_ids, repo_context_id: plan.repo_context_id, dataset_version_id: "dataset-v2",
+  });
+  await waitFor(() => expect(client.reviseResearchPlan).toHaveBeenCalledExactlyOnceWith(
+    scope, plan, plan.objective, expect.any(String), undefined, false, expect.objectContaining({ interpretation_receipt: "a".repeat(64) }),
+  ));
+  expect(client.createResearchPlan).not.toHaveBeenCalled();
 });

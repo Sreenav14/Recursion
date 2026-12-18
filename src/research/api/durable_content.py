@@ -63,12 +63,14 @@ class PostgresContentCatalog:
                                              reference_baseline_source_eligible=True if eligible else None), ref))
             return records
 
-    def register_artifact(self, scope, who, storage, body, content, key):
+    def register_artifact(self, scope, who, storage, body, content, key, *, stage_reference=False):
         checksum = sha256_hex(content)
-        digest = fingerprint([body.name, body.media_type, checksum])
+        digest = fingerprint([body.name, body.media_type, checksum]
+                             + (["reference-workspaces"] if stage_reference else []))
 
         def prepare(_):
-            object_key = f"{scope.workspace_id}/{scope.project_id}/manual/{digest}"
+            suffix = f"reference-workspaces/{checksum}" if stage_reference else f"manual/{digest}"
+            object_key = f"{scope.workspace_id}/{scope.project_id}/{suffix}"
             version = storage.put("ar-artifacts", object_key, content)
             return ObjectRef("ar-artifacts", object_key, version, checksum, len(content))
 
@@ -235,16 +237,46 @@ class PostgresContentCatalog:
                 return DatasetImportView(id=ident, dataset_id=dataset, name=title, status="ready")
         return None
 
-    def discover_development_inputs(self, scope, who, key, name, source, fetch):
+    def exact_development_import(self, scope, who, version_id):
+        """Resolve only a ready scoped numeric version with its immutable feature receipt."""
+        with self._authorize(scope.workspace_id, who, write=True) as authorized:
+            if authorized is None:
+                return None
+            cursor, _ = authorized
+            cursor.execute("""
+                SELECT b.id,b.dataset_id,b.name FROM ar.benchmark_imports b
+                JOIN ar.dataset_versions v ON (v.workspace_id,v.project_id,v.dataset_id,v.id)
+                    =(b.workspace_id,b.project_id,b.dataset_id,b.id)
+                JOIN ar.projects p ON (p.workspace_id,p.id)=(b.workspace_id,b.project_id)
+                WHERE (b.workspace_id,b.project_id,b.id)=(%s,%s,%s)
+                  AND p.status='active' AND b.status='ready'
+                  AND v.status='frozen' AND v.input_kind='numeric_development'
+                  AND ar.has_numeric_development_feature_receipt(
+                      v.workspace_id,v.project_id,v.dataset_id,v.id,v.manifest_sha256::text)
+            """, (*self._scope(scope), version_id))
+            if row := cursor.fetchone():
+                return DatasetImportView(id=row[0], dataset_id=row[1], name=row[2], status="ready")
+        return None
+
+    def discover_development_inputs(self, scope, who, key, name, source, fetch, *, catalog_table=None):
         from ..evaluation.dataset_discovery import (ConfiguredDevelopmentBundle, ConfiguredTabularDataset,
                                                      registered_source, source_allowed)
         adapter = registered_source(source)
+        if catalog_table is not None:
+            from ..evaluation.public_catalog import CatalogTable, HOST
+            from ..evaluation.dataset_discovery import _allowed_hosts
+            if (type(catalog_table) is not CatalogTable or HOST not in _allowed_hosts()
+                    or source != catalog_table.SOURCE or name != catalog_table.NAME):
+                raise Problem(403, "DATASET_SOURCE_DISABLED", "Forbidden", "Catalog import is unavailable.")
+            adapter = catalog_table
+            fetch = adapter.fetch_bundle
         if adapter is None:
             raise Problem(422, "DATASET_SOURCE_UNSUPPORTED", "Dataset unavailable",
                           "No compatible registered source is available.")
         if isinstance(adapter, ConfiguredDevelopmentBundle) and not source_allowed(adapter, scope):
             raise Problem(403, "DATASET_SOURCE_DISABLED", "Forbidden", "The configured source is not enabled.")
-        digest = fingerprint(["discover-v1", source] if not adapter.REVISION else [adapter.REVISION, source])
+        from ..evaluation.dataset_discovery import discovery_digest
+        digest = discovery_digest(adapter, source)
 
         def reusable(cursor):
             # Only the server discovery path emits this request hash. A name or
@@ -259,7 +291,9 @@ class PostgresContentCatalog:
                     AND (%s OR b.created_at >= now() - interval '24 hours')
                     AND EXISTS (SELECT FROM ar.dataset_versions v
                       WHERE (v.workspace_id,v.project_id,v.dataset_id)=(b.workspace_id,b.project_id,b.dataset_id)
-                        AND v.id=b.id AND v.status='frozen' AND v.corpus_version_id IS NULL)))
+                        AND v.id=b.id AND v.status='frozen' AND v.corpus_version_id IS NULL
+                        AND ar.has_numeric_development_feature_receipt(
+                            v.workspace_id,v.project_id,v.dataset_id,v.id,v.manifest_sha256::text))))
                 ORDER BY (b.status='ready') DESC, b.created_at DESC, b.id LIMIT 1
             """, (*self._scope(scope), digest, adapter.REVISION is not None))
             return row[0] if (row := cursor.fetchone()) else None

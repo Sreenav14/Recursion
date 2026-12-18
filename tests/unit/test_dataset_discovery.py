@@ -47,6 +47,30 @@ class DatasetDiscoveryTests(TestCase):
             self.assertIsNone(public_development_source(plan(objective, [], constraints=[blocked])))
         self.assertIsNone(public_development_source(plan("Compare agent memory retrieval algorithms.", [])))
 
+    def test_real_public_source_remains_eligible_with_no_synthetic_or_sandbox_network(self):
+        from unittest.mock import patch
+        from research.evaluation.dataset_discovery import source_diagnosis
+        from research.evaluation.public_catalog import CatalogRequest, HOST
+
+        objective = "Use public UCI measured data to predict a scalar."
+        restriction = ("Do not use reserved holdout rows, network access from the sandbox, "
+                       "new dependencies, or synthetic observations.")
+        need = SimpleNamespace(resource="Public UCI measured dataset", purpose="Fit a regression",
+                               required=True, kind="development_dataset")
+        scope = Scope.parse(uuid4(), uuid4())
+        with patch.dict("os.environ", {"RECURSION_DATASET_PUBLIC_HOSTS": HOST}):
+            accepted = plan(objective + " " + restriction, [need])
+            self.assertIsInstance(public_development_source(accepted, include_catalog=True), CatalogRequest)
+            self.assertEqual(source_diagnosis(accepted, scope)[0], "DATASET_CATALOG_AVAILABLE")
+            for extra in ("Do not use external data.", "Do not use internet.",
+                          "Do not use public datasets or synthetic observations.",
+                          "Do not use synthetic observations or external downloads.",
+                          "Use synthetic observations. " + restriction):
+                with self.subTest(extra=extra):
+                    blocked = plan(objective + " " + extra, [need])
+                    self.assertIsNone(public_development_source(blocked, include_catalog=True))
+        self.assertIsNone(public_development_source(accepted, include_catalog=True))
+
     def test_project_reference_from_clarification_has_priority_and_cannot_fall_back(self):
         draft = plan("Forecast NOAA Mauna Loa monthly CO2")
         review = draft.objective_understanding
@@ -121,3 +145,56 @@ class DatasetDiscoveryTests(TestCase):
         cursor.fetchone.side_effect = [None, (True,)]
         with self.assertRaises(Problem):
             catalog.discover_development_inputs(scope, None, "key", "CO2", noaa_monthly_co2.SOURCE, fetch)
+
+class ExplicitVersionTests(TestCase):
+    def test_only_positive_user_instructions_bind_exact_version(self):
+        from uuid import uuid4
+        from research.evaluation.dataset_discovery import requested_development_versions
+
+        first, second = uuid4(), uuid4()
+        fixture = SimpleNamespace(objective="Compare MAE on frozen development inputs.",
+                                  constraints=[], objective_understanding=SimpleNamespace(
+                                      interpretation=SimpleNamespace(needs=[SimpleNamespace(resource=str(second))]),
+                                      clarification_answers=[]))
+        self.assertEqual(requested_development_versions(fixture), ())
+        fixture.objective_understanding.clarification_answers = [
+            SimpleNamespace(answer=f"Use the existing registered UCI Concrete Compressive Strength version {first}, with its approved split."),
+            SimpleNamespace(answer=f"Do not use the existing frozen dataset version {second}."),
+        ]
+        self.assertEqual(requested_development_versions(fixture), (first,))
+        fixture.constraints = [f"Use the existing frozen dataset version {second}."]
+        self.assertEqual(requested_development_versions(fixture), (second, first))
+
+    def test_use_only_this_projects_exact_frozen_version(self):
+        from research.evaluation.dataset_discovery import requested_development_versions
+
+        existing = uuid4()
+        for apostrophe in ("'", "’"):
+            with self.subTest(apostrophe=apostrophe):
+                wording = (f"Use only this project{apostrophe}s existing approved measurement dataset "
+                           f"version {existing}, keeping its split unchanged.")
+                self.assertEqual(requested_development_versions(plan(wording)), (existing,))
+                negated = "Do not " + wording[0].lower() + wording[1:]
+                self.assertEqual(requested_development_versions(plan(negated)), ())
+                from unittest.mock import patch
+                from research.evaluation.public_catalog import CatalogRequest, HOST
+
+                need = SimpleNamespace(resource="UCI measurements", purpose="Fit",
+                                       required=True, kind="development_dataset")
+                with patch.dict("os.environ", {"RECURSION_DATASET_PUBLIC_HOSTS": HOST}):
+                    catalog_request = plan("Predict a scalar using public UCI measured data.", [need])
+                    self.assertIsInstance(public_development_source(catalog_request, include_catalog=True),
+                                          CatalogRequest)
+                    malformed = plan(catalog_request.objective + " " +
+                                     wording.replace(str(existing), "unknown"), [need])
+                    self.assertIsNone(public_development_source(malformed, include_catalog=True))
+
+    def test_multiple_ids_in_one_directive_and_negated_prefix(self):
+        from uuid import uuid4
+        from research.evaluation.dataset_discovery import requested_development_versions
+
+        first, second = uuid4(), uuid4()
+        plan = SimpleNamespace(objective=f"Use frozen dataset version {first} or {second}.")
+        self.assertEqual(requested_development_versions(plan), (first, second))
+        plan.objective = f"Use existing but not frozen dataset version {first}."
+        self.assertEqual(requested_development_versions(plan), ())

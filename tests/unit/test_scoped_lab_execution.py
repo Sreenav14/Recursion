@@ -307,6 +307,37 @@ class LabCatalogObjectEvaluationTests(TestCase):
 
 
 class SharedPythonNamespaceTests(IsolatedAsyncioTestCase):
+    async def test_hot_evaluator_rebuilds_clients_when_same_scope_credentials_rotate(self):
+        legacy_workspace, workspace = uuid4(), uuid4()
+        scope = Scope(workspace_id=workspace, project_id=uuid4())
+        choose = Mock(return_value="docker.io/library/python@sha256:" + "a" * 64)
+        transports = (Mock(), Mock())
+        first = (Mock(), Mock())
+        second = (Mock(), Mock())
+        for store in (*first, *second):
+            store.service_ready.return_value = True
+        stores = Mock(side_effect=[first, second])
+        for transport in transports:
+            transport.record_object_readiness.return_value = True
+        evaluator = lab.RestrictedLabEvaluation(
+            workspace_id=legacy_workspace, discover_connect=Mock(), evaluation_connect=Mock(), image_digest=None,
+            object_eligible=lambda value: value == scope, object_stores_for_scope=stores,
+            object_image_for_scope=choose, object_approved_environment=Mock(),
+            additional_python_scopes=lambda: (scope,),
+            object_storage_generation_for_scope=Mock(side_effect=["generation-a", "generation-b"]),
+        )
+        with (
+            patch.object(lab, "active_project_scopes", side_effect=lambda *_: iter(())),
+            patch.object(lab, "ObjectResultTransport", side_effect=transports),
+            patch.object(lab, "work_object_evaluation", return_value=True) as score,
+        ):
+            self.assertTrue(evaluator.poll())
+            self.assertTrue(evaluator.poll())
+        self.assertEqual([call.kwargs["prediction_store"] for call in score.call_args_list],
+                         [first[0], second[0]])
+        self.assertEqual([call.kwargs["ready"] for call in transports[0].record_object_readiness.call_args_list],
+                         [True, False])
+
     async def test_new_projects_use_python_only_and_revoked_scope_is_retired(self):
         old_workspace, workspace = uuid4(), uuid4()
         first, second, denied = [Scope(workspace_id=workspace, project_id=uuid4()) for _ in range(3)]

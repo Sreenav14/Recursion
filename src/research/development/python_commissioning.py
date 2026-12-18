@@ -8,6 +8,57 @@ from ..kernel import Scope
 from .primary_profile import DATABASE, REGULAR_WORKSPACE
 
 
+def _exact_scopes(entries):
+    if type(entries) not in (tuple, list) or len(entries) > 32 or not all(type(value) is str for value in entries):
+        raise ValueError("Expected a bounded list of exact Python project scopes")
+    if len(set(entries)) != len(entries):
+        raise ValueError("Python project scopes must be unique")
+    scopes = set()
+    for value in entries:
+        parts = value.split("/")
+        if len(parts) != 2:
+            raise ValueError("Use a canonical workspace UUID/project UUID for each Python scope")
+        workspace, project = map(UUID, parts)
+        if not workspace.int or not project.int or value != f"{workspace}/{project}":
+            raise ValueError("Use a canonical workspace UUID/project UUID for each Python scope")
+        scopes.add(Scope(workspace_id=workspace, project_id=project))
+    return frozenset(scopes)
+
+
+def explicit_python_scopes(env):
+    """Read the operator's exact allowlist, which confers no runtime readiness."""
+    raw = env.get("RECURSION_PYTHON_PROJECT_SCOPES", "")
+    if type(raw) is not str or len(raw) > 4096:
+        raise ValueError("Invalid bounded Python project scope configuration")
+    return _exact_scopes([part.strip() for part in raw.split(",")] if raw.strip() else [])
+
+
+def published_python_scopes(env):
+    """Read full scope keys emitted only after execution storage commissioning."""
+    raw = env.get("RECURSION_PYTHON_COMMISSIONED_PROJECT_SCOPES", "[]")
+    if type(raw) is not str or len(raw) > 4096:
+        raise ValueError("Invalid bounded published Python scopes")
+    return _exact_scopes(json.loads(raw))
+
+
+def active_exact_python_scopes(connect, scopes, *, dsn):
+    """Recheck exact project IDs against active rows without workspace-wide discovery."""
+    if not scopes:
+        return frozenset()
+    _require_regular_primary_dsn(dsn)
+    active = set()
+    with connect() as connection, connection.transaction(), connection.cursor() as cursor:
+        for scope in sorted(scopes, key=lambda value: (value.workspace_id, value.project_id)):
+            cursor.execute("SELECT set_config('app.workspace_id', %s, true)", (str(scope.workspace_id),))
+            cursor.execute("""SELECT EXISTS (SELECT FROM ar.projects p
+                              JOIN ar.workspaces w ON w.id=p.workspace_id
+                              WHERE (p.workspace_id,p.id)=(%s,%s) AND p.status='active' AND w.status='active')""",
+                           (scope.workspace_id, scope.project_id))
+            if cursor.fetchone() == (True,):
+                active.add(scope)
+    return frozenset(active)
+
+
 def _require_regular_primary_dsn(dsn):
     from psycopg.conninfo import conninfo_to_dict
 
@@ -58,7 +109,10 @@ def commissioned_python_scopes(env, *, dsn=None):
     legacy = commissioned_python_scope(env, dsn=dsn)
     if legacy is not None:
         result.add(legacy)
-    return frozenset(result)
+    published = published_python_scopes(env)
+    if published:
+        _require_regular_primary_dsn(dsn)
+    return frozenset(result | published)
 
 
 
@@ -128,24 +182,32 @@ def plan_regular_python_enrollment(connect, env, *, dsn):
 
 def active_commissioned_python_scopes(connect, env, *, dsn):
     """Revalidate commissioned regular projects without trusting project discovery itself."""
-    from .python_storage_live import public_hot_python_projects
+    from .python_storage_live import public_hot_python_readiness
 
-    latest = public_hot_python_projects(env)
-    if latest is None:
+    readiness = public_hot_python_readiness(env)
+    discovery_env = env
+    if readiness is None:
         configured = commissioned_python_scopes(env, dsn=dsn)
+        exact = published_python_scopes(env)
     else:
-        if not latest:
+        latest, exact_keys = readiness
+        if not latest and not exact_keys:
             return frozenset()
         # Public generation is only storage availability metadata; active
         # project discovery and independent package checks remain mandatory.
         hot = {**env, "RECURSION_ENABLE_PHASE1_PYTHON": "1",
                "RECURSION_ENABLE_PROMOTED_REGULAR_PYTHON": "1",
-               "RECURSION_REGULAR_PYTHON_PROJECTS": json.dumps(latest)}
+               "RECURSION_REGULAR_PYTHON_PROJECTS": json.dumps(latest),
+               "RECURSION_PYTHON_COMMISSIONED_PROJECT_SCOPES": json.dumps(exact_keys)}
         configured = commissioned_python_scopes(hot, dsn=dsn)
-    labs = {scope for scope in configured if str(scope.workspace_id) == LAB_WORKSPACE_ID}
-    regular = {scope for scope in configured if str(scope.workspace_id) == REGULAR_WORKSPACE}
+        exact = published_python_scopes(hot)
+        discovery_env = hot
+    legacy = configured - exact
+    labs = {scope for scope in legacy if str(scope.workspace_id) == LAB_WORKSPACE_ID}
+    regular = {scope for scope in legacy if str(scope.workspace_id) == REGULAR_WORKSPACE}
+    active_exact = active_exact_python_scopes(connect, configured & exact, dsn=dsn)
     if not regular:
-        return frozenset(labs)
-    active = {scope for scope in discover_regular_python_projects(connect, env, dsn=dsn) if scope in regular}
-    return frozenset(labs | active)
+        return frozenset(labs | active_exact)
+    active = {scope for scope in discover_regular_python_projects(connect, discovery_env, dsn=dsn) if scope in regular}
+    return frozenset(labs | active | active_exact)
 

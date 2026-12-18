@@ -16,7 +16,11 @@ from ..kernel import Scope
 from .pilot_replay_store import OwnerPilotReplayStore, _dpapi
 from .primary_profile import REGULAR_WORKSPACE
 from itertools import chain
-from .python_commissioning import additional_import_scopes, discover_regular_python_projects, import_scope_key
+from .python_commissioning import (
+    active_exact_python_scopes, additional_import_scopes, discover_regular_python_projects, explicit_python_scopes,
+    import_scope_key,
+)
+from .reference_staging import configured_reference_scope, REFERENCE_STAGING_ROLES
 from .python_project_enrollment import MAX_PROJECTS_PER_PASS, python_project_grants
 
 
@@ -25,6 +29,7 @@ _LIMIT = 48 * 1024
 _ROLES = frozenset(("runner", "prediction", "cases"))
 _MANIFEST_ROLES = frozenset(("manifest-reader", "manifest-writer"))
 _IMPORT_ROLES = frozenset(("feature-import", "case-import"))
+_REVIEW_ROLES = frozenset(("review-feature", "cases"))
 
 # Fixed operator script. Policy text and newly minted project credentials come
 # over stdin; use the same existing in-network administration channel. Never
@@ -84,12 +89,25 @@ class PythonStorageStartup:
     hot_public: dict = field(default_factory=dict, repr=False)
     _hot_workers: dict = field(default_factory=dict, repr=False)
     _baseline_credentials: dict = field(default_factory=dict, repr=False)
+    _review_case_credentials: dict = field(default_factory=dict, repr=False)
+    _review_feature_credentials: dict = field(default_factory=dict, repr=False)
+    commissioned_scopes: tuple[str, ...] = ()
+    _reference_staging_credentials: dict = field(default_factory=dict, repr=False)
 
     def owner_baseline_writer(self, scope):
         """Only the existing owner supervisor receives this setup-only credential."""
-        if type(scope) is not Scope or str(scope.workspace_id) != REGULAR_WORKSPACE:
+        if type(scope) is not Scope:
             raise PermissionError("Baseline setup must stay in the selected project scope")
-        pair = self._baseline_credentials.get(str(scope.project_id))
+        pair = self._baseline_credentials.get(import_scope_key(scope))
+        return tuple(pair) if pair else None
+
+    def review_cases(self, scope):
+        """Only the existing owner supervisor receives this review-only credential."""
+        pair = self._review_case_credentials.get(import_scope_key(scope))
+        return tuple(pair) if pair else None
+
+    def review_features(self, scope):
+        pair = self._review_feature_credentials.get(import_scope_key(scope))
         return tuple(pair) if pair else None
 
     def public_launch_environment(self):
@@ -103,35 +121,71 @@ class PythonStorageStartup:
         return self._hot_workers[lane]
 
     def public_environment(self):
-        if not self.projects:
+        if not self.projects and not self.commissioned_scopes:
             return {}
-        return {
+        result = {
             "RECURSION_ENABLE_PHASE1_PYTHON": "1",
-            "RECURSION_ENABLE_PROMOTED_REGULAR_PYTHON": "1",
-            "RECURSION_REGULAR_PYTHON_PROJECTS": json.dumps(self.projects),
         }
+        if self.projects:
+            result.update(RECURSION_ENABLE_PROMOTED_REGULAR_PYTHON="1",
+                          RECURSION_REGULAR_PYTHON_PROJECTS=json.dumps(self.projects))
+        if self.commissioned_scopes:
+            result["RECURSION_PYTHON_COMMISSIONED_PROJECT_SCOPES"] = json.dumps(self.commissioned_scopes)
+        return result
 
     def worker_environment(self, lane):
+        if lane == "api":
+            result = ({"RECURSION_PYTHON_REVIEW_FEATURE_KEYS": json.dumps(self._review_feature_credentials)}
+                      if self._review_feature_credentials else {})
+            if self._reference_staging_credentials:
+                result["RECURSION_REFERENCE_STAGING_KEYS"] = json.dumps({
+                    project: roles["reference-stage-writer"]
+                    for project, roles in self._reference_staging_credentials.items()
+                })
+            return result
         if lane not in ("runner", "evaluation", "research"):
             raise PermissionError("Only the existing scoped worker lanes receive storage identities")
         result = self.public_environment()
         if lane == "evaluation" and self._import_credentials:
             result["RECURSION_PYTHON_IMPORT_KEYS"] = json.dumps(self._import_credentials)
-        if not self.projects:
+        if not self._credentials:
             return result
         roles = {"runner": ("runner",), "evaluation": ("prediction", "cases"), "research": ()}[lane]
         if roles:
             result["RECURSION_PYTHON_ROLE_PROJECT_KEYS"] = json.dumps({
                 project: {role: self._credentials[project][role] for role in roles}
-                for project in self.projects
+                for project in self._credentials
             })
         role = {"evaluation": "manifest-writer", "research": "manifest-reader"}.get(lane)
         if role:
-            manifest = {project: self._credentials[project][role] for project in self.projects
+            manifest = {project: self._credentials[project][role] for project in self._credentials
                         if role in self._credentials[project]}
             if manifest:
                 result["RECURSION_PYTHON_MANIFEST_KEYS"] = json.dumps(manifest)
         return result
+
+
+def _valid_roles(roles, *, regular):
+    if type(roles) is not dict:
+        return False
+    granted = set(roles)
+    staging = granted & REFERENCE_STAGING_ROLES
+    if staging:
+        if staging != REFERENCE_STAGING_ROLES or not _REVIEW_ROLES <= granted:
+            return False
+        granted -= staging
+    if "review-feature" in granted:
+        if not _REVIEW_ROLES <= granted:
+            return False
+        rest = granted - _REVIEW_ROLES - {"baseline-writer"}
+        if _IMPORT_ROLES <= rest:
+            rest -= _IMPORT_ROLES
+        execution = _ROLES - _REVIEW_ROLES
+        return rest in (set(), execution, execution | _MANIFEST_ROLES) or (regular and rest == _MANIFEST_ROLES)
+    return granted == _IMPORT_ROLES or (regular and granted in (
+        _ROLES, _ROLES | _MANIFEST_ROLES, _ROLES | _IMPORT_ROLES, _ROLES | _MANIFEST_ROLES | _IMPORT_ROLES,
+        _MANIFEST_ROLES, _MANIFEST_ROLES | _IMPORT_ROLES,
+    ))
 
 
 def _safe_projects(doc):
@@ -144,11 +198,8 @@ def _safe_projects(doc):
     for project, roles in doc["projects"].items():
         parts = project.split("/") if isinstance(project, str) else []
         if (len(parts) not in (1, 2) or any(str(UUID(part)) != part or not UUID(part).int for part in parts)
-                or (len(parts) == 2 and (parts[0] == REGULAR_WORKSPACE or type(roles) is not dict or set(roles) != _IMPORT_ROLES))
-                or type(roles) is not dict or set(roles) not in (
-                    _ROLES, _ROLES | _MANIFEST_ROLES, _IMPORT_ROLES,
-                    _ROLES | _IMPORT_ROLES, _ROLES | _MANIFEST_ROLES | _IMPORT_ROLES,
-                    _MANIFEST_ROLES, _MANIFEST_ROLES | _IMPORT_ROLES)):
+                or (len(parts) == 2 and parts[0] == REGULAR_WORKSPACE)
+                or not _valid_roles(roles, regular=len(parts) == 1)):
             raise PermissionError("Invalid registered Python scope or lane")
         for pair in roles.values():
             if (type(pair) is not list or len(pair) != 2
@@ -159,6 +210,18 @@ def _safe_projects(doc):
             names.add(pair[0])
             values.add(pair[1])
     return doc["projects"]
+
+
+def build_owner_reference_staging_reader(owner_home, environ, scope, client_factory):
+    """Read only the owner's sealed credential, and only for the configured scope."""
+    from .scoped_lab_python import _scoped_store
+
+    if type(scope) is not Scope or scope != configured_reference_scope(environ):
+        return None
+    home = Path(owner_home)
+    OwnerPilotReplayStore._safe_directory(home)
+    pair = _load(home / _NAME).get(import_scope_key(scope), {}).get("reference-stage-reader")
+    return _scoped_store("reference-stage-reader", scope, pair, client_factory) if pair else None
 
 
 def _load(path):
@@ -233,10 +296,13 @@ def prepare_python_storage_startup(*, root, owner_home, settings, environ, dsn,
     Archive/ineligible scopes are excluded from worker delivery; revoke old
     IAM identities only through the independently authorized operator path.
     """
-    flags = ("RECURSION_ENABLE_AUTOMATIC_PYTHON_ENROLLMENT", "RECURSION_ENABLE_PHASE1_PYTHON",
-             "RECURSION_ENABLE_PROMOTED_REGULAR_PYTHON")
+    flags = ("RECURSION_ENABLE_AUTOMATIC_PYTHON_ENROLLMENT", "RECURSION_ENABLE_PHASE1_PYTHON")
     if not all(environ.get(key) == "1" for key in flags):
         return None  # launcher may retain its existing manual mode
+    configured = explicit_python_scopes(environ)
+    regular_enabled = environ.get("RECURSION_ENABLE_PROMOTED_REGULAR_PYTHON") == "1"
+    if not regular_enabled and not configured:
+        return None
     if not callable(discover_connect) or not callable(approve_scope):
         raise PermissionError("Automatic project MinIO startup requires an independent eligibility policy")
     if prepare_baseline_scope is not None and not callable(prepare_baseline_scope):
@@ -264,32 +330,48 @@ def prepare_python_storage_startup(*, root, owner_home, settings, environ, dsn,
     try:
         projects = _load(path)
         current = {}
+        legacy_projects = set()
+        commissioned_scopes = set()
         imports = {}
+        staging_credentials = {}
         baseline = {}
+        review_cases = {}
+        review_features = {}
         next_registry = dict(projects)
         items = []
         work = 0
         seen = set()
         manifest_exchange = environ.get("RECURSION_ENABLE_EXECUTION_MANIFEST_PUBLICATION") == "1"
         development_import = environ.get("RECURSION_ENABLE_NUMERIC_IMPORT") == "1"
-        regular_scopes = discover_regular_python_projects(discover_connect, environ, dsn=dsn)
+        staging_scope = configured_reference_scope(environ)
+        exact = active_exact_python_scopes(discover_connect, configured, dsn=dsn)
+        regular_scopes = discover_regular_python_projects(discover_connect, environ, dsn=dsn) if regular_enabled else ()
         extra_scopes = additional_import_scopes(discover_connect, environ, dsn=dsn) if environ.get("RECURSION_NUMERIC_IMPORT_WORKSPACES") else ()
-        for scope in chain(regular_scopes, extra_scopes):
+        import_workspaces = {item.strip() for item in environ.get("RECURSION_NUMERIC_IMPORT_WORKSPACES", "").split(",")}
+        for scope in chain(sorted(exact, key=import_scope_key), regular_scopes, extra_scopes):
             if type(scope) is not Scope:
                 continue
             regular = str(scope.workspace_id) == REGULAR_WORKSPACE
-            if not regular and (not development_import or str(scope.workspace_id) not in
-                                {item.strip() for item in environ.get("RECURSION_NUMERIC_IMPORT_WORKSPACES", "").split(",")}):
+            explicit = scope in exact
+            import_project = development_import and (regular or str(scope.workspace_id) in import_workspaces)
+            if not regular and not import_project and not explicit:
                 continue
             project = import_scope_key(scope)
             if project in seen:
                 continue
             seen.add(project)
-            execution = regular and approve_scope(scope) is True
-            pre_run = (regular and manifest_exchange and prepare_baseline_scope is not None and prepare_baseline_scope(scope) is True)
+            execution = (regular or explicit) and approve_scope(scope) is True
+            pre_run = ((regular or explicit) and manifest_exchange and prepare_baseline_scope is not None
+                       and prepare_baseline_scope(scope) is True)
+            baseline_role = "baseline-writer" if explicit else "manifest-writer"
             grants = [grant for grant in python_project_grants(
-                scope, manifest_exchange=regular and manifest_exchange, development_import=development_import)
-                if execution or grant.role in _IMPORT_ROLES or (pre_run and grant.role in _MANIFEST_ROLES)]
+                scope, manifest_exchange=(regular or explicit) and manifest_exchange, development_import=import_project,
+                explicit=explicit, reference_staging=explicit and scope == staging_scope)
+                if ((execution and grant.role in _ROLES | _MANIFEST_ROLES)
+                    or grant.role in _IMPORT_ROLES
+                    or (explicit and grant.role in _REVIEW_ROLES)
+                    or (explicit and scope == staging_scope and grant.role in REFERENCE_STAGING_ROLES)
+                    or (pre_run and (grant.role == baseline_role if explicit else grant.role in _MANIFEST_ROLES)))]
             roles = dict(projects.get(project, {}))
             missing = [grant for grant in grants if grant.role not in roles]
             if (missing and work < MAX_PROJECTS_PER_PASS and len(items) + len(missing) <= 20
@@ -301,12 +383,22 @@ def prepare_python_storage_startup(*, root, owner_home, settings, environ, dsn,
                     items.append({"access_key": name, "secret_key": secret, "policy": grant.policy()})
                 next_registry[project] = roles
                 work += 1
-            if execution and _ROLES.issubset(roles):
+            execution_roles = _ROLES | _MANIFEST_ROLES if explicit and manifest_exchange else _ROLES
+            if execution and execution_roles.issubset(roles):
                 current[project] = roles
-            if development_import and _IMPORT_ROLES.issubset(roles):
+                if explicit:
+                    commissioned_scopes.add(f"{scope.workspace_id}/{scope.project_id}")
+                else:
+                    legacy_projects.add(project)
+            if import_project and _IMPORT_ROLES.issubset(roles):
                 imports[project] = {role: roles[role] for role in sorted(_IMPORT_ROLES)}
-            if pre_run and _MANIFEST_ROLES.issubset(roles):
-                baseline[project] = roles["manifest-writer"]
+            if explicit and scope == staging_scope and REFERENCE_STAGING_ROLES <= roles.keys():
+                staging_credentials[project] = {role: roles[role] for role in REFERENCE_STAGING_ROLES}
+            if pre_run and baseline_role in roles:
+                baseline[project] = roles[baseline_role]
+            if explicit and _REVIEW_ROLES.issubset(roles):
+                review_cases[project] = roles["cases"]
+                review_features[project] = roles["review-feature"]
         if items:
             sealed = _seal(next_registry)
             action = provision or _compose_provision
@@ -322,8 +414,11 @@ def prepare_python_storage_startup(*, root, owner_home, settings, environ, dsn,
                 # A disconnected one-shot command may leave an orphaned unusable key;
                 # never guess by removing an externally existing identity.
                 raise RuntimeError("Could not commission and deliver scoped Python storage identities") from None
-        ready = PythonStorageStartup(tuple(sorted(current)), current, _import_credentials=imports,
-                                     _baseline_credentials=baseline)
+        ready = PythonStorageStartup(tuple(sorted(legacy_projects)), current, _import_credentials=imports,
+                                     _baseline_credentials=baseline, _review_case_credentials=review_cases,
+                                     _review_feature_credentials=review_features,
+                                     commissioned_scopes=tuple(sorted(commissioned_scopes)),
+                                     _reference_staging_credentials=staging_credentials)
         if environ.get("RECURSION_ENABLE_PYTHON_HOT_STORAGE") == "1":
             from .python_storage_live import publish_owner_python_roles
 

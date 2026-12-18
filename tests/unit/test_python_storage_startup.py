@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 from uuid import UUID, uuid4
 
 from research.development.primary_profile import REGULAR_WORKSPACE
+from research.development.python_commissioning import import_scope_key
 from research.development.python_storage_startup import (
     PythonStorageStartup, _compose_provision, prepare_python_storage_startup,
 )
@@ -73,8 +74,9 @@ class PythonStorageStartupTests(TestCase):
         reader = json.loads(ready.worker_environment("research")["RECURSION_PYTHON_MANIFEST_KEYS"])[project]
         self.assertNotEqual(writer, reader)
         self.assertNotIn(writer[1], repr(ready))
+        self.assertEqual(ready.worker_environment("api"), {})
         with self.assertRaises(PermissionError):
-            ready.worker_environment("api")
+            ready.worker_environment("unrecognized")
 
     def test_failed_or_ineligible_enrollment_never_publishes_credentials(self):
         with (patch("research.development.python_storage_startup.discover_regular_python_projects", return_value=[self.scope]),
@@ -148,3 +150,89 @@ class PythonStorageStartupTests(TestCase):
         self.assertNotIn("holdout", policy)
         self.assertNotIn("s3:Delete", policy)
         self.assertNotIn("s3:List", policy)
+
+    def test_new_workspace_import_is_shared_but_execution_requires_exact_scope_and_approval(self):
+        workspace = uuid4()
+        selected = Scope(workspace_id=workspace, project_id=uuid4())
+        sibling = Scope(workspace_id=workspace, project_id=uuid4())
+        unrelated = Scope(workspace_id=uuid4(), project_id=uuid4())
+        selected_key, sibling_key, unrelated_key = map(import_scope_key, (selected, sibling, unrelated))
+        flags = self.flags | {
+            "RECURSION_ENABLE_NUMERIC_IMPORT": "1",
+            "RECURSION_NUMERIC_IMPORT_WORKSPACES": str(workspace),
+            "RECURSION_PYTHON_PROJECT_SCOPES": selected_key,
+        }
+        crypto = lambda payload, decrypt=False: payload[4:] if decrypt else b"test" + payload
+        approved = Mock(return_value=False)
+        args = self.args | {"environ": flags, "approve_scope": approved}
+
+        def discover(_connect, workspace_id, **_):
+            if workspace_id == workspace:
+                return (selected, sibling)
+            if workspace_id == unrelated.workspace_id:
+                raise AssertionError("Unrelated workspace must not be queried")
+            return ()
+
+        with (patch("research.development.python_storage_startup.active_exact_python_scopes",
+                    return_value=frozenset({selected})),
+              patch("research.development.python_commissioning._require_regular_primary_dsn"),
+              patch("research.persistence.research_worker_scopes.active_project_scopes", side_effect=discover),
+              patch("research.development.python_storage_startup._dpapi", side_effect=crypto)):
+            pending = prepare_python_storage_startup(**args)
+            approved.return_value = True
+            ready = prepare_python_storage_startup(**args)
+
+        imports = json.loads(pending.worker_environment("evaluation")["RECURSION_PYTHON_IMPORT_KEYS"])
+        self.assertEqual(set(imports), {selected_key, sibling_key})
+        self.assertNotIn(unrelated_key, imports)
+        self.assertEqual({role for lanes in imports.values() for role in lanes}, {"feature-import", "case-import"})
+        self.assertEqual(len({pair[0] for lanes in imports.values() for pair in lanes.values()}), 4)
+        self.assertEqual(pending.worker_environment("runner"), {})
+        self.assertEqual(ready.commissioned_scopes, (selected_key,))
+        for lane, roles in (("runner", {"runner"}), ("evaluation", {"prediction", "cases"})):
+            credentials = json.loads(ready.worker_environment(lane)["RECURSION_PYTHON_ROLE_PROJECT_KEYS"])
+            self.assertEqual(set(credentials), {selected_key})
+            self.assertEqual(set(credentials[selected_key]), roles)
+            self.assertTrue(all(pair not in imports[selected_key].values()
+                                for pair in credentials[selected_key].values()))
+        self.assertEqual(json.loads(ready.worker_environment("evaluation")["RECURSION_PYTHON_IMPORT_KEYS"]), imports)
+        self.assertEqual([call.args for call in approved.call_args_list], [(selected,), (selected,)])
+
+    def test_exact_external_scope_has_separate_review_and_execution_credentials(self):
+        scope = Scope(workspace_id=uuid4(), project_id=uuid4())
+        key = import_scope_key(scope)
+        flags = self.flags | {"RECURSION_PYTHON_PROJECT_SCOPES": key, "RECURSION_ENABLE_NUMERIC_IMPORT": "1"}
+        flags.pop("RECURSION_ENABLE_PROMOTED_REGULAR_PYTHON")
+        args = dict(self.args, environ=flags, approve_scope=Mock(return_value=False),
+                    prepare_baseline_scope=Mock(return_value=False))
+        crypto = lambda payload, decrypt=False: payload[4:] if decrypt else b"test" + payload
+        with (patch("research.development.python_storage_startup.active_exact_python_scopes",
+                    return_value=frozenset((scope,))) as active,
+              patch("research.development.python_storage_startup._dpapi", side_effect=crypto)):
+            before_plan = prepare_python_storage_startup(**args)
+            review = prepare_python_storage_startup(**dict(args, prepare_baseline_scope=Mock(return_value=True)))
+            ready = prepare_python_storage_startup(**dict(args, approve_scope=Mock(return_value=True)))
+            active.return_value = frozenset()
+            archived = prepare_python_storage_startup(**args)
+
+        self.assertEqual(before_plan.public_environment(), {})
+        self.assertEqual(before_plan.worker_environment("runner"), {})
+        self.assertEqual(before_plan.worker_environment("evaluation"), {})
+        self.assertIsNone(before_plan.owner_baseline_writer(scope))
+        self.assertIsNotNone(review.owner_baseline_writer(scope))
+        self.assertEqual(review.review_cases(scope), before_plan.review_cases(scope))
+        self.assertEqual(review.review_features(scope), before_plan.review_features(scope))
+        self.assertEqual(json.loads(review.worker_environment("api")["RECURSION_PYTHON_REVIEW_FEATURE_KEYS"]),
+                         {key: list(review.review_features(scope))})
+        self.assertEqual(ready.projects, ())
+        self.assertEqual(ready.commissioned_scopes, (key,))
+        self.assertEqual(set(json.loads(ready.worker_environment("runner")["RECURSION_PYTHON_ROLE_PROJECT_KEYS"])[key]),
+                         {"runner"})
+        self.assertEqual(set(json.loads(ready.worker_environment("evaluation")["RECURSION_PYTHON_ROLE_PROJECT_KEYS"])[key]),
+                         {"prediction", "cases"})
+        self.assertNotIn("RECURSION_PYTHON_IMPORT_KEYS", ready.worker_environment("evaluation"))
+        self.assertEqual(archived.worker_environment("api"), {})
+        self.assertIsNone(archived.review_cases(scope))
+        self.assertEqual([len(call.args[2]) for call in self.provision.call_args_list], [2, 1, 4])
+        writer = self.provision.call_args_list[1].args[2][0]["policy"]["Statement"][0]
+        self.assertEqual(writer["Resource"], [f"arn:aws:s3:::ar-artifacts/{key}/execution-manifests/*/baseline-v1/*"])

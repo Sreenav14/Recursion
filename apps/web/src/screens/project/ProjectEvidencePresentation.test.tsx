@@ -50,6 +50,7 @@ it("shows evaluation provenance and opens the report route without claiming publ
     { id: "artifact-1", name: "Comparison output", media_type: "application/json", size_bytes: 178, content_sha256: "b".repeat(64) },
   ] } });
   render(<QueryClientProvider client={new QueryClient()}><ReportsTab scope={scope} durable archived /></QueryClientProvider>);
+  expect(screen.getByRole("link", { name: "Browse research plans" })).toHaveAttribute("href", "/w/w/p/p");
   const reports = within(screen.getByRole("region", { name: "Campaign reports" }));
   expect(reports.getByText("Independently evaluated")).toBeInTheDocument();
   expect(reports.getByRole("link", { name: "Open report: Measured comparison" })).toHaveAttribute("href", "/w/w/p/p/c/independent?tab=report");

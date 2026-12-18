@@ -70,6 +70,8 @@ ResearchReference = Annotated[str, StringConstraints(strip_whitespace=True, min_
 
 Insight = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=600)]
 Insights = Annotated[list[Insight], Field(max_length=6)]
+# Shared bound for grounded user constraints and offered source spans.
+OBJECTIVE_QUOTE_LIMIT = 24
 
 
 def _section_key(text: str) -> str:
@@ -90,7 +92,23 @@ class EssentialClarification(Contract):
     why_required: Insight
 
 
-class ObjectiveInterpretationInput(Contract):
+class StudyAttachments(Contract):
+    source_version_ids: list[Annotated[UUID, Field(strict=False)]] = Field(
+        default_factory=list, max_length=10, exclude_if=lambda v: not v)
+    repo_context_id: Annotated[UUID, Field(strict=False)] | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @field_validator("source_version_ids")
+    @classmethod
+    def distinct_sources(cls, values):
+        if len(set(values)) != len(values):
+            raise ValueError("Choose each document version once.")
+        return values
+
+
+class ObjectiveInterpretationInput(StudyAttachments):
+    reference_baseline_artifact_id: Annotated[UUID, Field(strict=False)] | None = Field(
+        default=None, exclude_if=lambda v: v is None)
+    dataset_version_id: Annotated[UUID, Field(strict=False)] | None = Field(default=None, exclude_if=lambda v: v is None)
     objective: Objective
     constraints: Annotated[list[ResearchReference], Field(max_length=12)]
     requested_method: ResearchDomainInput
@@ -126,7 +144,7 @@ class ObjectiveInterpretation(Contract):
     problem: Insight
     expected_outcomes: Annotated[list[Insight], Field(min_length=1, max_length=6)]
     deliverables: Annotated[list[Insight], Field(min_length=1, max_length=6)]
-    explicit_constraint_quotes: Insights
+    explicit_constraint_quotes: Annotated[list[Insight], Field(max_length=OBJECTIVE_QUOTE_LIMIT)]
     inferred_constraints: Insights
     assumptions: Insights
     success_criteria: Annotated[list[Insight], Field(min_length=1, max_length=6)]
@@ -134,6 +152,22 @@ class ObjectiveInterpretation(Contract):
     needs: list[InvestigationNeed] | None = Field(default=None, max_length=6, exclude_if=lambda value: value is None)
     unspecified_information: Insights
     clarifying_questions: Annotated[list[EssentialClarification], Field(max_length=3)]
+
+    @field_validator("needs", mode="before")
+    @classmethod
+    def complete_draft_needs(cls, rows):
+        # Only normalize provider drafts. Signed views must remain exact.
+        if cls is not ObjectiveInterpretation or not isinstance(rows, list):
+            return rows
+        completed = []
+        for row in rows:
+            if isinstance(row, dict) and "resource" in row:
+                row = row.copy()
+                # An omitted flag must never silently waive a research dependency.
+                row.setdefault("required", True)
+                row.setdefault("purpose", "The planner omitted the purpose. Review this input before approving the plan.")
+            completed.append(row)
+        return completed
 
     @model_validator(mode="after")
     def separate_constraint_and_uncertainty_sections(self):
@@ -199,7 +233,7 @@ def _decode_guest_resource_request(value):
     return value
 
 
-class ResearchIntake(Contract):
+class ResearchIntake(StudyAttachments):
     objective: Objective
     objective_understanding: ReviewedObjective | None = Field(default=None, exclude_if=lambda value: value is None)
     dataset_version_id: Annotated[UUID, Field(strict=False)] | None = None
@@ -312,6 +346,7 @@ class ExperimentalExecutionScope(Contract):
 
 
 class PlannedDevelopmentDataset(Contract):
+    verified_source: str | None = Field(default=None, exclude_if=lambda value: value is None)
     dataset_id: UUID
     version_id: UUID
     name: str
@@ -368,7 +403,8 @@ class PlannedGeneratedReference(Contract):
         return self
 
 
-class ResearchPlan(Contract):
+class ResearchPlan(StudyAttachments):
+    repo_context: dict | None = Field(default=None, exclude_if=lambda v: v is None)
     id: UUID
     revision: PlanRevision = 1
     title: str | None = None
@@ -418,6 +454,7 @@ class ResearchPlan(Contract):
     linked_campaign_id: UUID | None = None
     supersedes_plan_id: UUID | None = None
     superseded_by_id: UUID | None = None
+    can_refresh_experiment_setup: bool = Field(default=False, exclude_if=lambda value: not value)
     adopted_specialist_sha256: Digest | None = None
     work_limits: ResearchWorkLimits | None = None
     prior_evidence: ResearchMemory | None = None
@@ -484,15 +521,20 @@ class ResearchCapabilities(Contract):
     metered_objective_enabled: bool = False
     local_objective_models: bool = False
     objective_public_references_enabled: bool = False
+    python_public_reference_consent_available: bool = False
     reference_storage_enabled: bool = False
     model_readiness: ModelReadinessView | None = None
     registered_restricted_contracts: list[RegisteredRestrictedContract] = Field(default_factory=list)
     python_experiment_available: bool = False
     automatic_python_model_available: bool = False
     automatic_python_metered_model_available: bool = False
+    local_python_aggregate_token_cap_optional: bool = Field(default=False, exclude_if=lambda value: not value)
+    local_python_aggregate_call_cap_optional: bool = Field(default=False, exclude_if=lambda value: not value)
+    local_investigation_aggregate_caps_optional: bool = Field(default=False, exclude_if=lambda value: not value)
     clarification_answer_max_chars: int = CLARIFICATION_ANSWER_MAX_CHARS
     objective_preview_available: bool = False
     objective_preview_max_output_tokens: int | None = None
+    objective_preview_accepts_token_cap: bool = False
 
 
 class RepositorySnapshot(Contract):
@@ -530,9 +572,22 @@ class ObjectiveModelBudget(Contract):
     max_tokens: Annotated[int, Field(ge=512, le=250_000)] = 24_000
     max_calls: Annotated[int, Field(ge=2, lt=2**53)] | None = None
     max_iterations: Annotated[int, Field(ge=0, le=3)] = 1
+    disable_aggregate_token_cap: Literal[True] | None = Field(default=None, exclude_if=lambda value: value is None)
+    disable_aggregate_call_cap: Literal[True] | None = Field(default=None, exclude_if=lambda value: value is None)
     specialist_budget: ObjectiveSpecialistBudget | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+
+    @field_validator("disable_aggregate_token_cap", "disable_aggregate_call_cap", mode="before")
+    @classmethod
+    def require_literal_opt_out(cls, value):
+        if value is not None and value is not True:
+            raise ValueError("Opt-out requires an explicit true value.")
+        return value
+
+    @property
+    def local_aggregate_opt_out(self) -> bool:
+        return self.disable_aggregate_token_cap is True or self.disable_aggregate_call_cap is True
 
     @model_validator(mode="after")
     def specialist_caps_fit_run(self):
@@ -552,6 +607,7 @@ class ResearchApproval(Contract):
     plan_sha256: Digest
     revision: PlanRevision
     model_execution: Literal["offline", "verified_free", "approved_budget", "local_development"] = "offline"
+    accept_local_metered_usage: Literal[True] | None = Field(default=None, exclude_if=lambda value: value is None)
     model_budget: ObjectiveModelBudget | None = None
     fetch_public_references: bool = False
     save_public_references: bool = False
@@ -559,8 +615,19 @@ class ResearchApproval(Contract):
 
 
 class ResearchRunCommand(Contract):
-    action: Literal["pause", "resume", "cancel"]
+    action: Literal["pause", "resume", "cancel", "cancel_registered_experiment"]
     control_revision: Annotated[int, Field(ge=0, lt=2**53)]
+    plan_sha256: Digest | None = Field(default=None, exclude_if=lambda value: value is None)
+    comparison_id: Annotated[UUID, Field(strict=False)] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def exact_experiment_cancel(self):
+        if self.action == "cancel_registered_experiment":
+            if self.plan_sha256 is None or self.comparison_id is None:
+                raise ValueError("Registered experiment cancellation needs the exact plan and comparison.")
+        elif self.plan_sha256 is not None or self.comparison_id is not None:
+            raise ValueError("Experiment identity is only for the registered cancellation command.")
+        return self
 
 
 class ResearchLane(Contract):
@@ -714,6 +781,12 @@ class ResearchExperimentHistory(Contract):
     iterations: list[ResearchExperimentIteration]
     stopping_reason: Annotated[str, StringConstraints(max_length=80)] | None = None
 
+    @model_validator(mode="after")
+    def unique_iterations(self):
+        if len({row.iteration for row in self.iterations}) != len(self.iterations):
+            raise ValueError("Experiment iteration numbers must be unique.")
+        return self
+
 
 class ResearchWorkspaceCheck(Contract):
     job_id: UUID
@@ -749,6 +822,8 @@ class ResearchRun(Contract):
         default=None, max_length=2, exclude_if=lambda value: value is None,
     )
     registered_experiment_pending: bool | None = Field(default=None, exclude_if=lambda value: value is None)
+    can_cancel_registered_experiment: bool = Field(default=False, exclude_if=lambda value: not value)
+    registered_experiment_cleanup_pending: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class ResearchLaneEvent(Contract):

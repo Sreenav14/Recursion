@@ -9,6 +9,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 import time
 import unittest
 from dataclasses import replace
@@ -528,6 +529,23 @@ class TestPublishedCampaignRoutes(ApiTestCase):
 
 
 class TestReadiness(ApiTestCase):
+    def test_local_timing_is_opt_in_and_never_logs_probe_error_text(self):
+        class UnavailableStorage(MemoryObjectStorage):
+            def check_ready(self):
+                raise ObjectStorageError("dummy-sensitive-probe-details")
+
+        verifier = Hs256Verifier(SECRET, ISSUER, AUDIENCE)
+        self._connect(create_app(verifier, store=Store(objects=UnavailableStorage())))
+        with patch.dict(os.environ, {"RECURSION_LOCAL_READINESS_TIMING": "0"}):
+            with self.assertNoLogs("uvicorn.error", level="INFO"):
+                disabled = self.client.get("/health/ready")
+        with patch.dict(os.environ, {"RECURSION_LOCAL_READINESS_TIMING": "1"}):
+            with self.assertLogs("uvicorn.error", level="INFO") as captured:
+                enabled = self.client.get("/health/ready")
+        self.assertEqual((disabled.status_code, enabled.status_code), (503, 503))
+        self.assertEqual(len(captured.output), 1)
+        self.assertRegex(captured.output[0], r"Readiness component=object_storage elapsed_ms=\d+\.\d+$")
+
     def test_required_storage_failure_and_recovery(self):
         class RecoveringStorage(MemoryObjectStorage):
             available = False

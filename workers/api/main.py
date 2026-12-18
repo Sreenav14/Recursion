@@ -65,7 +65,7 @@ def main() -> None:
         build_scoped_connector,
     )
     from research.development.primary_profile import (
-        DATABASE, REGULAR_NEW_PROJECTS_SINCE, regular_knowledge_workspace,
+        DATABASE, REGULAR_NEW_PROJECTS_SINCE, regular_knowledge_workspace, regular_knowledge_workspaces,
     )
     from research.api.runtime_mode import ApiMode, validate_api_environment
     from research.api.settings import load_settings
@@ -88,8 +88,8 @@ def main() -> None:
         uvicorn.run(app, host=settings.api_host, port=settings.api_port)
         return
 
-    fresh_knowledge_workspace = regular_knowledge_workspace(os.environ)
-    if fresh_knowledge_workspace is not None:
+    fresh_knowledge_workspaces = regular_knowledge_workspaces(os.environ)
+    if fresh_knowledge_workspaces:
         from psycopg.conninfo import conninfo_to_dict
         from research.evaluation.registered_decision_contract import LAB_WORKSPACE_ID
 
@@ -202,7 +202,7 @@ def main() -> None:
                     os.environ["RECURSION_KNOWLEDGE_OPENSEARCH_USERNAME"],
                     os.environ["RECURSION_KNOWLEDGE_OPENSEARCH_PASSWORD"],
                     ca_file=os.environ.get("RECURSION_KNOWLEDGE_OPENSEARCH_CA_FILE") or None),
-                    fresh_knowledge_workspace=fresh_knowledge_workspace)
+                    fresh_knowledge_workspaces=fresh_knowledge_workspaces)
         stop = worker_stop_event()
         owner = f"repository-fixture:{uuid4()}"
         wakeup = Event()
@@ -307,9 +307,11 @@ def main() -> None:
                                     ) or worked
                                 with PostgresJobs(connect_control, scope)._transaction() as cursor:
                                     if phase1_python and local_model_pin is not None:
+                                        from research.knowledge.web_search import public_reference_policy
                                         worked = automatic_runs.resume_authorized_python(
                                             cursor, scope, model_runtime_sha256=local_model_pin,
                                             authorization_sha256=local_authorization_pin,
+                                            public_policy=public_reference_policy(public_hosts),
                                         ) or worked
                                     restricted = RestrictedExecutions(connect_control)
                                     admitted = restricted.admit_next_automatic(cursor, scope) if lab_restricted else None
@@ -547,7 +549,7 @@ def main() -> None:
                 ca_file=os.environ.get("RECURSION_KNOWLEDGE_OPENSEARCH_CA_FILE") or None,
             ),
             embedder,
-            fresh_knowledge_workspace=fresh_knowledge_workspace,
+            fresh_knowledge_workspaces=fresh_knowledge_workspaces,
         )
 
     if knowledge_mode:
@@ -592,9 +594,9 @@ def main() -> None:
                 yield fixed_scope
                 return
             yield from active_project_scopes(connect_control, workspace_id)
-            if fresh_knowledge_workspace is not None:
+            for commissioned in sorted(fresh_knowledge_workspaces - {workspace_id}):
                 yield from active_project_scopes(
-                    connect_control, fresh_knowledge_workspace, created_since=REGULAR_NEW_PROJECTS_SINCE,
+                    connect_control, commissioned, created_since=REGULAR_NEW_PROJECTS_SINCE,
                 )
 
         @lru_cache(maxsize=256)
@@ -602,7 +604,7 @@ def main() -> None:
             return WorkerHealth(PostgresJobs(connect_control, scope)._transaction, scope, "knowledge")
 
         def process_project(scope):
-            if scope.workspace_id not in (workspace_id, fresh_knowledge_workspace):
+            if scope.workspace_id not in fresh_knowledge_workspaces | {workspace_id}:
                 raise PermissionError("Discovered knowledge project escaped its assigned workspace.")
             health = project_health(scope)
             indexed = delivered = False
@@ -615,7 +617,12 @@ def main() -> None:
                 degraded = True
                 logging.warning("Knowledge job needs recovery (%s).", type(error).__name__)
             try:
-                if os.environ.get("RECURSION_ENABLE_SJ_KNOWLEDGE") != "1" or scope.workspace_id != fresh_knowledge_workspace:
+                # Existing regular-workspace grants may include findings. New
+                # explicit scopes authorize document indexing and search only.
+                legacy = regular_knowledge_workspace(os.environ)
+                if scope.workspace_id == workspace_id or (
+                    scope.workspace_id == legacy and os.environ.get("RECURSION_ENABLE_SJ_KNOWLEDGE") != "1"
+                ):
                     delivered = deliver_finding(connect_control, scope, knowledge_index)
             except Exception as error:
                 degraded = True

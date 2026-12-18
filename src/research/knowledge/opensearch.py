@@ -17,8 +17,10 @@ SOURCE_FIELDS = ("chunk_id", "source_id", "source_version_id", "source_name", "e
 
 
 class OpenSearchKnowledgeIndex:
-    def __init__(self, operator: OpenSearchOperator, embedder=None, *, fresh_knowledge_workspace=None):
-        self._fresh_knowledge_workspace = fresh_knowledge_workspace
+    def __init__(self, operator: OpenSearchOperator, embedder=None, *, fresh_knowledge_workspace=None, fresh_knowledge_workspaces=()):
+        self._fresh_knowledge_workspaces = frozenset(fresh_knowledge_workspaces) | (
+            {fresh_knowledge_workspace} if fresh_knowledge_workspace is not None else set()
+        )
         self._operator = operator
         self._embedder = embedder
         self.settings = {
@@ -40,7 +42,7 @@ class OpenSearchKnowledgeIndex:
         return getattr(self._embedder, "local_only", False) is True
 
     def _namespace(self, scope: Scope) -> str:
-        return "ar-project-v1" if scope.workspace_id == self._fresh_knowledge_workspace else "ar"
+        return "ar-project-v1" if scope.workspace_id in self._fresh_knowledge_workspaces else "ar"
 
     def index_path(self, scope: Scope, build_id: UUID) -> str:
         return f"/{self._namespace(scope)}-knowledge-{scope.workspace_id.hex}-{scope.project_id.hex}-{build_id.hex}"

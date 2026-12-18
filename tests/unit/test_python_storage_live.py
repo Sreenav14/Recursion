@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 from research.development.primary_profile import DATABASE, REGULAR_WORKSPACE
 from research.development.python_commissioning import active_commissioned_python_scopes
 from research.development.python_storage_live import (
-    hot_python_role_environment, public_hot_python_projects, publish_owner_python_roles,
+    hot_python_role_environment, public_hot_python_projects, public_hot_python_scopes, publish_owner_python_roles,
 )
 from research.development.python_storage_startup import PythonStorageStartup, _publish
 from research.development.scoped_lab_python import manifest_store_resolver, shared_python_options
@@ -126,3 +126,28 @@ class PythonHotStorageTests(TestCase):
         self.assertNotIn("RECURSION_PYTHON_ROLE_PROJECT_KEYS", data)
         publish_owner_python_roles(self.home, self.empty, _publish)
         self.assertEqual(hot_python_role_environment(workers["evaluation"], "evaluation"), {})
+
+    def test_exact_scope_metadata_and_api_feature_slice_are_independent_of_execution(self):
+        exact = Scope(workspace_id=uuid4(), project_id=uuid4())
+        key = f"{exact.workspace_id}/{exact.project_id}"
+        features = {key: ["feature-user", "feature-secret"]}
+        before = PythonStorageStartup((), {}, _review_feature_credentials=features)
+        public, workers = publish_owner_python_roles(self.home, before, _publish)
+        self.assertEqual(public_hot_python_scopes(public), ())
+        self.assertEqual(json.loads(hot_python_role_environment(workers["api"], "api")[
+            "RECURSION_PYTHON_REVIEW_FEATURE_KEYS"]), features)
+        self.assertEqual(hot_python_role_environment(workers["api"], "runner"), {})
+        self.assertEqual(hot_python_role_environment(workers["runner"], "api"), {})
+
+        ready = PythonStorageStartup((), {key: self.roles}, _review_feature_credentials=features,
+                                     commissioned_scopes=(key,))
+        publish_owner_python_roles(self.home, ready, _publish)
+        self.assertEqual(public_hot_python_projects(public), ())
+        self.assertEqual(public_hot_python_scopes(public), (key,))
+        exact_env = hot_python_role_environment(workers["evaluation"], "evaluation")
+        self.assertEqual(json.loads(exact_env["RECURSION_PYTHON_COMMISSIONED_PROJECT_SCOPES"]), [key])
+        self.assertNotIn("feature-secret", str(exact_env))
+        self.assertNotIn("test-key-", str(hot_python_role_environment(workers["api"], "api")))
+        publish_owner_python_roles(self.home, self.empty, _publish)
+        self.assertEqual(public_hot_python_scopes(public), ())
+        self.assertEqual(hot_python_role_environment(workers["api"], "api"), {})

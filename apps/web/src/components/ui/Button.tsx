@@ -15,7 +15,7 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 }
 
 export function buttonClass(variant: Variant = "default", className = "") {
-  return `action-${variant} inline-flex min-h-9 items-center justify-center gap-2 max-w-full whitespace-normal [overflow-wrap:anywhere] rounded-lg border px-3 py-1.5 text-[13px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${VARIANTS[variant]} ${className}`;
+  return `action-${variant} inline-flex min-h-9 items-center justify-center gap-2 max-w-full whitespace-normal [overflow-wrap:anywhere] rounded-[var(--radius)] border px-3 py-1.5 text-[13px] font-medium transition-colors duration-[var(--feedback)] disabled:cursor-not-allowed disabled:opacity-50 ${VARIANTS[variant]} ${className}`;
 }
 
 /** 36–40px buttons, 6–10px corners, distinguishable boundaries (§4). */

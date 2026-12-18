@@ -73,8 +73,17 @@ it("keeps proposals and rejected or malformed scores from becoming numerical cla
   expect(screen.getByRole("heading", { name: "3 approaches proposed" })).toBeVisible();
   expect(screen.getByText(/No experimental result was measured/)).toBeVisible();
   expect(screen.queryByRole("meter")).toBeNull();
+  expect(screen.queryByRole("region", { name: "Overall improvements" })).toBeNull();
   expect(decisionMeasurement({ ...cohort, baseline_correct: 0 })).toMatchObject({ baseline: 0, difference: 100, relative: undefined });
   expect(decisionMeasurement({ ...cohort, baseline_correct: -1 })).toBeUndefined();
+});
+
+it("does not show empty measurement placeholders for an investigation that returned no approaches", () => {
+  render(<ResearchOutcome study={{ specialists: [] }} path={path} state="Evaluation proposal missing"
+    nextAction="Review the blocker" researchOnly={false} />);
+  expect(screen.getByText(/No experimental result was measured/)).toBeVisible();
+  expect(screen.queryByRole("region", { name: "Overall improvements" })).toBeNull();
+  expect(screen.queryByRole("heading", { name: /Experimental work/ })).toBeNull();
 });
 
 it("requires a positive execution receipt and shows the recorded blocker without inventing a score", () => {
@@ -103,6 +112,21 @@ it("does not let a stale investigation blocker overwrite durable execution", () 
   expect(screen.queryByRole("region", { name: "Execution status" })).toBeNull();
   expect(screen.getByText("Independent evaluation in progress")).toBeVisible();
   expect(screen.getAllByText("Not measured")).toHaveLength(2);
+});
+
+it("associates recorded iteration scores only with the same candidate version", () => {
+  const proposed = {
+    specialists: [{ id: "agent-one", approaches: [{ title: "Alternative" }, { title: "Unselected" }] }],
+    experimental_workspaces: [{ specialist_id: "agent-one", title: "Alternative", version_sha256: "a".repeat(64) }],
+  };
+  const scored = new Set(["a".repeat(64)]);
+  render(<ResearchOutcome study={proposed} scoredVersions={scored} path={path} state="Complete"
+    nextAction="Review findings" researchOnly={false} independentMeasurement />);
+  const verified = screen.getByRole("row", { name: /Alternative/ });
+  expect(within(verified).getByText("Independent evaluation recorded")).toBeVisible();
+  expect(within(verified).getByRole("link", { name: "See iteration history" })).toHaveAttribute("href", path + "?view=experiments");
+  expect(within(screen.getByRole("row", { name: /Unselected/ })).getByText("Not measured")).toBeVisible();
+  expect(studyApproaches(proposed, undefined, new Set(["c".repeat(64)]))[0]?.independentlyScored).toBe(false);
 });
 
 it("does not call two results comparable if the recorded baseline differs", () => {

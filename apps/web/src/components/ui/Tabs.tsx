@@ -2,7 +2,7 @@ import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState 
 import type { LucideIcon } from "lucide-react";
 
 interface TabsProps<T extends string> {
-  tabs: { id: T; label: string; icon?: LucideIcon; count?: number }[];
+  tabs: { id: T; label: string; icon?: LucideIcon; count?: number; countLabel?: readonly [string, string] }[];
   active: T;
   onChange: (id: T) => void;
   children: ReactNode;
@@ -54,6 +54,7 @@ export function Tabs<T extends string>({ tabs, active, onChange, children, label
             onClick={() => onChange(tab.id)}
             onKeyDown={(event) => onKey(event, index)}
             aria-label={tab.label}
+            aria-describedby={tab.count !== undefined && tab.count > 0 ? `${id}-count-${tab.id}` : undefined}
             className={`shrink-0 border-b-2 px-3 py-2 text-[13px] font-medium focus-visible:outline-offset-[-2px] ${
               active === tab.id
                 ? "border-brand text-ink"
@@ -62,7 +63,7 @@ export function Tabs<T extends string>({ tabs, active, onChange, children, label
           >
             {tab.icon && <tab.icon size={15} aria-hidden />}
             {tab.label}
-            {Boolean(tab.count) && <span className="text-xs text-muted" aria-hidden>{tab.count}</span>}
+            {tab.count !== undefined && tab.count > 0 && <span id={`${id}-count-${tab.id}`} className="text-xs text-muted" aria-hidden>{tab.count}{tab.countLabel && <span className="sr-only"> {tab.countLabel[tab.count === 1 ? 0 : 1]}</span>}</span>}
           </button>
         ))}
       </div>

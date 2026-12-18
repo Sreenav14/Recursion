@@ -13,7 +13,7 @@ from ..kernel.research_contracts import (ObjectiveModelBudget, ResearchAgentActi
 from ..orchestration.repository_review import follow_up_repository, repository_review_fingerprint, review_repository
 from ..orchestration.research_coordinator import experiment_successor, repository_successor, work_stop_reason
 from ..orchestration.objective_plan import OBJECTIVE_METHODS
-from ..intelligence.gateway_errors import GatewayError, OperationUncertainError, PolicyDeniedError, ProviderRateLimit, QuotaExhausted, UnknownQuotaLimit
+from ..intelligence.gateway_errors import GatewayError, OperationUncertainError, PolicyDeniedError, ProviderDispatchError, ProviderRateLimit, QuotaExhausted, UnknownQuotaLimit
 from .jobs import PostgresJobs
 from .research_intake import require_current_plan
 from .research_memory import research_memory
@@ -199,6 +199,32 @@ def _object_progress_pending(run, history, admitted_object):
     return latest.status in {"queued", "running", "scoring", "reconciling"}
 
 
+def _verified_input_schema(cursor, scope, dataset):
+    """Project column metadata only from the exact frozen, plan-bound version."""
+    if not dataset:
+        return None
+    cursor.execute("""
+        SELECT development_source->'split'->'features', development_source->'split'->'target',
+               development_source->'split'->'units', development_source->'split'->'group_indices'
+        FROM ar.dataset_versions
+        WHERE (workspace_id,project_id,dataset_id,id,manifest_sha256)=(%s,%s,%s,%s,%s)
+          AND status='frozen' AND corpus_version_id IS NULL
+          AND development_source->'split'->>'policy'='group-hash-v1'
+    """, (*_scope_ids(scope), dataset["dataset_id"], dataset["version_id"], dataset["manifest_sha256"]))
+    row = cursor.fetchone()
+    if not row:
+        return None
+    features, target, units, groups = row
+    if (type(features) is not list or not features or type(units) is not list or len(units) != len(features)+1
+            or any(type(v) is not str or not v.isprintable() for v in [*features, target])
+            or any(type(v) is not str or (v != "" and not v.isprintable()) for v in units)
+            or not all(v.strip() for v in [*features, target]) or len(set([*features, target])) != len(features)+1
+            or type(groups) is not list or not groups
+            or any(type(i) is not int or not 0 <= i < len(features) for i in groups) or groups != sorted(set(groups))):
+        return None
+    return {"features": features, "target": target, "units": units, "group_indices": groups}
+
+
 def _scope_ids(scope):
     return scope.workspace_id, scope.project_id
 
@@ -216,14 +242,21 @@ class PostgresResearchRuns:
     def check_ready(self):
         with self._connect() as connection, connection.transaction(), connection.cursor() as cursor:
             cursor.execute("SET LOCAL ROLE ar_control")
-            cursor.execute("SELECT control_state, control_revision, confirmation_job_id, analysis_sha256, work_deadline, objective_review FROM ar.research_runs LIMIT 0")
-            cursor.execute("SELECT id FROM ar.research_lane_history LIMIT 0")
-            cursor.execute("SELECT reserved_micros, accounted_micros, usage_source FROM ar.objective_model_calls LIMIT 0")
+            self.check_schema_ready(cursor)
 
-    def resume_authorized_python(self, cursor, scope, *, model_runtime_sha256, authorization_sha256=None):
+    @staticmethod
+    def check_schema_ready(cursor):
+        """Check the research schema in the caller's ar_control transaction."""
+        cursor.execute("""
+            SELECT control_state, control_revision, confirmation_job_id, analysis_sha256, work_deadline, objective_review FROM ar.research_runs LIMIT 0;
+            SELECT id FROM ar.research_lane_history LIMIT 0;
+            SELECT reserved_micros, accounted_micros, usage_source FROM ar.objective_model_calls LIMIT 0;
+        """)
+
+    def resume_authorized_python(self, cursor, scope, *, model_runtime_sha256, authorization_sha256=None, public_policy=None):
         """Resume one owner's still-authorized plan using the same run transaction."""
         from ..kernel.research_contracts import ResearchApproval
-        from .python_plan_review import authorization_available, validate_automatic_budget
+        from .python_plan_review import authorization_available, read_authorization, validate_automatic_budget
 
         if os.getenv("RECURSION_ENABLE_PHASE1_PYTHON") != "1" or not model_runtime_sha256:
             return False
@@ -241,22 +274,29 @@ class PostgresResearchRuns:
             return False
         plan, digest, revision, actor, budget_data = row
         budget = ObjectiveModelBudget.model_validate(budget_data)
-        validate_automatic_budget(budget)
+        metered_pin = fingerprint({"type": "python-plan-metered-consent-v1",
+                                   "runtime_sha256": model_runtime_sha256})
+        validate_automatic_budget(budget, metered_consent=authorization_sha256 == metered_pin)
+        grant = read_authorization(cursor, (*_scope_ids(scope), plan), digest) if public_policy else None
+        fetch_public = bool(grant and grant[3] == "authorized" and grant[4] == public_policy)
         approval = ResearchApproval(plan_sha256=digest, revision=revision, model_execution="local_development",
-                                    model_budget=budget, automatic_restricted_execution=True)
+                                    model_budget=budget, automatic_restricted_execution=True,
+                                    fetch_public_references=fetch_public)
         try:
             # Savepoint prevents a partially-enqueued run if normal approval rejects
             # after making any changes; the project lock remains with outer transaction.
             with cursor.connection.transaction():
                 self.approve(scope, None, plan, approval, model_runtime_sha256=model_runtime_sha256,
                              local_development=True, _automatic_context=(cursor, actor),
-                             _automatic_authorization_sha256=authorization_sha256)
+                             _automatic_authorization_sha256=authorization_sha256,
+                             _automatic_public_policy=public_policy)
         except Problem:
             return False
         return True
 
     def approve(self, scope, who, plan_id, approval, *, model_runtime_sha256=None, local_development=False,
-                _automatic_context=None, _automatic_authorization_sha256=None):
+                _automatic_context=None, _automatic_authorization_sha256=None, _automatic_public_policy=None,
+                _local_investigation_pin=None):
         identity = (*_scope_ids(scope), plan_id)
         live = approval.model_execution != "offline"
         if approval.save_public_references and not approval.fetch_public_references:
@@ -264,6 +304,23 @@ class PostgresResearchRuns:
         if (approval.model_execution == "local_development") and not (local_development and model_runtime_sha256):
             raise Problem(403, "OBJECTIVE_LOCAL_MODE_DISABLED", "Forbidden", "Local development model execution is disabled.")
         limits_policy = approval.model_budget or ObjectiveModelBudget()
+        metered_pin = fingerprint({"type": "python-plan-metered-consent-v1",
+                                  "runtime_sha256": model_runtime_sha256})
+        automatic_opt_out = (
+            _automatic_context is not None and approval.automatic_restricted_execution
+            and _automatic_authorization_sha256 == metered_pin
+        )
+        ordinary_opt_out = (approval.accept_local_metered_usage is True
+                            and _local_investigation_pin == metered_pin and _automatic_context is None
+                            and not approval.automatic_restricted_execution)
+        if approval.accept_local_metered_usage is True or limits_policy.local_aggregate_opt_out:
+            if (not local_development or approval.model_execution != "local_development"
+                    or not limits_policy.local_aggregate_opt_out or limits_policy.max_calls is None
+                    or not 4 <= limits_policy.max_calls <= 6 or limits_policy.max_tokens > 24_000
+                    or limits_policy.specialist_budget is not None
+                    or not (automatic_opt_out or ordinary_opt_out)):
+                raise Problem(422, "LOCAL_AGGREGATE_CAP_CONSENT_REQUIRED", "Validation Failed",
+                              "Approve this option through an exact commissioned local research plan.")
         if (approval.model_execution == "approved_budget") != (limits_policy.max_spend_micros > 0) or (
             not live and (approval.model_budget is not None or approval.fetch_public_references)
         ):
@@ -285,6 +342,16 @@ class PostgresResearchRuns:
             objective_review = snapshot is None and fixture_sha is None and method in OBJECTIVE_METHODS
             if digest != approval.plan_sha256 or revision != approval.revision:
                 raise Problem(409, "PLAN_CHANGED", "Conflict", "Review the current plan before approving it.")
+            if ordinary_opt_out:
+                cursor.execute("""
+                    SELECT m.role, jsonb_typeof(i.plan->'objective_understanding') = 'object'
+                    FROM ar.research_intakes i JOIN ar.memberships m ON (m.workspace_id,m.user_id)=(i.workspace_id,%s)
+                    WHERE (i.workspace_id,i.project_id,i.id)=(%s,%s,%s)
+                """, (actor, *identity))
+                if (experiment_mode != "investigation_only" or generate_workspace
+                        or cursor.fetchone() != ("owner", True)):
+                    raise Problem(403, "LOCAL_INVESTIGATION_CONSENT_UNAVAILABLE", "Forbidden",
+                                  "An owner must approve the exact interpreted plan without experiments or code generation.")
             if experiment_mode == "unsupported":
                 raise Problem(409, "EXPERIMENT_SCOPE_REQUIRED", "Conflict",
                               "This objective requires an experiment. Select a supported independent evaluation route before approval.")
@@ -364,6 +431,8 @@ class PostgresResearchRuns:
                         ):
                             if pinned.get(field, False) != getattr(approval, field):
                                 changes.append(label)
+                        if pinned.get("local_investigation_metered_pin") != _local_investigation_pin:
+                            changes.append("local investigation consent")
                         if pinned.get("model_runtime_sha256") not in (None, model_runtime_sha256):
                             changes.append("model configuration")
                     if changes:
@@ -372,6 +441,9 @@ class PostgresResearchRuns:
                                       "The original run is unchanged. Use a new plan revision to change settings.")
                 return previous
             require_current_plan(cursor, identity)
+            if limits_policy.local_aggregate_opt_out and not ordinary_opt_out and experiment_mode != "reviewed_python":
+                raise Problem(422, "PYTHON_LOCAL_AGGREGATE_CAP_CONSENT_REQUIRED", "Validation Failed",
+                              "This option applies only to reviewed local Python experiments.")
             if experiment_mode == "reviewed_python":
                 from .python_plan_review import read_authorization, read_review
 
@@ -380,10 +452,11 @@ class PostgresResearchRuns:
                 if authorization is not None and _automatic_context is None:
                     raise Problem(409, "PYTHON_AUTO_START_PENDING", "Conflict",
                                   "This plan already has an automatic start authorization. Review its saved status.")
-                if _automatic_context is not None and authorization != (
+                if _automatic_context is not None and (not authorization or authorization[:4] != (
                     _automatic_authorization_sha256 or model_runtime_sha256,
                     limits_policy.model_dump(mode="json"), actor, "authorized"
-                ):
+                ) or approval.fetch_public_references != bool(_automatic_public_policy
+                                                             and authorization[4] == _automatic_public_policy)):
                     raise Problem(409, "PYTHON_AUTO_AUTHORIZATION_CHANGED", "Conflict",
                                   "The saved owner authorization is no longer active or does not match the exact model budget.")
                 cursor.execute("""SELECT plan->>'python_plan_review_required' FROM ar.research_intakes
@@ -426,6 +499,10 @@ class PostgresResearchRuns:
                 payload = {"model_execution": approval.model_execution, "model_budget": limits_policy.model_dump(),
                            "analysis_output_policy": "shared-v1", "study_memory_version": 2, "revision_policy": "evidence-v1",
                            "model_runtime_sha256": model_runtime_sha256, "fetch_public_references": approval.fetch_public_references}
+                if ordinary_opt_out:
+                    payload["local_investigation_metered_pin"] = _local_investigation_pin
+                if approval.fetch_public_references and _automatic_public_policy:
+                    payload["public_reference_policy_sha256"] = _automatic_public_policy
                 if approval.save_public_references:
                     payload["save_public_references"] = True
                 if approval.automatic_restricted_execution:
@@ -462,7 +539,7 @@ class PostgresResearchRuns:
             return run
 
     def read(self, scope, who, plan_id):
-        with self._project(scope, who) as (cursor, _):
+        with self._project(scope, who) as (cursor, actor):
             identity = (*_scope_ids(scope), plan_id)
             run = self._view(cursor, identity)
             if run is not None:
@@ -547,6 +624,13 @@ class PostgresResearchRuns:
                         progress = _registered_feedback_pending(cursor, scope, plan_id)
                     if progress is not None:
                         updates["registered_experiment_pending"] = progress
+                phase = updates.get("restricted_execution")
+                if admitted_object and phase is not None and self._can_cancel_registered_experiment(
+                    cursor, identity, run, phase.comparison_id, actor,
+                ):
+                    updates["can_cancel_registered_experiment"] = True
+                if self._registered_experiment_cleanup_pending(cursor, identity, run):
+                    updates["registered_experiment_cleanup_pending"] = True
                 return run.model_copy(update=updates)
             return run
 
@@ -675,7 +759,60 @@ class PostgresResearchRuns:
             return [ResearchLaneEvent(id=str(sequence), lane=lane, status=status, attempt=attempt, occurred_at=at)
                     for sequence, lane, status, attempt, at in cursor.fetchall()]
 
+    @staticmethod
+    def _registered_experiment_cleanup_pending(cursor, identity, run):
+        if run.control_state != "cancelled":
+            return False
+        cursor.execute("""
+            SELECT to_regprocedure('ar.registered_python_cancel_cleanup_pending(uuid,uuid,uuid,text)') IS NOT NULL
+        """)
+        if cursor.fetchone() != (True,):
+            return False
+        cursor.execute("SELECT ar.registered_python_cancel_cleanup_pending(%s,%s,%s,%s)",
+                       (*identity, run.plan_sha256))
+        return cursor.fetchone() == (True,)
+
+    @staticmethod
+    def _can_cancel_registered_experiment(cursor, identity, run, comparison_id, actor):
+        if comparison_id is None or run.control_state not in ("running", "paused"):
+            return False
+        cursor.execute("""
+            SELECT to_regprocedure('ar.cancel_registered_python_phase(uuid,uuid,uuid,text,uuid,bigint,uuid)') IS NOT NULL
+               AND to_regprocedure('ar.can_cancel_registered_python_phase(uuid,uuid,uuid,text,uuid,bigint,uuid)') IS NOT NULL
+        """)
+        if cursor.fetchone() != (True,):
+            return False
+        cursor.execute("SELECT ar.can_cancel_registered_python_phase(%s,%s,%s,%s,%s,%s,%s)",
+                       (*identity, run.plan_sha256, comparison_id, run.control_revision, actor))
+        return cursor.fetchone() == (True,)
+
+    def _cancel_registered_experiment(self, scope, who, plan_id, body):
+        identity = (*_scope_ids(scope), plan_id)
+        # Do not acquire the standard project write lock before the DB holds
+        # the exact job fencing rows; existing worker settlement locks jobs first.
+        with self._project(scope, who) as (cursor, actor):
+            cursor.execute("SELECT to_regprocedure("
+                           "'ar.cancel_registered_python_phase(uuid,uuid,uuid,text,uuid,bigint,uuid)') IS NOT NULL")
+            if cursor.fetchone() != (True,):
+                raise Problem(409, "REGISTERED_CANCELLATION_UNAVAILABLE", "Conflict",
+                              "Registered sandbox cancellation is not enabled on this deployment.")
+            cursor.execute("SELECT ar.cancel_registered_python_phase(%s,%s,%s,%s,%s,%s,%s)",
+                           (*identity, body.plan_sha256, body.comparison_id, body.control_revision, actor))
+            row = cursor.fetchone()
+            if row == ("forbidden",):
+                raise Problem(403, "REGISTERED_CANCELLATION_OWNER_REQUIRED", "Forbidden",
+                              "Only a workspace owner may cancel this registered experiment.")
+            if row == ("changed",):
+                raise Problem(409, "RESEARCH_RUN_CHANGED", "Conflict",
+                              "Review the latest exact run before sending a command.")
+            if row not in (("accepted",), ("replayed",)):
+                raise Problem(409, "REGISTERED_CANCELLATION_UNAVAILABLE", "Conflict",
+                              "The exact registered experiment does not have a cancellable phase.")
+            return self._view(cursor, identity)
+
     def command(self, scope, who, plan_id, body):
+        if body.action == "cancel_registered_experiment":
+            return self._cancel_registered_experiment(scope, who, plan_id, body)
         identity = (*_scope_ids(scope), plan_id)
         with self._project(scope, who, write=True) as (cursor, _):
             run = self._view(cursor, identity)
@@ -809,6 +946,8 @@ def run_fixture_job(connect, scope, owner, lane, *, objective_runtime=None, know
             selector = public_approved_selector(cursor, scope, bound[2])
             if selector is not None:
                 expanded = {**bound[5], "approved_python_package_selector": selector}
+                if schema := _verified_input_schema(cursor, scope, expanded.get("development_dataset")):
+                    expanded["verified_input_schema"] = schema
                 bound = (*bound[:5], expanded, *bound[6:])
 
     fixture_sha, fixture_id, plan_id, confirmation_required, analysis_sha, plan, manifest, dependency_review, objective_review = bound or (None,) * 9
@@ -822,7 +961,7 @@ def run_fixture_job(connect, scope, owner, lane, *, objective_runtime=None, know
                 if objective_runtime is None:
                     raise PolicyDeniedError("No approved objective model runtime is installed in this worker.")
                 from .objective_model_calls import ObjectiveModelCalls
-                from ..knowledge.project_evidence import project_source_versions_active, search_project_sources
+                from ..knowledge.project_evidence import project_source_versions_active, search_project_sources, selected_source_excerpts
                 from ..knowledge.requirement_evidence import ApprovedReferenceReader
                 from ..orchestration.objective_research import checkpointed_objective_study, conduct_objective_study
 
@@ -831,6 +970,8 @@ def run_fixture_job(connect, scope, owner, lane, *, objective_runtime=None, know
                     raise PolicyDeniedError("The configured model routes changed after approval.")
 
                 def gather(_index, question):
+                    if selected := plan.get("source_version_ids"):
+                        return selected_source_excerpts(queue, scope, knowledge_index, question, selected)
                     if knowledge_index is None:
                         return []
                     return [{"id": str(source.chunk_id), "name": source.name, "excerpt": source.excerpt,
@@ -840,8 +981,13 @@ def run_fixture_job(connect, scope, owner, lane, *, objective_runtime=None, know
                 calls = ObjectiveModelCalls(queue, scope, plan_id, job, owner, objective_runtime,
                                             metered_enabled=metered_enabled)
                 with queue.maintain_lease(job, owner, lease_seconds=120) as active:
-                    public = (ApprovedReferenceReader(plan, frozenset(public_hosts), active)
-                              if job.payload.get("fetch_public_references") else None)
+                    from ..knowledge.web_search import configured_search, configured_search_provider, public_reference_policy
+                    expected_public_policy = job.payload.get("public_reference_policy_sha256")
+                    verified_public_policy = (not job.payload.get("python_evaluation_draft") or
+                        bool(expected_public_policy and expected_public_policy == public_reference_policy(public_hosts)))
+                    public = (ApprovedReferenceReader(plan, frozenset(public_hosts), active, search=configured_search(),
+                                                      discovery_provider=configured_search_provider())
+                              if job.payload.get("fetch_public_references") and verified_public_policy else None)
                     if "study_memory_version" in job.payload:
                         version = job.payload["study_memory_version"]
                         if type(version) is not int or version not in (1, 2):
@@ -924,6 +1070,18 @@ def run_fixture_job(connect, scope, owner, lane, *, objective_runtime=None, know
         error = "objective_project_evidence_unavailable"
     except PolicyDeniedError:
         error = "objective_model_policy_denied"
+    except ProviderDispatchError as failure:
+        from ..intelligence.litellm_adapter import LiteLLMConfigurationError, LiteLLMRequestError, LiteLLMUncertainError
+
+        cause = failure.__cause__
+        if isinstance(cause, LiteLLMUncertainError):
+            error = "objective_model_outcome_uncertain"
+        elif isinstance(cause, LiteLLMConfigurationError):
+            error = "objective_model_provider_configuration_rejected"
+        elif isinstance(cause, LiteLLMRequestError):
+            error = "objective_model_provider_request_or_response_rejected"
+        else:
+            error = "objective_model_route_or_provider_failed"
     except GatewayError:
         error = "objective_model_route_or_provider_failed"
     except Exception:

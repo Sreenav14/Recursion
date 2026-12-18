@@ -67,7 +67,7 @@ class DatasetSetupTest(IsolatedAsyncioTestCase):
         self.catalog.python_plan_reviews.request.assert_not_called()
 
     async def test_review_failure_replays_same_attachment_with_no_start_authorization(self):
-        def save_attachment(*args):
+        def save_attachment(*args, **kwargs):
             self.plan.superseded_by_id = self.revision.id
             return self.revision
 
@@ -97,3 +97,52 @@ class DatasetSetupTest(IsolatedAsyncioTestCase):
         self.catalog.research.revise.assert_called_once()
         self.catalog.python_plan_reviews.request.assert_not_called()
         self.catalog.content.discover_development_inputs.assert_not_called()
+
+    async def test_restart_recovers_ready_import_and_interrupted_review_without_browser(self):
+        from research.orchestration.dataset_setup import reconcile_dataset_setup
+        _, scope, actor, plan, imported = self.args
+        def attach(*args, **kwargs):
+            plan.superseded_by_id = self.revision.id
+            return self.revision
+
+        self.catalog.research.revise.side_effect = attach
+        self.catalog.python_plan_reviews.request.side_effect = [OSError("interrupted"), None]
+        with patch("research.orchestration.dataset_setup._ready_setups",
+                   side_effect=[[(actor, plan.id, imported.id)], [(actor, plan.id, imported.id)], []]):
+            with self.assertLogs(level="WARNING"):
+                self.assertFalse(reconcile_dataset_setup(self.catalog, scope))
+            self.assertTrue(reconcile_dataset_setup(self.catalog, scope))
+            self.assertFalse(reconcile_dataset_setup(self.catalog, scope))
+        first, retry = self.catalog.research.revise.call_args_list
+        self.assertEqual(first, retry)
+        requests = self.catalog.python_plan_reviews.request.call_args_list
+        self.assertEqual(requests[0], requests[1])
+        self.assertIsNone(requests[1].args[-1].model_budget)
+        self.catalog.research_runs.approve.assert_not_called()
+
+    async def test_recovery_denies_changed_version_and_expired_consent(self):
+        from research.orchestration.dataset_setup import reconcile_dataset_setup
+        _, scope, actor, plan, imported = self.args
+        self.review.automatic_start = "expired"
+        with patch("research.orchestration.dataset_setup._ready_setups",
+                   return_value=[(actor, plan.id, uuid4()), (actor, plan.id, imported.id)]):
+            with self.assertLogs(level="WARNING"):
+                self.assertFalse(reconcile_dataset_setup(self.catalog, scope))
+        self.catalog.research.revise.assert_not_called()
+        self.catalog.python_plan_reviews.request.assert_not_called()
+
+    async def test_only_frozen_schema_not_protected_split_or_labels_is_projected(self):
+        from research.persistence.research_runs import _verified_input_schema
+        cursor, scope = Mock(), Mock()
+        dataset = {"dataset_id": str(uuid4()), "version_id": str(uuid4()), "manifest_sha256": "a"*64}
+        cursor.fetchone.return_value = (["a", "b"], "y", ["kg", "", "m"], [0])
+        self.assertEqual(_verified_input_schema(cursor, scope, dataset),
+                         {"features": ["a","b"], "target": "y", "units": ["kg", "", "m"], "group_indices": [0]})
+        query, bindings = cursor.execute.call_args.args
+        self.assertEqual(bindings, (scope.workspace_id, scope.project_id, *dataset.values()))
+        self.assertIn("status='frozen'", query)
+        self.assertNotIn("final_sha256", query)
+        cursor.fetchone.return_value = (["a"], "a", ["",""], [0])
+        self.assertIsNone(_verified_input_schema(cursor, scope, dataset))
+        cursor.fetchone.return_value = (["a"], "y", ["", "\n"], [0])
+        self.assertIsNone(_verified_input_schema(cursor, scope, dataset))

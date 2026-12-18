@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { ArrowRight, BookOpen, ChevronDown, FlaskConical, FolderGit2, History, SlidersHorizontal } from "lucide-react";
+import { SavedStudyInputs, StudyInputs } from "./StudyInputs";
 import { ResearchIntro } from "./ResearchIntro";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useArtifacts, useDatasets, useMe, useProject } from "../../api/queries";
@@ -36,6 +37,8 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
   const [constraint, setConstraint] = useState("");
   const [benchmarkText, setBenchmarkText] = useState("");
   const [pythonEvaluation, setPythonEvaluation] = useState(false);
+  const [documents, setDocuments] = useState<string[]>([]);
+  const [inputsPending, setInputsPending] = useState(false);
   const [datasetVersion, setDatasetVersion] = useState("");
   const [referenceBaselineId, setReferenceBaselineId] = useState("");
   const role = me.data?.workspace_roles?.[scope.workspaceId];
@@ -105,8 +108,18 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
     (domain === "auto" || domain === "exploratory_research" || domain === "greenfield_engineering" ||
       domain === "architecture_comparison" || domain === "algorithm_experimentation");
   const effectiveDomain = restrictedContractId ? "greenfield_engineering" : domain;
-  const references = pythonEvaluation ? [] : [...new Set(reference.split(/\r?\n/).map(line => line.trim()).filter(Boolean))];
-  const invalidReferences = references.length > 3 || references.some(line => line.length > 1000);
+  const references = [...new Set(reference.split(/\r?\n/).map(line => line.trim()).filter(Boolean))];
+  const contextRepo = pythonEvaluation || documents.length > 0 || (domain !== "auto" && domain !== "repository");
+  const incompatible = !!restrictedContractId && (!!archive || !!snapshot || documents.length > 0 || !!reference.trim())
+    || domain === "repository" && contextRepo
+    || pythonEvaluation && !!datasetVersion && !canChooseReference;
+  const attached = {
+    ...(documents.length ? { source_version_ids: documents } : {}),
+    ...(pythonEvaluation && datasetVersion ? { dataset_version_id: datasetVersion } : {}),
+    ...(selectedReference ? { reference_baseline_artifact_id: selectedReference.id } : {}),
+    ...(contextRepo && snapshot ? { repo_context_id: snapshot.id } : {}),
+  };
+  const invalidReferences = inputsPending || incompatible || Boolean(archive && !snapshot) || references.length > 3 || references.some(line => line.length > 1000);
   const previewInput: ObjectiveInterpretationInput = {
     objective: objective.trim(), constraints: constraint.trim() ? [constraint.trim()] : [],
     requested_method: effectiveDomain,
@@ -114,7 +127,8 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
     require_experiment: experimentRequired || independentMode,
     ...(pythonEvaluation ? { python_evaluation_draft: true } : {}),
     ...(restrictedContractId ? { restricted_contract_id: restrictedContractId } : {}),
-    ...(!independentMode && (domain === "auto" || domain === "repository") && snapshot ? { snapshot_id: snapshot.id } : {}),
+    ...attached,
+    ...(!contextRepo && snapshot ? { snapshot_id: snapshot.id } : {}),
     ...(references.length ? { supplied_references: references } : {}),
   };
   const previewAvailable = !capabilities.isError && capabilities.data?.objective_preview_available === true;
@@ -135,7 +149,9 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
     pythonEvaluation ? "Independent Python experiment" : restrictedContract ? "Registered experiment" :
       experimentRequired ? "Experiment required" : undefined,
     effectiveDomain !== "auto" && !restrictedContractId ? "Custom method" : undefined,
-    previewInput.snapshot_id && "Repository attached",
+    (previewInput.snapshot_id || previewInput.repo_context_id) && "Repository attached",
+    documents.length > 0 && documents.length + " prepared documents",
+    attached.dataset_version_id && "Development dataset",
     previewInput.draft_code && !independentMode && "Code draft",
     references.length > 0 && "References",
     constraint.trim() && "Constraints",
@@ -155,6 +171,7 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
     return <PendingObjective key={plan.id} scope={scope} plan={plan} writeable={writeable}
       available={previewAvailable} answerLimit={answerLimit} checking={capabilities.isPending}
       metered={capabilities.data?.local_objective_models === true}
+      acceptsTokenCap={capabilities.data?.objective_preview_accepts_token_cap}
       maxOutputTokens={capabilities.data?.objective_preview_max_output_tokens} />;
   }
   if (plan) {
@@ -166,7 +183,11 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
       canApprove={Boolean(writeable && enabled)} backgroundIntake={capabilities.data?.queued_repository_intake === true}
       modelReadiness={capabilities.data?.model_readiness?.summary} objectiveWorkerReady={capabilities.data?.objective_worker_ready}
       objectiveModelReady={capabilities.data?.objective_model_worker_ready}
+      localInvestigationAggregateCapsOptional={!capabilities.isError && capabilities.data?.local_investigation_aggregate_caps_optional === true}
+      localPythonAggregateCallCapOptional={!capabilities.isError && capabilities.data?.local_python_aggregate_call_cap_optional === true}
+      localPythonAggregateTokenCapOptional={!capabilities.isError && capabilities.data?.local_python_aggregate_token_cap_optional === true}
       publicReferencesEnabled={capabilities.data?.objective_public_references_enabled}
+      pythonPublicReferenceConsentAvailable={capabilities.isError ? undefined : capabilities.data?.python_public_reference_consent_available}
       referenceStorageEnabled={capabilities.data?.reference_storage_enabled}
       localObjectiveModels={capabilities.data?.local_objective_models} pythonExperimentAvailable={pythonAvailable}
       automaticPythonModelAvailable={capabilities.data?.automatic_python_model_available}
@@ -205,14 +226,13 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
             setBenchmarkError("");
             save.mutate({ objective: objective.trim(), domain: effectiveDomain,
               ...(currentReview ? { objective_understanding: currentReview.value, interpretation_receipt: currentReview.receipt } : {}),
-              snapshot_id: !independentMode && (domain === "auto" || domain === "repository") ? snapshot?.id ?? null : null,
+              snapshot_id: previewInput.snapshot_id ?? null,
               external_references: references.length ? references : undefined,
               constraints: constraint.trim() ? [constraint.trim()] : undefined,
               decision_benchmark: benchmark,
               restricted_contract_id: restrictedContract?.id,
               python_evaluation_draft: pythonEvaluation || undefined,
-              ...(pythonEvaluation && datasetVersion ? { dataset_version_id: datasetVersion } : {}),
-              ...(selectedReference ? { reference_baseline_artifact_id: selectedReference.id } : {}),
+              ...attached,
               experiment_required: (experimentRequired || independentMode) || undefined,
               require_objective_completeness: pythonEvaluation || undefined,
               generate_workspace: independentMode || (workspaceDraftAvailable && generateWorkspace) ? true : undefined,
@@ -232,6 +252,7 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
               available={previewAvailable} answerLimit={answerLimit} checking={capabilities.isPending}
               metered={capabilities.data?.local_objective_models === true}
               maxOutputTokens={capabilities.data?.objective_preview_max_output_tokens}
+              acceptsTokenCap={capabilities.data?.objective_preview_accepts_token_cap}
               onReviewed={(key, value: ObjectiveInterpretation, clarification_answers) => {
                 const { receipt, ...interpretation } = value;
                 if (receipt) setReviewed({ key, receipt, value: { interpretation, clarification_answers } });
@@ -343,15 +364,25 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
                 </p>}
               </div>
             </details>
-            {!independentMode && (domain === "auto" || domain === "repository") && <details className="research-options">
+            {incompatible && <Notice tone="warning">Check your inputs. Use automatic method for combined repository and document research, remove attachments for a registered contract, or choose an available dataset.</Notice>}
+            {inputsPending && <p role="status">Finish preparing or deselect the project inputs before interpreting.</p>}
+            <StudyInputs scope={scope} python={pythonEvaluation} disabled={busy} onDocuments={setDocuments}
+              onPending={setInputsPending} onDataset={async id => {
+                const next = await datasets.refetch();
+                if (!next.data?.items.some(item => item.latest.id === id)) throw new Error("Refresh the dataset list to select the prepared version.");
+                setDatasetVersion(id);
+                setReferenceBaselineId("");
+              }} />
+            <details className="research-options">
               <summary><FolderGit2 aria-hidden size={17} />Attach an existing repository (optional)<ChevronDown aria-hidden size={16} /></summary>
               <RepositoryAttachment attachment={attachment} id="research-source" disabled={busy} />
-            </details>}
+              {contextRepo && <p className="text-sm">Combined studies share file counts and up to 12 paths as context with the planner. For source analysis, choose repository research without an experiment or documents.</p>}
+            </details>
             <details className="research-options" onToggle={event => setShowSettings(event.currentTarget.open)}>
               <summary><BookOpen aria-hidden size={17} />References, constraints and work limits<ChevronDown aria-hidden size={16} /></summary>
               <div className="mt-3 grid gap-3">
-                {!pythonEvaluation && <Field label="Reference or URL" htmlFor="research-reference"
-                  error={invalidReferences ? "Enter up to three references, each at most 1,000 characters." : undefined}
+                {<Field label="Reference or URL" htmlFor="research-reference"
+                  error={references.length > 3 || references.some(line => line.length > 1000) ? "Enter up to three references, each at most 1,000 characters." : undefined}
                   hint="One reference per line, up to three. Reading public HTTPS pages requires permission at approval.">
                   <Textarea id="research-reference" rows={3} maxLength={3002} value={reference}
                     disabled={busy} onChange={event => setReference(event.target.value)} />
@@ -403,6 +434,9 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
               {interpreting ? "Plan review unlocks after the planner replies and any questions are answered."
                 : capabilities.isPending ? "Checking planner access…"
                 : currentReview ? "Answer the questions above, then select Update interpretation."
+                : inputsPending ? "Prepare or deselect the chosen inputs before interpretation."
+                : archive && !snapshot ? "Finish attaching the repository or remove it."
+                : incompatible ? "Resolve the conflicting inputs in the setup above."
                 : invalidReferences ? "Fix the references above before interpreting your objective."
                 : "Select Interpret objective above to unlock plan review."}
             </p>}
@@ -414,7 +448,7 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
               }}>{interpreting ? "View preview progress" : currentReview && interpretationNeeded ? "Go to questions"
                 : currentReview ? "View interpretation" : interpretationUnavailable === previewKey ? "View preview error" : "Go to interpretation"}</button>}
             </div>
-            <div><Button type="submit" variant={interpretationNeeded ? "default" : "primary"} disabled={!objective.trim() || objectiveTooLong || busy || invalidReferences || interpretationNeeded || restrictedContractUnavailable || pythonUnavailable || referenceUnavailable ||
+            <div><Button id="save-research-objective" type="submit" variant={interpretationNeeded ? "default" : "primary"} disabled={!objective.trim() || objectiveTooLong || busy || invalidReferences || interpretationNeeded || restrictedContractUnavailable || pythonUnavailable || referenceUnavailable ||
               Boolean(!independentMode && (domain === "repository" || domain === "auto") && archive && !snapshot)}>
               {save.isPending ? "Saving…" : interpretationNeeded || currentReview ? "Review research plan" : "Save objective as pending"}
               <ArrowRight size={16} aria-hidden />
@@ -442,10 +476,10 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
   );
 }
 
-function PendingObjective({ scope, plan, available, checking, metered, maxOutputTokens, answerLimit, writeable }: {
+function PendingObjective({ scope, plan, available, checking, metered, maxOutputTokens, acceptsTokenCap, answerLimit, writeable }: {
   scope: ProjectScope; plan: ResearchPlan; available: boolean; checking: boolean; metered: boolean;
   answerLimit?: number;
-  maxOutputTokens?: number | null; writeable: boolean;
+  maxOutputTokens?: number | null; acceptsTokenCap?: boolean; writeable: boolean;
 }) {
   const { client } = useSession();
   const cache = useQueryClient();
@@ -460,6 +494,10 @@ function PendingObjective({ scope, plan, available, checking, metered, maxOutput
     require_experiment: plan.experiment_required === true,
     ...(plan.python_evaluation_draft ? { python_evaluation_draft: true } : {}),
     ...(plan.restricted_contract ? { restricted_contract_id: plan.restricted_contract.id } : {}),
+    ...(plan.source_version_ids?.length ? {source_version_ids: plan.source_version_ids} : {}),
+    ...(plan.repo_context_id ? {repo_context_id: plan.repo_context_id} : {}),
+    ...(plan.development_dataset ? {dataset_version_id: plan.development_dataset.version_id} : {}),
+    ...(plan.python_reference_baseline ? {reference_baseline_artifact_id: plan.python_reference_baseline.artifact_id} : {}),
     ...(plan.snapshot_id ? { snapshot_id: plan.snapshot_id } : {}),
     supplied_references: plan.external_references?.slice(0, 4) ?? [],
   };
@@ -483,18 +521,23 @@ function PendingObjective({ scope, plan, available, checking, metered, maxOutput
   const editable = writeable && !plan.superseded_by_id;
   const objectiveTooLong = Array.from(input.objective).length > 1000;
   return <div className="research-setup mx-auto grid w-full min-w-0 max-w-4xl gap-5">
-    <ResearchIntro title="Objective interpretation pending" stage={current && !current.value.interpretation.clarifying_questions.length ? 2 : 1} />
+    <ResearchIntro title={plan.superseded_by_id ? "Superseded objective draft" : "Objective interpretation pending"}
+      stage={plan.superseded_by_id ? undefined : current && !current.value.interpretation.clarifying_questions.length ? 2 : 1} />
     <section className="surface-card research-hero grid gap-4 p-5 sm:p-7">
     <p>{plan.objective}</p>
+    <SavedStudyInputs plan={plan} />
     {plan.constraints?.length ? <ul className="list-disc pl-5">{plan.constraints.map(value => <li key={value}>{value}</li>)}</ul> : null}
-    {plan.superseded_by_id ? <a href={researchPath(scope, plan.superseded_by_id)}>Open revised plan</a>
-      : editable && <>
+    {plan.superseded_by_id ? <Notice tone="info">
+      A newer revision replaced this draft. Its objective and saved inputs stay available here as history.{" "}
+      <a className="font-semibold underline underline-offset-4" href={researchPath(scope, plan.superseded_by_id)}>Open revised plan</a>
+    </Notice> : !editable ? <Notice tone="info">An editor with access to the active project can interpret this draft.</Notice> : <>
         <Field label="Research objective" htmlFor="pending-research-objective"
           error={objectiveTooLong ? "Shorten the objective to 1,000 characters to continue. Your full text is still here." : undefined}>
           <Textarea id="pending-research-objective" value={objective} rows={4} disabled={save.isPending || interpreting}
             onChange={event => { setObjective(event.target.value); setReview(undefined); }} />
         </Field>
         <ObjectivePreview key={inputKey} scope={scope} input={input} available={available} answerLimit={answerLimit} checking={checking}
+          acceptsTokenCap={acceptsTokenCap}
           metered={metered} maxOutputTokens={maxOutputTokens} disabled={save.isPending || objectiveTooLong} onReviewed={(key, result, clarification_answers) => {
             const { receipt, ...interpretation } = result;
             if (receipt) setReview({ key, receipt, value: { interpretation, clarification_answers } });

@@ -30,11 +30,14 @@ import base64
 import binascii
 import hashlib
 import json
+import logging
+import os
 from asyncio import Semaphore
 from dataclasses import asdict
 from datetime import datetime, timezone
 from itertools import islice
 from math import ceil
+from time import perf_counter
 from typing import Literal
 from urllib.parse import quote
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
@@ -42,7 +45,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import ValidationError
+from pydantic import PositiveInt, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.concurrency import run_in_threadpool
 
@@ -127,6 +130,7 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                run_in_background: bool = False, model_runtime=None,
                objective_model_runtime=None, metered_objective_enabled: bool = False,
                objective_public_references_enabled: bool = False,
+               objective_public_hosts: str = '',
                report_catalog: PostgresReportCatalog | None = None,
                knowledge_index: OpenSearchKnowledgeIndex | None = None, embedding_meter=None,
                runtime_mode: ApiMode | None = None, repository_fixture_enabled: bool = False,
@@ -521,18 +525,32 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
 
     @app.get("/health/ready")
     def ready():
-        store.objects.check_ready()
-        service.check_search_ready()
+        timing = os.getenv("RECURSION_LOCAL_READINESS_TIMING") == "1"
+
+        def check(label, probe):
+            if not timing:
+                return probe()
+            started = perf_counter()
+            try:
+                return probe()
+            finally:
+                logging.getLogger("uvicorn.error").info(
+                    "Readiness component=%s elapsed_ms=%.3f", label, (perf_counter() - started) * 1000,
+                )
+
+        check("object_storage", store.objects.check_ready)
+        check("campaign_search", service.check_search_ready)
         if report_catalog is not None:
             try:
-                report_catalog.check_ready()
                 if repository_fixture_enabled:
-                    report_catalog.research_runs.check_ready()
+                    check("postgres_catalog_and_research", lambda: report_catalog.check_ready(include_research=True))
+                else:
+                    check("postgres_catalog", report_catalog.check_ready)
             except Exception:
                 raise Problem(503, "CATALOG_UNAVAILABLE", "Service Unavailable",
                               "The PostgreSQL catalog is unavailable.") from None
         if knowledge_index is not None:
-            knowledge_index.check_ready()
+            check("knowledge_search", knowledge_index.check_ready)
         return {"status": "ready"}
 
     def catalog_workspaces(who):
@@ -821,6 +839,7 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
 
     class ObjectivePreviewSubmission(ObjectiveInterpretationInput):
         accept_metered_usage: bool = False
+        approved_max_output_tokens: PositiveInt | None = None
 
     def preview_available(catalog, scope, who):
         route = objective_preview_route(objective_model_runtime)
@@ -849,7 +868,8 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         if route is None:
             raise Problem(409, "OBJECTIVE_PREVIEW_REQUIRES_VERIFIED_FREE", "Preview unavailable",
                           "No verified no-cost planner is available for interpretation. No model call was made.")
-        body = ObjectiveInterpretationInput.model_validate(submission.model_dump(exclude={"accept_metered_usage"}))
+        body = ObjectiveInterpretationInput.model_validate(
+            submission.model_dump(exclude={"accept_metered_usage", "approved_max_output_tokens"}))
         admit = None
         context = None
         if route.charge_class == "metered":
@@ -890,9 +910,12 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
             context = {"project_name": proj.name}
             if body.snapshot_id is not None:
                 context["attachment"] = catalog.preview_attachment_metadata(scope, who, body.snapshot_id)
+        if body.source_version_ids or body.repo_context_id or body.dataset_version_id or body.reference_baseline_artifact_id:
+            context = {**(context or {}), "selected_inputs": catalog.preview_study_attachments(scope, who, body)}
         try:
             result = interpret_objective(objective_model_runtime, route, body, scope=scope,
-                                         operation_key=operation_key, admit_operation=admit, project_context=context)
+                                         operation_key=operation_key, admit_operation=admit, project_context=context,
+                                         approved_max_output_tokens=submission.approved_max_output_tokens)
             return ObjectivePreviewReceipt(**result.model_dump(), receipt=preview_receipt(scope, who, body, result))
         except GatewayError as error:
             from .preview_errors import preview_problem
@@ -981,6 +1004,9 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
             draft_code=body.generate_workspace, require_experiment=body.experiment_required,
             python_evaluation_draft=body.python_evaluation_draft, restricted_contract_id=body.restricted_contract_id,
             snapshot_id=body.snapshot_id, supplied_references=body.external_references[:4],
+            source_version_ids=body.source_version_ids, repo_context_id=body.repo_context_id,
+            dataset_version_id=body.dataset_version_id,
+            reference_baseline_artifact_id=body.reference_baseline_artifact_id,
             clarification_answers=reviewed.clarification_answers,
         )
         if not compare_digest(receipt, preview_receipt(scope, who, source, reviewed.interpretation)):
@@ -1019,6 +1045,12 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         review = report_catalog.python_plan_reviews.read(scope, who, plan_id)
         if review is None or review.status != "pending":
             return review
+        from ..orchestration.dataset_setup import dataset_setup_status
+        from ..persistence.python_plan_review import DatasetSetupView
+
+        setup = dataset_setup_status(report_catalog, scope, who, plan_id)
+        if setup is not None:
+            review = review.model_copy(update={"dataset_setup": DatasetSetupView.model_validate(setup)})
         packages = getattr(report_catalog, "python_evaluation_packages", None)
         if packages is None:
             return review
@@ -1056,6 +1088,13 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                                         "suggested_evaluation_metric_reason": discovery.suggested_metric_reason,
                                         "automatic_setup_blocker": discovery.automatic_setup_blocker})
 
+    def local_python_aggregate_caps_optional(proj, who):
+        from ..intelligence.model_runtime import automatic_python_model_pin
+
+        return bool(repository_fixture_enabled and python_phase1_available(proj)
+                    and automatic_python_model_pin(objective_model_runtime, accept_metered_usage=True)
+                    and report_catalog.python_plan_reviews.automatic_consent_ready(content_scope(proj), who) is True)
+
     @app.post(P + "/research/intakes/{plan_id}/python-review", response_model=PythonPlanReviewView, status_code=202)
     def request_python_plan_review(plan_id: UUID, body: PythonPlanReviewRequest,
                                    proj=Depends(content_project), who: Principal = Depends(principal)):
@@ -1077,8 +1116,23 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
             if model_pin is None:
                 raise Problem(409, "PYTHON_AUTO_MODEL_UNAVAILABLE", "Conflict",
                               "This model route does not match your billing choice. Review the route and approve again, or prepare evaluation only.")
+        if body.model_budget is not None and body.model_budget.local_aggregate_opt_out:
+            if not body.accept_metered_usage:
+                raise Problem(422, "PYTHON_LOCAL_AGGREGATE_CAP_CONSENT_REQUIRED", "Validation Failed",
+                              "Explicit metered consent is required for this local testing option.")
+            if not python_phase1_available(proj):
+                raise Problem(409, "PYTHON_ROUTE_UNAVAILABLE", "Conflict",
+                              "The exact project is not currently commissioned for reviewed Python. No approval was recorded.")
+            # Owner, current plan and immutable grant are enforced in request().
+            # Runtime/worker freshness is enforced before start by the durable worker.
+        public_policy = {}
+        if body.fetch_public_references:
+            from ..knowledge.web_search import public_reference_policy
+            public_policy["public_hosts_sha256"] = (
+                public_reference_policy(objective_public_hosts.split(","))
+                if objective_public_references_enabled else None)
         return report_catalog.python_plan_reviews.request(content_scope(proj), who, plan_id, body,
-                                                        model_runtime_sha256=model_pin)
+                                                        model_runtime_sha256=model_pin, **public_policy)
 
     @app.post(P + "/research/intakes/{plan_id}/python-evaluation-package",
               response_model=PythonEvaluationPackageView, status_code=202)
@@ -1101,7 +1155,12 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
 
     @app.get(P + "/research/intakes/{plan_id}", response_model=ResearchPlan)
     def get_research_intake(plan_id: UUID, proj=Depends(content_project), who: Principal = Depends(principal)):
-        return public_research_plan(research_catalog(proj).read(content_scope(proj), who, plan_id))
+        scope = content_scope(proj)
+        catalog = research_catalog(proj)
+        plan = catalog.read(scope, who, plan_id)
+        if hasattr(type(catalog), "can_refresh_experiment_setup") and catalog.can_refresh_experiment_setup(scope, who, plan):
+            plan = plan.model_copy(update={"can_refresh_experiment_setup": True})
+        return public_research_plan(plan)
 
     @app.patch(P + "/research/intakes/{plan_id}", response_model=ResearchPlan, status_code=201)
     def revise_research_intake(request: Request, plan_id: UUID, body: ResearchRevisionSubmission,
@@ -1177,17 +1236,29 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         registered = [RegisteredRestrictedContract.model_validate(row) for row in available_registered_contracts(proj)]
         from ..intelligence.model_runtime import automatic_python_model_pin
 
+        from ..knowledge.web_search import public_reference_policy
+
+        free_auto = bool(repository_fixture_enabled and automatic_python_model_pin(objective_model_runtime))
+        metered_auto = bool(repository_fixture_enabled and
+                            automatic_python_model_pin(objective_model_runtime, accept_metered_usage=True))
+        public_consent_ready = bool(
+            (free_auto or metered_auto) and objective_public_references_enabled
+            and public_reference_policy(objective_public_hosts.split(","))
+            and report_catalog.python_plan_reviews.public_consent_ready(content_scope(proj), who) is True)
         is_preview_available = preview_available(catalog, content_scope(proj), who)
+        aggregate_caps_optional = metered_auto and local_python_aggregate_caps_optional(proj, who)
         return ResearchCapabilities(inventory_fixture=repository_fixture_enabled, registered_restricted_contracts=registered,
                                     objective_preview_available=is_preview_available,
+                                    objective_preview_accepts_token_cap=is_preview_available,
                                     objective_preview_max_output_tokens=(
-                                        objective_interpretation_output_tokens(objective_model_runtime)
+                                        objective_interpretation_output_tokens(objective_model_runtime, interactive=True)
                                         if is_preview_available else None
                                     ),
-                                    automatic_python_model_available=bool(repository_fixture_enabled and
-                                        automatic_python_model_pin(objective_model_runtime)),
-                                    automatic_python_metered_model_available=bool(repository_fixture_enabled and
-                                        automatic_python_model_pin(objective_model_runtime, accept_metered_usage=True)),
+                                    automatic_python_model_available=free_auto,
+                                    automatic_python_metered_model_available=metered_auto,
+                                    local_python_aggregate_token_cap_optional=aggregate_caps_optional,
+                                    local_python_aggregate_call_cap_optional=aggregate_caps_optional,
+                                    local_investigation_aggregate_caps_optional=aggregate_caps_optional and model_ready,
                                     python_experiment_available=bool(local_models and model_ready and python_phase1_available(proj)),
                                     fixtures=[fixture.option for fixture in FIXTURES.values()] if repository_fixture_enabled else [],
                                     repository_review=repository_fixture_enabled,
@@ -1197,6 +1268,7 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                                     metered_objective_enabled=supported_metered,
                                     local_objective_models=local_models,
                                     objective_public_references_enabled=objective_public_references_enabled,
+                                    python_public_reference_consent_available=public_consent_ready,
                                     reference_storage_enabled=bool(objective_public_references_enabled and
                                         knowledge_index is not None and (knowledge_index.local_embedding or
                                         knowledge_index.settings.get("embedding_model") is None) and
@@ -1267,8 +1339,20 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
             if (body.model_execution == "local_development") != local:
                 raise Problem(403, "OBJECTIVE_MODEL_MODE_MISMATCH", "Forbidden", "Choose the model mode enabled on this deployment.")
             if local:
+                local_investigation = {}
+                if body.accept_local_metered_usage is True:
+                    from ..intelligence.model_runtime import automatic_python_model_pin
+                    pin = automatic_python_model_pin(objective_model_runtime, accept_metered_usage=True)
+                    if (not pin or not local_python_aggregate_caps_optional(proj, who)
+                            or body.automatic_restricted_execution or scoped_plan is None
+                            or scoped_plan.experimental_execution_scope is None
+                            or scoped_plan.experimental_execution_scope.mode != "investigation_only"):
+                        raise Problem(422, "LOCAL_INVESTIGATION_CONSENT_UNAVAILABLE", "Validation Failed",
+                                      "This option requires an owner-approved investigation-only plan in the commissioned local environment.")
+                    local_investigation["_local_investigation_pin"] = pin
                 return report_catalog.research_runs.approve(content_scope(proj), who, plan_id, body,
-                    model_runtime_sha256=fingerprint(objective_model_runtime.config.model_dump(mode="json")), local_development=True)
+                    model_runtime_sha256=fingerprint(objective_model_runtime.config.model_dump(mode="json")),
+                    local_development=True, **local_investigation)
             paid = body.model_execution == "approved_budget"
             if paid and not metered_objective_enabled:
                 raise Problem(403, "OBJECTIVE_PAYMENT_DISABLED", "Forbidden", "Paid objective execution is disabled on this deployment.")
@@ -1283,7 +1367,18 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
     @app.get(P + "/research/intakes/{plan_id}/run", response_model=ResearchRun | None)
     def get_research_run(plan_id: UUID, proj=Depends(content_project), who: Principal = Depends(principal)):
         research_catalog(proj)
-        return report_catalog.research_runs.read(content_scope(proj), who, plan_id)
+        run = report_catalog.research_runs.read(content_scope(proj), who, plan_id)
+        if run is None:
+            return None
+        study = run.investigation.evidence
+        if not study or study.get("review_kind") != "live_objective_study":
+            return run
+        from .objective_report import revalidate_citation_audit
+
+        projected = revalidate_citation_audit(study)
+        if projected is study:
+            return run
+        return run.model_copy(update={"investigation": run.investigation.model_copy(update={"evidence": projected})})
 
     @app.post(P + "/research/intakes/{plan_id}/run/reference-workspaces/{workspace_version_sha256}", status_code=201)
     def publish_reference_workspace(request: Request, plan_id: UUID, workspace_version_sha256: str,
@@ -1305,7 +1400,16 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         body = ArtifactCreate(name="Generated reference " + workspace_version_sha256[:16],
                               media_type="application/json",
                               content_base64=base64.b64encode(content).decode("ascii"))
-        view = report_catalog.content.register_artifact(scope, who, store.objects, body, content, key)
+        staging = getattr(request.app.state, "reference_workspace_staging", None)
+        if staging is None:
+            view = report_catalog.content.register_artifact(scope, who, store.objects, body, content, key)
+        else:
+            writer = staging(scope, request)
+            if writer is None:
+                raise Problem(403, "REFERENCE_STAGING_UNAVAILABLE", "Forbidden",
+                              "Reference staging is not enabled in this project.")
+            view = report_catalog.content.register_artifact(scope, who, writer, body, content, key,
+                                                            stage_reference=True)
         if view is None:
             raise _not_found("Writable project")
         return view
@@ -1539,6 +1643,12 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                 return rows[0]
         raise _not_found("Benchmark import")
 
+    def dataset_creation_key(request):
+        key = creation_key(request)
+        if key and key.startswith("setup-v1:"):
+            raise Problem(400, "INVALID_IDEMPOTENCY_KEY", "Bad Request", "Use a client-generated dataset request key.")
+        return key
+
     @app.post(P + "/datasets", response_model=DatasetVersionView | DatasetImportView, status_code=202)
     async def import_dataset(
         request: Request, file: UploadFile = File(...), name: str = Form(..., min_length=1, max_length=120),
@@ -1553,7 +1663,7 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         if len(content) > 2 * 1024 * 1024:
             raise Problem(413, "BENCHMARK_TOO_LARGE", "Content Too Large", "Benchmark JSONL is limited to 2 MiB.")
         if isinstance(proj, ProjectView):
-            key = creation_key(request)
+            key = dataset_creation_key(request)
             if not key:
                 raise Problem(400, "IDEMPOTENCY_KEY_REQUIRED", "Bad Request", "An Idempotency-Key header is required.")
             if not content.strip():
@@ -1589,14 +1699,31 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                                        required=True)
 
     from ..evaluation.dataset_discovery import (
-        public_development_source, requested_project_names, required_resources, source_allowed, source_diagnosis,
+        public_development_source, requested_development_versions, requested_project_names,
+        required_resources, source_allowed, source_diagnosis,
     )
 
     def project_input(plan, scope, who):
+        versions = requested_development_versions(plan)
+        if len(versions) > 1:
+            raise Problem(409, "DATASET_VERSION_AMBIGUOUS", "Dataset unavailable",
+                          "Choose one exact frozen development dataset version.")
+        if versions:
+            exact = report_catalog.content.exact_development_import(scope, who, versions[0])
+            if exact is None:
+                raise Problem(409, "DATASET_VERSION_UNAVAILABLE", "Dataset unavailable",
+                              "The requested frozen development dataset version is not ready in this project.")
+            return exact
         requested = requested_project_names(plan)
         if requested and (len(requested) != 1 or not requested[0]):
             raise Problem(409, "DATASET_NAME_AMBIGUOUS", "Dataset unavailable",
                           "Choose a single named dataset.")
+        if not requested:
+            from ..evaluation.public_catalog import CatalogRequest
+
+            if isinstance(public_development_source(plan, include_catalog=True), CatalogRequest):
+                # A namesake is not the same publisher version or prepared split.
+                return None
         names = tuple(requested or (n.resource for n in required_resources(plan)))
         existing = report_catalog.content.named_development_import(scope, who, names) if names else None
         if requested and existing is None:
@@ -1609,9 +1736,13 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
             if project_input(plan, scope, who) is not None:
                 return "ready", "A matching prepared dataset is available in this project."
         except Problem as error:
+            if error.code in ("DATASET_VERSION_AMBIGUOUS", "DATASET_VERSION_UNAVAILABLE"):
+                return "blocked", error.detail
             if error.code not in ("DATASET_NAME_UNRESOLVED", "DATASET_NAME_AMBIGUOUS"):
                 raise
         code, detail = source_diagnosis(plan, scope)
+        if code == "DATASET_CATALOG_AVAILABLE":
+            return "waiting", detail
         return ("ready" if code == "DATASET_SOURCE_AVAILABLE" else "blocked"), detail
 
     @app.get(P + "/datasets/development-inputs", response_model=bool)
@@ -1628,7 +1759,7 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
             return False
         scope = content_scope(proj)
         plan = research_catalog(proj).read(scope, who, plan_id)
-        return dataset_source_status(plan, scope, who)[0] == "ready"
+        return dataset_source_status(plan, scope, who)[0] in ("ready", "waiting")
 
     @app.post(P + "/datasets/development-inputs", response_model=DatasetImportView, status_code=202)
     async def import_development_inputs(
@@ -1643,13 +1774,15 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         if not isinstance(proj, ProjectView) or os.environ.get("RECURSION_ENABLE_NUMERIC_IMPORT") != "1":
             raise Problem(409, "NUMERIC_IMPORT_UNAVAILABLE", "Conflict",
                           "Numeric dataset publication is not commissioned for this application.")
-        key = creation_key(request)
+        key = dataset_creation_key(request)
         if not key:
             raise Problem(400, "IDEMPOTENCY_KEY_REQUIRED", "Bad Request", "An Idempotency-Key header is required.")
         if review_plan_sha256 and plan_id is None:
             raise Problem(422, "DATASET_PLAN_REQUIRED", "Plan required", "Select a plan for independent review.")
         if plan_id is not None:
-            from ..orchestration.dataset_setup import check_setup, continue_setup, resume_attached_review
+            from ..orchestration.dataset_setup import (
+                bind_ready_setup, check_setup, continue_setup, resume_attached_review,
+            )
 
             scope = content_scope(proj)
             plan = await run_in_threadpool(research_catalog(proj).read, scope, who, plan_id)
@@ -1664,15 +1797,31 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
             existing = await run_in_threadpool(project_input, plan, scope, who)
             if existing is not None:
                 if review_plan_sha256:
+                    await run_in_threadpool(bind_ready_setup, report_catalog, scope, who, plan, existing)
                     tasks.add_task(continue_setup, report_catalog, scope, who, plan, existing)
                 return existing
-            source = public_development_source(plan)
+            from ..evaluation.public_catalog import CatalogRequest, resolve_catalog
+            source = public_development_source(plan, include_catalog=True)
+            if isinstance(source, CatalogRequest):
+                if not review_plan_sha256 or not development_inputs_available(proj, who):
+                    raise Problem(409, "CATALOG_REVIEW_REQUIRED", "Review required",
+                                  "Request dataset preparation from the current plan review.")
+                table = await run_in_threadpool(resolve_catalog, source)
+                await run_in_threadpool(check_setup, report_catalog, scope, who, plan, review_plan_sha256)
+                result = await run_in_threadpool(report_catalog.content.discover_development_inputs,
+                    scope, who, f"setup-v1:{plan.id}", table.NAME, table.SOURCE, table.fetch_bundle,
+                    catalog_table=table)
+                if result is None:
+                    raise _not_found("Writable project")
+                tasks.add_task(continue_setup, report_catalog, scope, who, plan, result)
+                return result
             if source is None:
                 raise Problem(422, "DATASET_SOURCE_UNSUPPORTED", "Dataset unavailable", "No matching public source adapter is registered.")
             if not source_allowed(source, scope):
                 raise Problem(403, "DATASET_SOURCE_DISABLED", "Forbidden", "The public dataset source is disabled on this deployment.")
             result = await run_in_threadpool(report_catalog.content.discover_development_inputs,
-                scope, who, f"discover:{plan.id}", source.NAME, source.SOURCE, source.fetch_bundle)
+                scope, who, f"setup-v1:{plan.id}" if review_plan_sha256 else f"discover:{plan.id}",
+                source.NAME, source.SOURCE, source.fetch_bundle)
             if result is None:
                 raise _not_found("Writable project")
             if review_plan_sha256:

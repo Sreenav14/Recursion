@@ -29,9 +29,11 @@ def _measurement(row):
         return "correct predictions", score.cases, score.baseline_correct, score.candidate_correct, "maximize"
     ranking = score.metric in {"recall_at_k", "ndcg_at_k"}
     baseline, candidate = score.baseline_score, score.candidate_score
+    delta = score.candidate_minus_baseline
     if (ranking != (score.k is not None) or score.direction != ("maximize" if ranking else "minimize")
             or min(baseline, candidate) < 0 or max(baseline, candidate) > (1 if ranking else 2e12)
-            or abs(score.candidate_minus_baseline - (candidate - baseline)) > 8 * ulp(1.0) * max(1, baseline, candidate)):
+            or (delta > 0) != (candidate > baseline) or (delta < 0) != (candidate < baseline)
+            or abs(delta - (candidate - baseline)) > 8 * ulp(1.0) * max(1, baseline, candidate)):
         return None
     return score.metric, score.samples, baseline, candidate, score.direction
 
@@ -85,11 +87,26 @@ def _latest_result(row):
 def _decision(study, history):
     iterations = (history or {}).get("iterations", [])
     if iterations:
+        numbers = [row.get("iteration") for row in iterations if isinstance(row, dict)]
+        if (len(numbers) != len(iterations) or any(type(n) is not int or n < 1 for n in numbers)
+                or len(set(numbers)) != len(numbers)):
+            return {"status": "unverified", "conclusion": "The experiment history has ambiguous iteration numbers.",
+                    "next_step": "Reconcile the iteration records before comparing candidates."}
         # Keep failed or pending revisions visible even after an earlier gain.
         # Preserve the best recorded gain among like-for-like rounds, rather
         # than replacing it with the status of an unmeasured revision.
         latest = max(iterations, key=lambda row: row["iteration"])
         decision = _latest_result(latest)
+        # A positive delta and the independently recorded stop decision are
+        # different facts. In particular a small gain may miss the frozen bar.
+        if ("comparison" in decision
+                and latest.get("stopping_reason") == "iteration_limit_without_threshold_improvement"):
+            decision["conclusion"] += (
+                " The approved improvement threshold was not reached before the iteration limit. "
+                "The baseline was retained."
+            )
+            decision["next_step"] = "Keep the baseline. Review development errors before proposing a new experiment."
+            decision["selection"] = "baseline"
         comparable = []
         baseline_version = latest.get("baseline_version_sha256")
         if _digest(baseline_version):
@@ -107,8 +124,10 @@ def _decision(study, history):
         # matching recorded comparator versions and scoring shapes, and never
         # claim this ranking constitutes a new independent evaluation.
         if comparable and len({signature for signature, _ in comparable}) == 1:
+            # Gains can round to the same float even when candidate scores differ.
+            sign = 1 if comparable[0][1]["comparison"]["direction"] == "maximize" else -1
             best = max((outcome for _, outcome in comparable),
-                       key=lambda outcome: (outcome["comparison"]["absolute_improvement"], -outcome["iteration"]))
+                       key=lambda outcome: (sign * outcome["comparison"]["candidate"], -outcome["iteration"]))
             if best["status"] == "improved":
                 decision["retained_development_result"] = {
                     "iteration": best["iteration"], "candidate_version_sha256": best["candidate_version_sha256"],
@@ -119,7 +138,8 @@ def _decision(study, history):
                     decision["limitations"] = [*decision.get("limitations", []),
                         "An earlier independently scored candidate improved under the recorded development comparison. "
                         "The latest attempt does not replace that evidence; holdout performance is unverified."]
-                    decision["next_step"] += " Review the retained development candidate before adoption."
+                    if decision.get("selection") != "baseline":
+                        decision["next_step"] += " Review the retained development candidate before adoption."
         return decision
     selection = study.get("experiment_selection") or {}
     if selection.get("status") == "confirmed_decision_improvement":
@@ -201,17 +221,58 @@ def _conceptual_synthesis(value):
     ]}
 
 
+def _retained_sources(study):
+    def records(value):
+        return (row for row in value if isinstance(row, dict)) if isinstance(value, list) else ()
+
+    sources = [*records(study.get("collected_project_sources")), *records(study.get("collected_public_sources"))]
+    for specialist in records(study.get("specialists")):
+        sources.extend(records(specialist.get("evidence")))
+    return [source for source in sources if isinstance(source.get("id"), str) and source["id"]]
+
+
+def revalidate_citation_audit(study):
+    """Project current citation matches without changing the historical audit."""
+    if not isinstance(study.get("citation_audit"), list):
+        return study
+    from ..orchestration.objective_research import matches_evidence_quote
+
+    excerpts_by_id = {}
+    for source in _retained_sources(study):
+        excerpt = source.get("excerpt")
+        if isinstance(excerpt, str):
+            excerpts_by_id.setdefault(source["id"], []).append(excerpt)
+    audits = []
+    for audit in study["citation_audit"]:
+        if not isinstance(audit, dict) or not isinstance(audit.get("claims"), list):
+            audits.append(audit)
+            continue
+        claims = []
+        for claim in audit["claims"]:
+            if isinstance(claim, dict) and claim.get("quote_matched") is True:
+                evidence_id = claim.get("evidence_id")
+                excerpts = excerpts_by_id.get(evidence_id, []) if isinstance(evidence_id, str) else []
+                if not any(matches_evidence_quote(claim.get("quote"), excerpt) for excerpt in excerpts):
+                    claim = {**claim, "quote_matched": False}
+            claims.append(claim)
+        projection = {**audit, "claims": claims}
+        matched = sum(isinstance(claim, dict) and claim.get("quote_matched") is True for claim in claims)
+        if "matching_quotes" in audit:
+            projection["matching_quotes"] = matched
+        if "unverified_citations" in audit:
+            projection["unverified_citations"] = len(claims) - matched
+        audits.append(projection)
+    return {**study, "citation_audit": audits}
+
+
 def objective_summary(study, history):
     """Treat quotation matches as traceability checks, never as proof of a claim."""
-    sources = [*study.get("collected_project_sources", []), *study.get("collected_public_sources", [])]
-    for specialist in study.get("specialists", []):
-        sources.extend(specialist.get("evidence", []))
-    retained = {source["id"] for source in sources if source.get("id")}
+    retained = {source["id"] for source in _retained_sources(study) if source.get("id")}
     missing = [row["resource"] for row in study.get("resource_matches", [])
                if row.get("required") and row.get("status") != "evaluator_input" and retained.isdisjoint(row.get("source_ids") or []) and row.get("resource")]
-    claims = [claim for audit in study.get("citation_audit", []) for claim in audit.get("claims", [])]
-    unchecked = [claim for claim in claims if claim.get("quote_matched") is not True
-                 or claim.get("evidence_id") not in retained]
+    projected = revalidate_citation_audit(study)
+    claims = [claim for audit in projected.get("citation_audit", []) for claim in audit.get("claims", [])]
+    unchecked = [claim for claim in claims if claim.get("quote_matched") is not True]
     decision = _decision(study, history)
     limits = decision.setdefault("limitations", [])
     if not limits and decision.get("assessment") != "model_self_check":
@@ -259,5 +320,5 @@ def objective_summary(study, history):
         **decision,
         "missing_required_sources": missing,
         "quotation_checks": {"matched": len(claims) - len(unchecked), "unverified": len(unchecked)},
-        "unverified_source_ids": sorted({claim["evidence_id"] for claim in unchecked if claim.get("evidence_id")}),
+        "unverified_source_ids": sorted({claim["evidence_id"] for claim in unchecked if isinstance(claim.get("evidence_id"), str) and claim["evidence_id"]}),
     }

@@ -48,6 +48,25 @@ class ObjectResearchRevisionTests(TestCase):
             "route": "approved-route", "call": self.call, "alive": lambda: True, "validate_child": self.validate,
         } | changes))
 
+    def test_cosmetic_revision_does_not_spend_an_evaluation(self):
+        self.response["edits"][0]["content"] = "# Changed\nprint( 1 )"
+        self.assertIsNone(self.propose())
+        self.validate.assert_not_called()
+
+    def test_documentation_and_standalone_literals_do_not_count_as_algorithm_changes(self):
+        self.response["edits"][0]["content"] = '"New method"\nprint(1)\n42'
+        self.assertIsNone(self.propose())
+        self.validate.assert_not_called()
+
+    def test_revision_allowance_matches_edit_size_and_is_checked(self):
+        from research.orchestration.object_research_revision import _revision_allowance, verify_object_revision_request
+        self.propose()
+        request = self.call.call_args.args[-1]
+        verify_object_revision_request(request)
+        self.assertGreater(_revision_allowance([{"content": "x" * 6000}]), request.output_allowance)
+        with self.assertRaises(ValueError):
+            verify_object_revision_request(replace(request, max_output_tokens=request.output_allowance + 1))
+
     def test_model_gets_exact_eligible_parent_and_aggregate_only_and_output_is_unmeasured(self):
         proposal = self.propose()
         self.assertEqual(proposal, self.propose())
@@ -58,6 +77,7 @@ class ObjectResearchRevisionTests(TestCase):
         self.assertTrue(operation.startswith("object-research-v2-revision:"))
         payload = json.loads(request.structured_input)
         self.assertEqual(payload["aggregate"]["improvement"], -1.0)
+        self.assertAlmostEqual(payload["execution_contract"]["additional_gain_needed"], 1.1)
         self.assertEqual(payload["editable_source"], [
             {"path": "main.py", "parent_file_sha256": self.file_sha, "content": "print(1)"}])
         self.assertNotIn("mock-not-for-model", request.structured_input)
@@ -79,6 +99,12 @@ class ObjectResearchRevisionTests(TestCase):
             self.propose(alive=lambda: False)
         with self.assertRaisesRegex(ValueError, "arithmetic"):
             self.propose(result=replace(self.result, improvement=69.0))
+        self.call.assert_not_called()
+
+    def test_tiny_claimed_gain_cannot_turn_a_tie_into_success(self):
+        with self.assertRaisesRegex(ValueError, "arithmetic"):
+            self.propose(result=replace(self.result, candidate_score=1., candidate_minus_baseline=0.,
+                                        improvement=1e-14), minimum_improvement=0.)
         self.call.assert_not_called()
 
     def test_wrong_path_digest_syntax_or_repeated_child_never_published(self):

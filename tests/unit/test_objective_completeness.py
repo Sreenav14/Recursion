@@ -39,6 +39,72 @@ def workspace(source):
 
 
 class ObjectiveCompletenessTest(TestCase):
+    def test_guest_contract_shares_only_verified_calendar_metadata(self):
+        from research.evaluation.reference_manifests import SEASONAL_LAG
+        from research.orchestration.objective_research import _guest_contract
+
+        reference = SimpleNamespace(method=SEASONAL_LAG, period=6, k=None)
+        contract = _guest_contract(None, reference, {"name": "Demand", "manifest_sha256": "private"})
+        self.assertIn("Demand", contract)
+        self.assertIn("6 months earlier", contract)
+        self.assertNotIn("private", contract)
+        self.assertNotIn("chronological split", _guest_contract(object(), None))
+
+    def test_selected_scalar_requires_exact_approved_pins_and_shares_safe_schema(self):
+        from uuid import UUID
+        from research.orchestration.objective_research import _approved_selected_scalar, _guest_contract
+
+        version = UUID(int=1)
+        schema = {"features": ["volume", "age"], "target": "strength",
+                  "units": ["m3", "days", "MPa"], "group_indices": [0]}
+        selector = {"dataset": "dataset-" + version.hex, "reference_baseline": "reference-" + "c" * 40,
+                    "metric": "mae", "k": None}
+        plan = {"development_dataset": {"version_id": str(version), "manifest_sha256": "b" * 64},
+                "python_reference_baseline": {"artifact_sha256": "c" * 64, "artifact_id": str(UUID(int=2)),
+                                              "media_type": "application/json", "object_version": "test-version"},
+                "verified_input_schema": schema}
+        selected = _approved_selected_scalar(plan, selector)
+        self.assertTrue(selected)
+        contract = _guest_contract(None, None, verified_input_schema=schema, selected_scalar=selected)
+        scalar_contract = _guest_contract(object(), None)
+        for phrase in ("exactly two arrays", "training row has sample_id", "it has no target",
+                       "finite numbers only", "development-row order"):
+            self.assertIn(phrase, contract)
+            self.assertIn(phrase, scalar_contract)
+        self.assertIn('"features":["volume","age"]', contract)
+        self.assertIn('"target":"strength"', contract)
+        self.assertIn('"units":["m3","days","MPa"]', contract)
+        self.assertNotIn("test-version", contract)
+        for strayed_plan, strayed_selector in (
+            (plan, selector | {"dataset": "dataset-" + UUID(int=9).hex}),
+            (plan, selector | {"reference_baseline": "reference-" + "d" * 40}),
+            (plan | {"verified_input_schema": None}, selector),
+        ):
+            with self.assertRaises(ValueError):
+                _approved_selected_scalar(strayed_plan, strayed_selector)
+
+    def test_compact_approved_plan_validates_dependency_choice_before_expansion(self):
+        from research.orchestration.objective_research import ApprovedSelectedScalarWorkspacePlan
+
+        dependency = {"id": "external-lib", "category": "dependency", "expectation": "Extra library"}
+        base = {"title": "Candidate plan", "interpretation": "Implement the objective.",
+                "questions": ["What works?"], "success_criteria": ["Valid predictions."],
+                "specialists": [{"role": "Builder", "question": "Implement the candidate.", "profile": "reasoning"}],
+                "uses_approved_package": True,
+                "design": {"source_path": "main.py", "function": "Predict", "algorithm": "Fit",
+                           "deliverable": "Source"},
+                "extra_requirements": [], "no_dependency_reason": "The approved standard library suffices."}
+        self.assertTrue(ApprovedSelectedScalarWorkspacePlan.model_validate(base).uses_approved_package)
+        ApprovedSelectedScalarWorkspacePlan.model_validate(
+            base | {"extra_requirements": [dependency], "no_dependency_reason": None})
+        for bad in (base | {"extra_requirements": [dependency]}, base | {"no_dependency_reason": None}):
+            with self.assertRaisesRegex(ValueError, "List genuine extra dependencies"):
+                ApprovedSelectedScalarWorkspacePlan.model_validate(bad)
+        unsupported = ApprovedSelectedScalarWorkspacePlan.model_validate(
+            base | {"uses_approved_package": False, "design": None,
+                    "extra_requirements": [dependency], "no_dependency_reason": None})
+        self.assertFalse(unsupported.uses_approved_package)
+
     def assess(self, source, **overrides):
         manifest = ExperimentalWorkspace.model_validate(workspace(source)).manifest()
         return assess_objective_workspace(**({
@@ -189,8 +255,27 @@ class ObjectiveCompletenessTest(TestCase):
                       if row["category"] in {"function", "algorithm", "deliverable"}]
 
         def study(extra=(), source="def convert(records): return records", *, fits=True, truncates=False,
-                  scalar_metric=None, invalid_scalar=False, objective="Design an auditable conversion"):
+                  scalar_metric=None, invalid_scalar=False, metered=False, mixed_routes=False,
+                  disable_aggregate_token_cap=False, max_calls=None, omit_empty_prerequisites=False,
+                  planner_error=None, objective="Design an auditable conversion", custom_scalar=False):
+            runtime.config = SimpleNamespace(routes=(
+                SimpleNamespace(charge_class="metered" if metered else "verified_zero",
+                                route_id="route", model="example/model", feature="plan"),
+                *((SimpleNamespace(charge_class="metered", route_id="unused", model="example/other",
+                                   feature="plan"),) if mixed_routes else ())))
             approved = selector | {"metric": scalar_metric} if scalar_metric else selector
+            custom_plan = {}
+            if custom_scalar:
+                version, artifact = uuid4(), uuid4()
+                approved = approved | {"dataset": "dataset-" + version.hex,
+                                       "reference_baseline": "reference-" + "d" * 40}
+                custom_plan = {
+                    "development_dataset": {"version_id": str(version), "manifest_sha256": "e" * 64},
+                    "python_reference_baseline": {"artifact_id": str(artifact), "artifact_sha256": "d" * 64,
+                                                  "media_type": "application/json", "object_version": "test-version"},
+                    "verified_input_schema": {"features": ["length", "width"], "target": "area",
+                                              "units": ["m", "m", "m2"], "group_indices": [0]},
+                }
             grants = approved_python_resource_requirements(approved)
             reference = ({
                 "format": "supervised-scalar-development-v1",
@@ -204,22 +289,50 @@ class ObjectiveCompletenessTest(TestCase):
                 reference["metric"] = "mae"
                 reference["method"] = "constant-training-median-v1"
             observed = []
+            budget = ObjectiveModelBudget(
+                max_iterations=0, max_tokens=24000, max_calls=max_calls,
+                disable_aggregate_token_cap=True if disable_aggregate_token_cap else None,
+            )
 
             def call(_route, key, request):
+                share = 4 if request.kind == "plan" else 3
+                expected = (8192 if request.kind != "plan" and disable_aggregate_token_cap and metered
+                            and scalar_metric is not None else budget.max_tokens // share)
+                self.assertEqual(request.max_output_tokens, expected)
                 payload = json.loads(request.structured_input)
                 observed.append(payload)
                 if request.kind == "plan":
-                    self.assertEqual(request.output_allowance, 1800)
+                    self.assertEqual(request.output_allowance, request.max_output_tokens)
+                    if custom_scalar:
+                        from research.orchestration.objective_research import ApprovedSelectedScalarWorkspacePlan
+                        self.assertIs(request.structured_contract, ApprovedSelectedScalarWorkspacePlan)
+                        self.assertIn("max_characters_per_field", payload)
                     schema = request.structured_contract.model_json_schema()
                     self.assertLess(len(json.dumps(schema)), len(json.dumps(ObjectivePythonDraftProposal.model_json_schema())))
                     self.assertNotIn("python_evaluation_proposal", schema["properties"])
                     if truncates and key == "plan":
                         raise RejectedModelResponse("output_truncated")
+                    if planner_error is not None:
+                        if planner_error == "value-free":
+                            from pydantic import ValidationError
+
+                            try:
+                                request.structured_contract.model_validate({
+                                    "questions": ["sensitive-provider-value"], "specialists": None,
+                                    "private-output-key": "another-sensitive-value",
+                                })
+                            except ValidationError as exc:
+                                raise RejectedModelResponse("invalid_structure") from exc
+                        raise planner_error
                     raw = {"title": "Record conversion", "interpretation": "Convert entries",
                            "questions": ["What should the program convert?"], "success_criteria": ["Convert"],
                            "specialists": [{"role": "Builder", "question": "Design conversion", "profile": "reasoning"}],
-                           "uses_approved_package": fits, "workspace_requirements": [*structural, *extra],
+                           "uses_approved_package": fits, "extra_requirements": list(extra),
+                           "design": {"source_path": "main.py", "symbol": "convert",
+                                      **{r["category"]: r["expectation"] for r in structural}} if fits else None,
                            "no_dependency_reason": REQUIREMENTS["no_dependency_reason"]}
+                    if omit_empty_prerequisites:
+                        raw.pop("extra_requirements")
                 else:
                     raw = {"approaches": [{"title": "Candidate", "hypothesis": "A transform",
                                            "proposed_test": "Compare outputs", "claims": [],
@@ -230,26 +343,58 @@ class ObjectiveCompletenessTest(TestCase):
                 plan_id=uuid4(), plan={"objective": objective,
                                      "generate_workspace": True, "require_objective_completeness": True,
                                      "python_evaluation_draft": True, "approved_python_package_selector": approved,
-                                     **({"python_scalar_reference": reference} if scalar_metric else {})},
+                                     **({"python_scalar_reference": reference, "verified_input_schema": {
+                                         "features": ["length", "width"], "target": "area",
+                                         "units": ["m", "m", "m2"], "group_indices": [0],
+                                         "private": "never-forward-this",
+                                     }} if scalar_metric else {}), **custom_plan},
                 runtime=runtime, call=call, gather=lambda *_: [], alive=lambda: True,
-                budget=ObjectiveModelBudget(max_iterations=0),
+                budget=budget,
             )
+            if metered and scalar_metric and truncates:
+                self.assertEqual(len(observed), 1)
+                self.assertIn("shortest valid JSON", observed[0]["response_instruction"])
+                self.assertEqual(result["objective_completeness"]["workspaces"], [])
+                return None
             if not fits or any(row["id"] == "approved-dataset" for row in extra):
                 self.assertEqual(len(observed), 1)
                 self.assertEqual(result["objective_completeness"]["workspaces"], [])
                 return None
+            if planner_error is not None:
+                self.assertEqual(result["proposal_origin"], "approved_package_builder_fallback")
+                limit = result["model_limits"][0]
+                self.assertEqual((limit["stage"], limit["reason"]), ("planning", "invalid_structure"))
+                if planner_error == "value-free":
+                    self.assertLessEqual(len(limit["schema_diagnostics"]), 8)
+                    self.assertIn({"field": "<other>", "kind": "extra_forbidden", "count": 1},
+                                  limit["schema_diagnostics"])
+                    self.assertNotIn("private-output-key", str(limit))
+                    self.assertNotIn("sensitive", str(limit))
+                self.assertFalse(result["response_retries"])
             self.assertEqual(len(observed), 3 if truncates else 2)
             self.assertEqual(result["proposal"]["python_evaluation_proposal"],
                              approved | {"workload": "Approved development cohort"})
             self.assertEqual(observed[-1]["approved_python_package_selector"], approved)
             request = observed[-1]["workspace_request"]
+            self.assertIn(observed[0]["guest_contract"], request)
+            self.assertIn("sys.argv[2]", observed[0]["guest_contract"])
             self.assertIn("the independent evaluator owns scoring", request)
             if scalar_metric:
                 self.assertIn("strict UTF-8 JSON array of finite numbers only", request)
+                self.assertIn('"features":["length","width"]', request)
+                self.assertIn('"group_indices":[0]', request)
+                self.assertIn("Training rows: 8; development predictions required: 4", request)
+                self.assertIn(reference["method"], request)
+                self.assertNotIn("never-forward-this", request)
                 self.assertNotIn("training_sha256", observed[-1])
                 self.assertNotIn("python_scalar_reference", observed[-1])
                 self.assertIn("A development row has sample_id and features only", request)
                 self.assertIn("A training row has sample_id, features (ordered numeric list), and target", request)
+            elif custom_scalar:
+                self.assertIn("A development row has sample_id and features only", request)
+                self.assertIn('"features":["length","width"]', request)
+                self.assertIn('"units":["m","m","m2"]', request)
+                self.assertNotIn("test-version", request)
             else:
                 self.assertNotIn("A development row has sample_id and features only", request)
             self.assertEqual(observed[-1]["required_workspace_paths"], ["main.py"])
@@ -257,11 +402,30 @@ class ObjectiveCompletenessTest(TestCase):
                              [item.model_dump(include={"id", "category", "expectation"}) for item in grants])
             return result["objective_completeness"]["workspaces"][0]
 
+        self.assertEqual(study(custom_scalar=True, metered=True)["status"], "ready_for_admission_review")
         exact = study()
         self.assertEqual(exact["status"], "ready_for_admission_review")
         self.assertFalse(exact["independent_evaluation_measured"])
         self.assertFalse(exact["semantics_verified"])
         self.assertEqual(study(truncates=True)["status"], "ready_for_admission_review")
+        self.assertIsNone(study(scalar_metric="mae", metered=True, truncates=True))
+        self.assertEqual(study(scalar_metric="mae", mixed_routes=True, truncates=True)["status"],
+                         "ready_for_admission_review")
+        self.assertEqual(study(scalar_metric="mae", metered=True)["status"], "ready_for_admission_review")
+        self.assertEqual(study(scalar_metric="mae", metered=True, planner_error=RejectedModelResponse(
+            "invalid_structure"))["status"], "ready_for_admission_review")
+        self.assertEqual(study(scalar_metric="mae", metered=True, planner_error="value-free")["status"],
+                         "ready_for_admission_review")
+        from research.intelligence.gateway_errors import PolicyDeniedError, ProviderDispatchError
+        for error in (PolicyDeniedError("blocked"), ProviderDispatchError("uncertain")):
+            with self.assertRaises(type(error)):
+                study(scalar_metric="mae", metered=True, planner_error=error)
+        study(scalar_metric="mae", metered=True, omit_empty_prerequisites=True)
+        self.assertEqual(study(scalar_metric="mae", metered=True, disable_aggregate_token_cap=True,
+                               max_calls=None)["status"],
+                         "ready_for_admission_review")
+        self.assertIsNone(study(scalar_metric="mae", metered=True, disable_aggregate_token_cap=True,
+                                max_calls=None, truncates=True))
         self.assertEqual(study(scalar_metric="mae")["status"], "ready_for_admission_review")
         self.assertEqual(study(scalar_metric="rmse", objective="Forecast daily unit demand")["status"],
                          "ready_for_admission_review")

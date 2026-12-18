@@ -77,6 +77,16 @@ it("gives objective interpretation time for the planner without extending other 
   }
 });
 
+it("sends a metered approval with the exact cap shown in the preview dialog", async () => {
+  const calls = stubFetch({});
+  const client = new ApiClient("dev-token");
+  await client.interpretObjective(scope, {
+    objective: "Forecast demand.", constraints: [], requested_method: "auto",
+    draft_code: false, require_experiment: false,
+  }, "approval", true, 3500);
+  expect(JSON.parse(calls[0]?.body ?? "{}")).toMatchObject({ accept_metered_usage: true, approved_max_output_tokens: 3500 });
+});
+
 it("uses the scoped recoverable workspace lifecycle endpoint", async () => {
   const calls = stubFetch(null);
   const client = new ApiClient("dev-token");
@@ -104,6 +114,17 @@ it.each([
   vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ code }), { status })));
   await expect(new ApiClient("dev-token").changeWorkspaceLifecycle("workspace id", "remove"))
     .rejects.toMatchObject({ problem: { code, title, status } });
+});
+
+it("preserves the scoped reference-staging denial instead of reporting a bare HTTP error", async () => {
+  const problem = {
+    type: "about:blank", title: "Reference staging unavailable", status: 403,
+    detail: "Generated references may be saved only in the approved active project.",
+    code: "REFERENCE_STAGING_UNAVAILABLE", request_id: "unknown",
+  };
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(problem), { status: 403 })));
+  await expect(new ApiClient("dev-token").publishReferenceWorkspace(scope, "plan", "a".repeat(64), "exact"))
+    .rejects.toMatchObject({ problem });
 });
 
 describe("scoped research intake", () => {

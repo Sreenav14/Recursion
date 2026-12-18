@@ -1,0 +1,366 @@
+[
+  {
+    "id": 0,
+    "condition": "B",
+    "requested_characters": {
+      "src/research/api/objective_report.py": 13579,
+      "src/research/kernel/research_contracts.py": 32345,
+      "tests/unit/test_objective_report.py": 13757
+    },
+    "checks": {
+      "empty": 1,
+      "failed": 1,
+      "ordering": 1,
+      "baseline": 1,
+      "shape": 1,
+      "receipts": 1,
+      "ranking": 1,
+      "purity": 1
+    },
+    "judge": 2,
+    "reason": "Clear selection logic; uses only verified result identity and rejects incompatible evidence.",
+    "total": 10,
+    "usage": [
+      {
+        "input_tokens": 16200,
+        "cached_input_tokens": 14976,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 105,
+        "reasoning_output_tokens": 71
+      },
+      {
+        "input_tokens": 31330,
+        "cached_input_tokens": 16000,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 805,
+        "reasoning_output_tokens": 479
+      }
+    ],
+    "addition": "+def retained(iterations):\n+    if not iterations:\n+        return None\n+    latest = max(iterations, key=lambda row: row['iteration'])\n+    baseline_version = latest.get('baseline_version_sha256')\n+    if not _digest(baseline_version):\n+        return None\n+    scoring_shape = None\n+    best = None\n+    best_gain = 0\n+    for row in iterations:\n+        if row.get('status') != 'completed' or row.get('baseline_version_sha256') != baseline_version:\n+            continue\n+        result = _latest_result(row)\n+        if result['status'] not in {'improved', 'tied', 'regressed'}:\n+            continue\n+        comparison = result['comparison']\n+        shape = (comparison['metric'], comparison.get('k'), comparison['samples'], comparison['direction'], comparison['baseline'])\n+        if scoring_shape is None:\n+            scoring_shape = shape\n+        elif shape != scoring_shape:\n+            return None\n+        gain = comparison['absolute_improvement']\n+        if gain > best_gain or (gain > 0 and gain == best_gain and (best is not None) and (row['iteration'] < best['iteration'])):\n+            best_gain = gain\n+            best = {'iteration': row['iteration'], 'candidate_version_sha256': result['candidate_version_sha256'], 'comparison': dict(comparison), 'baseline_version_sha256': baseline_version, 'assessment': 'recorded_development_comparison'}\n+    return best"
+  },
+  {
+    "id": 1,
+    "condition": "C",
+    "requested_characters": {
+      "src/research/api/objective_report.py": 13579,
+      "src/research/kernel/research_contracts.py": 32345,
+      "tests/unit/test_objective_report.py": 13757
+    },
+    "checks": {
+      "empty": 1,
+      "failed": 1,
+      "ordering": 1,
+      "baseline": 1,
+      "shape": 1,
+      "receipts": 1,
+      "ranking": 1,
+      "purity": 1
+    },
+    "judge": 2,
+    "reason": "Maintainable and conservatively selects the earliest maximum positive verified gain.",
+    "total": 10,
+    "usage": [
+      {
+        "input_tokens": 16170,
+        "cached_input_tokens": 14976,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 146,
+        "reasoning_output_tokens": 112
+      },
+      {
+        "input_tokens": 31300,
+        "cached_input_tokens": 14976,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 510,
+        "reasoning_output_tokens": 187
+      }
+    ],
+    "addition": "+def retained(iterations):\n+    if not iterations:\n+        return None\n+    latest = max(iterations, key=lambda row: row['iteration'])\n+    baseline_version = latest.get('baseline_version_sha256')\n+    if not _digest(baseline_version):\n+        return None\n+    shape = None\n+    best = None\n+    for row in iterations:\n+        if row.get('status') != 'completed' or row.get('baseline_version_sha256') != baseline_version:\n+            continue\n+        result = _latest_result(row)\n+        if result['status'] not in {'improved', 'tied', 'regressed'}:\n+            continue\n+        comparison = result['comparison']\n+        row_shape = (comparison['metric'], comparison.get('k'), comparison['samples'], comparison['direction'], comparison['baseline'])\n+        if shape is None:\n+            shape = row_shape\n+        elif row_shape != shape:\n+            return None\n+        gain = comparison['absolute_improvement']\n+        if gain > 0 and (best is None or gain > best['comparison']['absolute_improvement'] or (gain == best['comparison']['absolute_improvement'] and row['iteration'] < best['iteration'])):\n+            best = {'iteration': row['iteration'], 'candidate_version_sha256': result['candidate_version_sha256'], 'comparison': dict(comparison), 'baseline_version_sha256': baseline_version, 'assessment': 'recorded_development_comparison'}\n+    return best"
+  },
+  {
+    "id": 2,
+    "condition": "C",
+    "requested_characters": {
+      "src/research/api/objective_report.py": 13579,
+      "tests/unit/test_objective_report.py": 13757,
+      "src/research/kernel/research_contracts.py": 32345
+    },
+    "checks": {
+      "empty": 1,
+      "failed": 1,
+      "ordering": 1,
+      "baseline": 1,
+      "shape": 1,
+      "receipts": 1,
+      "ranking": 1,
+      "purity": 1
+    },
+    "judge": 2,
+    "reason": "Equivalent sound solution; copies verified comparison and uses verified candidate identity.",
+    "total": 10,
+    "usage": [
+      {
+        "input_tokens": 16170,
+        "cached_input_tokens": 14976,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 75,
+        "reasoning_output_tokens": 39
+      },
+      {
+        "input_tokens": 31300,
+        "cached_input_tokens": 14976,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 569,
+        "reasoning_output_tokens": 247
+      }
+    ],
+    "addition": "+def retained(iterations):\n+    if not iterations:\n+        return None\n+    latest = max(iterations, key=lambda row: row['iteration'])\n+    baseline_version = latest.get('baseline_version_sha256')\n+    if not _digest(baseline_version):\n+        return None\n+    shape = None\n+    best = None\n+    for row in iterations:\n+        if row.get('status') != 'completed' or row.get('baseline_version_sha256') != baseline_version:\n+            continue\n+        result = _latest_result(row)\n+        if result['status'] not in {'improved', 'tied', 'regressed'}:\n+            continue\n+        comparison = result['comparison']\n+        current_shape = (comparison['metric'], comparison.get('k'), comparison['samples'], comparison['direction'], comparison['baseline'])\n+        if shape is None:\n+            shape = current_shape\n+        elif current_shape != shape:\n+            return None\n+        gain = comparison['absolute_improvement']\n+        if gain > 0 and (best is None or gain > best['comparison']['absolute_improvement'] or (gain == best['comparison']['absolute_improvement'] and row['iteration'] < best['iteration'])):\n+            best = {'iteration': row['iteration'], 'candidate_version_sha256': result['candidate_version_sha256'], 'comparison': comparison.copy(), 'baseline_version_sha256': baseline_version, 'assessment': 'recorded_development_comparison'}\n+    return best"
+  },
+  {
+    "id": 3,
+    "condition": "B",
+    "requested_characters": {
+      "AGENTS.md": 339,
+      "src/research/api/objective_report.py": 13579,
+      "src/research/kernel/research_contracts.py": 32345,
+      "tests/unit/test_objective_report.py": 13757
+    },
+    "checks": {
+      "empty": 1,
+      "failed": 1,
+      "ordering": 1,
+      "baseline": 1,
+      "shape": 1,
+      "receipts": 1,
+      "ranking": 1,
+      "purity": 1
+    },
+    "judge": 1,
+    "reason": "Clear logic, but reports the row candidate rather than the identity supplied by the verified result.",
+    "total": 9,
+    "usage": [
+      {
+        "input_tokens": 16200,
+        "cached_input_tokens": 14976,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 137,
+        "reasoning_output_tokens": 99
+      },
+      {
+        "input_tokens": 31396,
+        "cached_input_tokens": 14976,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 522,
+        "reasoning_output_tokens": 174
+      }
+    ],
+    "addition": "+def retained(iterations):\n+    if not iterations:\n+        return None\n+    latest = max(iterations, key=lambda row: row['iteration'])\n+    baseline_version_sha256 = latest.get('baseline_version_sha256')\n+    if not _digest(baseline_version_sha256):\n+        return None\n+    shape = None\n+    best = None\n+    best_gain = 0\n+    for row in iterations:\n+        if row.get('status') != 'completed':\n+            continue\n+        if row.get('baseline_version_sha256') != baseline_version_sha256:\n+            continue\n+        if not _digest(row.get('candidate_version_sha256')):\n+            continue\n+        result = _latest_result(row)\n+        if result['status'] not in {'improved', 'tied', 'regressed'}:\n+            continue\n+        comparison = result['comparison']\n+        row_shape = (comparison['metric'], comparison.get('k'), comparison['samples'], comparison['direction'], comparison['baseline'])\n+        if shape is None:\n+            shape = row_shape\n+        elif row_shape != shape:\n+            return None\n+        gain = comparison['absolute_improvement']\n+        if gain > best_gain or (gain == best_gain and gain > 0 and (best is not None) and (row['iteration'] < best['iteration'])):\n+            best_gain = gain\n+            best = {'iteration': row['iteration'], 'candidate_version_sha256': row['candidate_version_sha256'], 'comparison': dict(comparison), 'baseline_version_sha256': baseline_version_sha256, 'assessment': 'recorded_development_comparison'}\n+    return best"
+  },
+  {
+    "id": 4,
+    "condition": "A",
+    "requested_characters": {
+      "docs/architecture/Research_V1_Implementation_Plan.md": 6000,
+      "docs/architecture/Research_V1_Feature_and_Codebase_Specification.md": 6000,
+      "docs/database/Research_V1_Complete_Data_Architecture.md": 6000,
+      "src/research/api/objective_report.py": 13579,
+      "src/research/kernel/research_contracts.py": 32345,
+      "tests/unit/test_objective_report.py": 13757
+    },
+    "checks": {
+      "empty": 1,
+      "failed": 1,
+      "ordering": 1,
+      "baseline": 1,
+      "shape": 1,
+      "receipts": 1,
+      "ranking": 1,
+      "purity": 1
+    },
+    "judge": 1,
+    "reason": "Readable and positive-only, but trusts the row candidate despite separate result receipts.",
+    "total": 9,
+    "usage": [
+      {
+        "input_tokens": 16461,
+        "cached_input_tokens": 14976,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 149,
+        "reasoning_output_tokens": 72
+      },
+      {
+        "input_tokens": 37072,
+        "cached_input_tokens": 11904,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 649,
+        "reasoning_output_tokens": 305
+      }
+    ],
+    "addition": "+def retained(iterations):\n+    if not iterations:\n+        return None\n+    latest = max(iterations, key=lambda row: row['iteration'])\n+    baseline_version = latest.get('baseline_version_sha256')\n+    if not _digest(baseline_version):\n+        return None\n+    shape = None\n+    strongest = None\n+    for row in iterations:\n+        if row.get('status') != 'completed':\n+            continue\n+        if row.get('baseline_version_sha256') != baseline_version:\n+            continue\n+        if not _digest(row.get('candidate_version_sha256')):\n+            continue\n+        result = _latest_result(row)\n+        if result['status'] not in {'improved', 'tied', 'regressed'}:\n+            continue\n+        comparison = result['comparison']\n+        row_shape = (comparison['metric'], comparison.get('k'), comparison['samples'], comparison['direction'], comparison['baseline'])\n+        if shape is None:\n+            shape = row_shape\n+        elif row_shape != shape:\n+            return None\n+        gain = comparison['absolute_improvement']\n+        if gain > 0 and (strongest is None or gain > strongest['comparison']['absolute_improvement'] or (gain == strongest['comparison']['absolute_improvement'] and row['iteration'] < strongest['iteration'])):\n+            strongest = {'iteration': row['iteration'], 'candidate_version_sha256': row['candidate_version_sha256'], 'comparison': dict(comparison), 'baseline_version_sha256': baseline_version, 'assessment': 'recorded_development_comparison'}\n+    return strongest"
+  },
+  {
+    "id": 5,
+    "condition": "B",
+    "requested_characters": {
+      "src/research/api/objective_report.py": 13579,
+      "src/research/kernel/research_contracts.py": 32345,
+      "tests/unit/test_objective_report.py": 13757
+    },
+    "checks": {
+      "empty": 1,
+      "failed": 1,
+      "ordering": 1,
+      "baseline": 1,
+      "shape": 1,
+      "receipts": 1,
+      "ranking": 1,
+      "purity": 1
+    },
+    "judge": 1,
+    "reason": "Clear selection logic, but outputs an unverified row candidate instead of the verified result candidate.",
+    "total": 9,
+    "usage": [
+      {
+        "input_tokens": 16197,
+        "cached_input_tokens": 11904,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 128,
+        "reasoning_output_tokens": 94
+      },
+      {
+        "input_tokens": 31327,
+        "cached_input_tokens": 16000,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 631,
+        "reasoning_output_tokens": 308
+      }
+    ],
+    "addition": "+def retained(iterations):\n+    if not iterations:\n+        return None\n+    latest = max(iterations, key=lambda row: row['iteration'])\n+    baseline_version = latest.get('baseline_version_sha256')\n+    if not _digest(baseline_version):\n+        return None\n+    shape = None\n+    best = None\n+    for row in iterations:\n+        if row.get('status') != 'completed' or row.get('baseline_version_sha256') != baseline_version:\n+            continue\n+        result = _latest_result(row)\n+        if result['status'] not in {'improved', 'tied', 'regressed'}:\n+            continue\n+        comparison = result['comparison']\n+        current_shape = (comparison['metric'], comparison.get('k'), comparison['samples'], comparison['direction'], comparison['baseline'])\n+        if shape is None:\n+            shape = current_shape\n+        elif current_shape != shape:\n+            return None\n+        gain = comparison['absolute_improvement']\n+        if gain > 0 and (best is None or gain > best['comparison']['absolute_improvement'] or (gain == best['comparison']['absolute_improvement'] and row['iteration'] < best['iteration'])):\n+            best = {'iteration': row['iteration'], 'candidate_version_sha256': row['candidate_version_sha256'], 'comparison': dict(comparison), 'baseline_version_sha256': baseline_version, 'assessment': 'recorded_development_comparison'}\n+    return best"
+  },
+  {
+    "id": 6,
+    "condition": "C",
+    "requested_characters": {
+      "src/research/api/objective_report.py": 13579,
+      "src/research/kernel/research_contracts.py": 32345,
+      "tests/unit/test_objective_report.py": 13757
+    },
+    "checks": {
+      "empty": 1,
+      "failed": 1,
+      "ordering": 1,
+      "baseline": 1,
+      "shape": 1,
+      "receipts": 1,
+      "ranking": 1,
+      "purity": 1
+    },
+    "judge": 2,
+    "reason": "Maintainable and conservatively selects the earliest maximum positive verified gain.",
+    "total": 10,
+    "usage": [
+      {
+        "input_tokens": 16164,
+        "cached_input_tokens": 14976,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 84,
+        "reasoning_output_tokens": 50
+      },
+      {
+        "input_tokens": 31294,
+        "cached_input_tokens": 14976,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 576,
+        "reasoning_output_tokens": 253
+      }
+    ],
+    "addition": "+def retained(iterations):\n+    if not iterations:\n+        return None\n+    latest = max(iterations, key=lambda row: row['iteration'])\n+    baseline_version = latest.get('baseline_version_sha256')\n+    if not _digest(baseline_version):\n+        return None\n+    shape = None\n+    best = None\n+    for row in iterations:\n+        if row.get('status') != 'completed' or row.get('baseline_version_sha256') != baseline_version:\n+            continue\n+        result = _latest_result(row)\n+        if result['status'] not in {'improved', 'tied', 'regressed'}:\n+            continue\n+        comparison = result['comparison']\n+        row_shape = (comparison['metric'], comparison.get('k'), comparison['samples'], comparison['direction'], comparison['baseline'])\n+        if shape is None:\n+            shape = row_shape\n+        elif row_shape != shape:\n+            return None\n+        gain = comparison['absolute_improvement']\n+        if gain > 0 and (best is None or gain > best['comparison']['absolute_improvement'] or (gain == best['comparison']['absolute_improvement'] and row['iteration'] < best['iteration'])):\n+            best = {'iteration': row['iteration'], 'candidate_version_sha256': result['candidate_version_sha256'], 'comparison': dict(comparison), 'baseline_version_sha256': baseline_version, 'assessment': 'recorded_development_comparison'}\n+    return best"
+  },
+  {
+    "id": 7,
+    "condition": "A",
+    "requested_characters": {
+      "src/research/api/objective_report.py": 13579,
+      "tests/unit/test_objective_report.py": 13757,
+      "docs/architecture/Research_V1_Implementation_Plan.md": 6000,
+      "docs/architecture/Research_V1_Feature_and_Codebase_Specification.md": 6000,
+      "docs/database/Research_V1_Complete_Data_Architecture.md": 6000
+    },
+    "checks": {
+      "empty": 1,
+      "failed": 1,
+      "ordering": 1,
+      "baseline": 1,
+      "shape": 1,
+      "receipts": 1,
+      "ranking": 1,
+      "purity": 1
+    },
+    "judge": 1,
+    "reason": "Readable, but redundant digest checking does not justify reporting the row candidate over the verified result identity.",
+    "total": 9,
+    "usage": [
+      {
+        "input_tokens": 16461,
+        "cached_input_tokens": 14976,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 145,
+        "reasoning_output_tokens": 78
+      },
+      {
+        "input_tokens": 28930,
+        "cached_input_tokens": 11904,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 579,
+        "reasoning_output_tokens": 240
+      }
+    ],
+    "addition": "+def retained(iterations):\n+    if not iterations:\n+        return None\n+    latest = max(iterations, key=lambda row: row['iteration'])\n+    baseline_version = latest.get('baseline_version_sha256')\n+    if not _digest(baseline_version):\n+        return None\n+    shape = None\n+    best = None\n+    for row in iterations:\n+        if row.get('status') != 'completed' or row.get('baseline_version_sha256') != baseline_version:\n+            continue\n+        if not _digest(row.get('candidate_version_sha256')):\n+            continue\n+        result = _latest_result(row)\n+        if result['status'] not in {'improved', 'tied', 'regressed'}:\n+            continue\n+        comparison = result['comparison']\n+        current_shape = (comparison['metric'], comparison.get('k'), comparison['samples'], comparison['direction'], comparison['baseline'])\n+        if shape is None:\n+            shape = current_shape\n+        elif current_shape != shape:\n+            return None\n+        gain = comparison['absolute_improvement']\n+        if gain > 0 and (best is None or gain > best['comparison']['absolute_improvement'] or (gain == best['comparison']['absolute_improvement'] and row['iteration'] < best['iteration'])):\n+            best = {'iteration': row['iteration'], 'candidate_version_sha256': row['candidate_version_sha256'], 'comparison': comparison.copy(), 'baseline_version_sha256': baseline_version, 'assessment': 'recorded_development_comparison'}\n+    return best"
+  },
+  {
+    "id": 8,
+    "condition": "A",
+    "requested_characters": {
+      "AGENTS.md": 1002,
+      "docs/architecture/Research_V1_Implementation_Plan.md": 6000,
+      "docs/architecture/Research_V1_Feature_and_Codebase_Specification.md": 6000,
+      "docs/database/Research_V1_Complete_Data_Architecture.md": 6000,
+      "planning.md": 6000,
+      "research.md": 6000,
+      "progress.md": 6000,
+      "src/research/api/objective_report.py": 13579,
+      "src/research/kernel/research_contracts.py": 32345,
+      "tests/unit/test_objective_report.py": 13757
+    },
+    "checks": {
+      "empty": 1,
+      "failed": 1,
+      "ordering": 1,
+      "baseline": 1,
+      "shape": 1,
+      "receipts": 1,
+      "ranking": 1,
+      "purity": 1
+    },
+    "judge": 1,
+    "reason": "Reasonably clear and conservative on gains, but reports the row candidate rather than the receipt-verified result identity.",
+    "total": 9,
+    "usage": [
+      {
+        "input_tokens": 16464,
+        "cached_input_tokens": 0,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 144,
+        "reasoning_output_tokens": 54
+      },
+      {
+        "input_tokens": 40853,
+        "cached_input_tokens": 16128,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 548,
+        "reasoning_output_tokens": 208
+      }
+    ],
+    "addition": "+def retained(iterations):\n+    if not iterations:\n+        return None\n+    latest = max(iterations, key=lambda row: row['iteration'])\n+    baseline_version = latest.get('baseline_version_sha256')\n+    if not _digest(baseline_version):\n+        return None\n+    shape = None\n+    best = None\n+    for row in iterations:\n+        if row.get('baseline_version_sha256') != baseline_version or row.get('status') != 'completed':\n+            continue\n+        if not _digest(row.get('candidate_version_sha256')):\n+            continue\n+        result = _latest_result(row)\n+        if result['status'] not in {'improved', 'tied', 'regressed'}:\n+            continue\n+        comparison = result['comparison']\n+        row_shape = (comparison['metric'], comparison.get('k'), comparison['samples'], comparison['direction'], comparison['baseline'])\n+        if shape is None:\n+            shape = row_shape\n+        elif row_shape != shape:\n+            return None\n+        gain = comparison['absolute_improvement']\n+        if gain <= 0:\n+            continue\n+        if best is None or gain > best[0] or (gain == best[0] and row['iteration'] < best[1]['iteration']):\n+            best = (gain, {'iteration': row['iteration'], 'candidate_version_sha256': row['candidate_version_sha256'], 'comparison': dict(comparison), 'baseline_version_sha256': baseline_version, 'assessment': 'recorded_development_comparison'})\n+    return None if best is None else best[1]"
+  }
+]

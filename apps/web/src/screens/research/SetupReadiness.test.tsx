@@ -31,3 +31,15 @@ it("keeps ready prerequisites distinct from a decision and hides stale or absent
   expect(pendingSetupChecks(pending)).toEqual([]);
   expect(pendingSetupChecks(null)).toEqual([]);
 });
+
+it("separates an operational runtime block from an unapproved baseline proposal", () => {
+  const review = { ...pending, automatic_setup_blocker: "approved_runtime_required",
+    evaluation_package_status: "unavailable" } as const;
+  render(<SetupReadiness review={review} hasProposedBaseline checks={[
+    { key: "runtime", state: "blocked", detail: "The project needs an approved Python runtime." },
+    { key: "baseline", state: "blocked", detail: "An approved baseline is required." },
+  ]} />);
+  expect(screen.getByText(/Ask the operator to check/)).toBeVisible();
+  expect(screen.getByText(/independent evaluator must verify and approve/)).toBeVisible();
+  expect(screen.getByText(/does not establish that the objective is unsupported/)).toBeVisible();
+});

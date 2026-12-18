@@ -132,28 +132,33 @@ class PostgresReportCatalog:
                 ON CONFLICT (issuer, subject) DO NOTHING
             """, (who.issuer, who.subject, who.display_name))
 
-    def check_ready(self):
+    def check_ready(self, *, include_research=False):
         with self._connect() as connection, connection.transaction(), connection.cursor() as cursor:
-            cursor.execute("SET LOCAL ROLE ar_control")
-            cursor.execute("SELECT next_eligible_at, wait_reason, active_round_input_sha256, control_version "
-                           "FROM ar.draft_research LIMIT 0")
-            cursor.execute("SELECT digest_version FROM ar.research_call_results LIMIT 0")
-            cursor.execute("SELECT claim_token FROM ar.development_reviews LIMIT 0")
-            cursor.execute("SELECT fencing_token FROM ar.outbox_events LIMIT 0")
-            cursor.execute("SELECT status FROM ar.validation_claims LIMIT 0")
-            cursor.execute("SELECT result_key FROM ar.provider_quota_operations LIMIT 0")
-            cursor.execute("SELECT used_tokens FROM ar.embedding_account_receipts LIMIT 0")
-            cursor.execute("SELECT retry_parent FROM ar.embedding_operations LIMIT 0")
-            cursor.execute("SELECT dimension FROM ar.embedding_quota_windows LIMIT 0")
-            cursor.execute("SELECT context_sha256 FROM ar.research_tool_audit LIMIT 0")
-            cursor.execute("SELECT supersedes_plan_id FROM ar.research_intakes LIMIT 0")
-            cursor.execute("SELECT analysis_sha256, specialist_job_id, adaptive_job_id FROM ar.research_runs LIMIT 0")
-            cursor.execute("SELECT * FROM ar.confirmation_runtime_builds(NULL::uuid, NULL::uuid, NULL::uuid) LIMIT 0")
-            cursor.execute("SELECT capability FROM ar.worker_health LIMIT 0")
-            cursor.execute("SELECT state FROM ar.staged_assets LIMIT 0")
-            cursor.execute("SELECT ar.holdout_download_ready(NULL::uuid, NULL::uuid, NULL::uuid, NULL::uuid)")
-            cursor.execute("SELECT ar.supports_retrieval_constraints('{}'::jsonb)")
-            cursor.execute("SELECT * FROM ar.confirmation_report_evidence(NULL::uuid, NULL::uuid, NULL::uuid) LIMIT 0")
+            # These are fixed schema probes. Send them together to avoid a separate
+            # round trip for each statement. Any server error still fails readiness.
+            cursor.execute("""
+                SET LOCAL ROLE ar_control;
+                SELECT next_eligible_at, wait_reason, active_round_input_sha256, control_version FROM ar.draft_research LIMIT 0;
+                SELECT digest_version FROM ar.research_call_results LIMIT 0;
+                SELECT claim_token FROM ar.development_reviews LIMIT 0;
+                SELECT fencing_token FROM ar.outbox_events LIMIT 0;
+                SELECT status FROM ar.validation_claims LIMIT 0;
+                SELECT result_key FROM ar.provider_quota_operations LIMIT 0;
+                SELECT used_tokens FROM ar.embedding_account_receipts LIMIT 0;
+                SELECT retry_parent FROM ar.embedding_operations LIMIT 0;
+                SELECT dimension FROM ar.embedding_quota_windows LIMIT 0;
+                SELECT context_sha256 FROM ar.research_tool_audit LIMIT 0;
+                SELECT supersedes_plan_id FROM ar.research_intakes LIMIT 0;
+                SELECT analysis_sha256, specialist_job_id, adaptive_job_id FROM ar.research_runs LIMIT 0;
+                SELECT * FROM ar.confirmation_runtime_builds(NULL::uuid, NULL::uuid, NULL::uuid) LIMIT 0;
+                SELECT capability FROM ar.worker_health LIMIT 0;
+                SELECT state FROM ar.staged_assets LIMIT 0;
+                SELECT ar.holdout_download_ready(NULL::uuid, NULL::uuid, NULL::uuid, NULL::uuid);
+                SELECT ar.supports_retrieval_constraints('{}'::jsonb);
+                SELECT * FROM ar.confirmation_report_evidence(NULL::uuid, NULL::uuid, NULL::uuid) LIMIT 0;
+            """)
+            if include_research:
+                self.research_runs.check_schema_ready(cursor)
 
     def worker_capabilities(self, scope, who):
         with self._authorized(scope.workspace_id, who) as authorized:
