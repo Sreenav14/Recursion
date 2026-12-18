@@ -118,7 +118,7 @@ def _html_passages(text, objective, passage_goals):
     width = 2200 // len(goals)
     starts = [*range(0, len(text) - width, max(1, width // 4)), len(text) - width]
     def tokens(value):
-        return [word for word in re.findall(r"[a-z0-9]{3,}", value.casefold()) if word not in common]
+        return [word for word in re.findall(r"[^\W_]{3,}", value.casefold()) if word not in common]
     common = {"and", "the", "for", "with", "from", "that", "this", "are", "can", "how",
               "use", "page", "source", "evidence", "documentation", "research"}
     windows = []
@@ -133,7 +133,7 @@ def _html_passages(text, objective, passage_goals):
         goal_pairs = set(zip(goal_tokens, goal_tokens[1:]))
         if not terms:
             continue
-        offsets = [match.start() for match in re.finditer(r"[a-z0-9]{3,}", text, re.IGNORECASE)
+        offsets = [match.start() for match in re.finditer(r"[^\W_]{3,}", text)
                    if match.group().casefold() in terms]
         best, rank = None, (0, 0, 0)
         for start, vocabulary, pairs in windows:

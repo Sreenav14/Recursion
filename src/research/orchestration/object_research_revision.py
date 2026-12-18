@@ -390,9 +390,23 @@ def checkpointed_object_research_revision(
     graph = builder.compile(checkpointer=checkpointer)
     config = {"configurable": {"thread_id": operation}}
     state = graph.get_state(config)
-    if state.metadata and state.values.get("input_sha256") != input_sha:
-        raise ValueError("Object revision checkpoint inputs changed")
-    completed = invoke_or_resume(graph, config, {"input_sha256": input_sha})
+    if state.metadata and state.metadata.get("source") == "input":
+        # A crash after the first sync checkpoint can leave START writes
+        # pending. LangGraph may report no visible next node in that state,
+        # even though the proposal has never run. Validate the actual stored
+        # input, not only values folded from the pending START writes.
+        saved = checkpointer.get_tuple(state.config)
+        raw_input = saved.checkpoint.get("channel_values", {}).get(START) if saved else None
+        if (state.metadata.get("step") != -1 or raw_input != {"input_sha256": input_sha}
+                or state.values not in ({}, {"input_sha256": input_sha})):
+            raise ValueError("Object revision checkpoint inputs changed")
+        # Resume the current thread, not a historical checkpoint ID.
+        # The proposal node still rechecks the input pin and active lease.
+        completed = graph.invoke(None, {**config, "max_concurrency": 3}, durability="sync")
+    else:
+        if state.metadata and state.values.get("input_sha256") != input_sha:
+            raise ValueError("Object revision checkpoint inputs changed")
+        completed = invoke_or_resume(graph, config, {"input_sha256": input_sha})
     require_active()
     if completed.get("input_sha256") != input_sha:
         raise ValueError("Object revision checkpoint inputs changed")

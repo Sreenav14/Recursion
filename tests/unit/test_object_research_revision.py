@@ -153,6 +153,31 @@ class ObjectResearchRevisionTests(TestCase):
         self.call.assert_called_once()
         self.validate.assert_not_called()
 
+    def test_resume_before_start_merge_requires_the_exact_persisted_input_pin(self):
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        class CrashAfterInputCheckpoint(InMemorySaver):
+            crash = True
+
+            def put(self, config, checkpoint, metadata, new_versions):
+                saved = super().put(config, checkpoint, metadata, new_versions)
+                if self.crash and metadata.get("source") == "input":
+                    self.crash = False
+                    raise RuntimeError("synthetic worker loss after synced input checkpoint")
+                return saved
+
+        self.store = CrashAfterInputCheckpoint()
+        with self.assertRaisesRegex(RuntimeError, "after synced input checkpoint"):
+            self.propose()
+        self.call.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "checkpoint inputs changed"):
+            self.propose(environment_sha256="f" * 64)
+        self.call.assert_not_called()
+        recovered = self.propose()
+        self.assertIsNotNone(recovered)
+        self.assertEqual(self.propose(), recovered)
+        self.call.assert_called_once()
+
     def test_lease_loss_after_gateway_reuses_same_operation_on_resume(self):
         active = [True]
         saved_responses = {}

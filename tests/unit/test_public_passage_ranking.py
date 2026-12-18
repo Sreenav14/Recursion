@@ -48,3 +48,15 @@ class PublicPassageRankingTests(TestCase):
         self.assertNotIn(weak, " ".join(source["excerpt"] for source in sources))
         for url in urls:
             self.assertLessEqual(sum(len(source["excerpt"]) for source in sources if source["url"] == url), 2200)
+
+    def test_explicit_distinct_topics_work_for_unicode_source_text(self):
+        filler = " neutral prose " * 100
+        first = "Η θερμική αγωγιμότητα μειώθηκε."
+        second = "Η κατανομή σωματιδίων παρέμεινε σταθερή."
+        source = f"{filler}{first}{filler * 2}{second}{filler}"
+        passages = _html_passages(source, "Review evidence", ("θερμική αγωγιμότητα", "κατανομή σωματιδίων"))
+        self.assertEqual(len(passages), 2)
+        self.assertIn(first, passages[0])
+        self.assertIn(second, passages[1])
+        self.assertLessEqual(sum(map(len, passages)), 2200)
+        self.assertTrue(all(passage in " ".join(source.split()) for passage in passages))
