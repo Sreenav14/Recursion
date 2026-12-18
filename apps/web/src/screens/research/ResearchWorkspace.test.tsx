@@ -1585,6 +1585,28 @@ it.each(accessStatuses)("only preserves cached run evidence for a transient refr
   else expect(screen.queryByText("Cached research observation")).not.toBeInTheDocument();
 });
 
+it.each([401, 403])("removes cached research controls when scoped access is denied (%s)", async status => {
+  const { scope, plan, run, cache } = cachedWorkspaceCase(status);
+  const key = ["research-run", scope.workspaceId, scope.projectId, plan.id];
+  const active = { ...run, investigation: { ...run.investigation, evidence: { review_kind: "live_objective_study" } },
+    experiment: { ...run.experiment, status: "running" as const }, mode: "objective_review" as const };
+  const approvalCount = client.approveResearchPlan.mock.calls.length;
+  const executionCount = client.startResearchExecution.mock.calls.length;
+  const commandCount = client.commandResearchRun.mock.calls.length;
+  client.getResearchRun.mockResolvedValue(active);
+  window.history.replaceState(null, "", "/w/w/p/p/research/" + plan.id);
+  render(<QueryClientProvider client={cache}><ResearchWorkspace scope={scope} plan={plan} canApprove canControl /></QueryClientProvider>);
+  expect(await screen.findByRole("button", { name: "Download research report" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Cancel run" })).toBeVisible();
+  client.getResearchRun.mockRejectedValue(scopedReadFailure(status));
+  await act(async () => { await cache.invalidateQueries({ queryKey: key, exact: true }); });
+  expect(await screen.findByRole("heading", { name: "Research run unavailable" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Approve|Cancel|Download|Start experimentation/i })).not.toBeInTheDocument();
+  expect(client.approveResearchPlan.mock.calls).toHaveLength(approvalCount);
+  expect(client.startResearchExecution.mock.calls).toHaveLength(executionCount);
+  expect(client.commandResearchRun.mock.calls).toHaveLength(commandCount);
+});
+
 it.each(accessStatuses)("only preserves cached source bytes for a transient refresh failure (%s)", async status => {
   const { scope, plan, run, cache } = cachedWorkspaceCase(status);
   const key = ["research-source", scope.workspaceId, scope.projectId, plan.id, "source.py"];

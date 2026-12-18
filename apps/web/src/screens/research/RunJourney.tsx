@@ -26,6 +26,8 @@ function laneFailureDetail(error: ResearchLane["error"]): string | undefined {
   switch (error) {
     case "objective_project_evidence_unavailable":
       return "A project source this investigation relied on could no longer be verified. Check the project's sources before retrying."
+    case "objective_model_runtime_unavailable":
+      return "The research worker has no approved model runtime available. Check the worker setup before retrying.";
     case "objective_model_outcome_uncertain":
       return "The model call's outcome and usage could not be confirmed. Check its receipt before retrying.";
     case "objective_model_provider_configuration_rejected":

@@ -70,6 +70,40 @@ class PDFReferenceTests(TestCase):
         response.read.assert_called_once_with(MAX_PDF_BYTES + 1)
         extract.assert_called_once_with(body, Path("/approved/pdftotext"))
 
+    def test_successful_http_pdf_without_extractor_never_reads_or_retains_body(self):
+        url = "https://papers.example/reference.pdf"
+        connection = MagicMock()
+        response = connection.getresponse.return_value
+        response.status = 200
+        response.headers.get_content_type.return_value = "application/pdf"
+        response.getheader.return_value = "identity"
+        with (patch("research.knowledge.public_references._approved_connection",
+                    return_value=(urlsplit(url), connection)),
+              patch("research.knowledge.pdf_text.configured_pdf_extractor", return_value=None)):
+            sources, issues = collect_public_references(
+                [url], {"papers.example"}, read_limit=1, follow_links=False)
+        self.assertEqual(sources, [])
+        self.assertEqual(issues, [{"url": url, "reason": "reference_pdf_extractor_unavailable"}])
+        response.read.assert_not_called()
+
+    def test_corrupt_pdf_does_not_fall_back_to_html_or_claim_pdf_provenance(self):
+        url = "https://papers.example/reference.pdf"
+        connection = MagicMock()
+        response = connection.getresponse.return_value
+        response.status = 200
+        response.headers.get_content_type.return_value = "application/pdf"
+        response.getheader.return_value = "identity"
+        response.read.return_value = b"<html><p>Not the approved scientific PDF.</p></html>"
+        with (patch("research.knowledge.public_references._approved_connection",
+                    return_value=(urlsplit(url), connection)),
+              patch("research.knowledge.pdf_text.configured_pdf_extractor",
+                    return_value=Path("/approved/pdftotext"))):
+            sources, issues = collect_public_references(
+                [url], {"papers.example"}, read_limit=1, follow_links=False)
+        self.assertEqual(sources, [])
+        self.assertEqual(issues, [{"url": url, "reason": "reference_pdf_unreadable"}])
+        response.read.assert_called_once_with(MAX_PDF_BYTES + 1)
+
     def test_reject_unavailable_or_non_pdf_input(self):
         for value in (b"", b"not a PDF"):
             with self.assertRaises(ValueError):

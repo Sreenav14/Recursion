@@ -66,8 +66,19 @@ class ObjectModelFeedbackTests(TestCase):
             with self.subTest(stage=stage):
                 self._exercise_real_graph(failure_stage=stage)
 
-    def _exercise_real_graph(self, *, failure_stage=None):
+    def test_revoked_node_lease_and_exhausted_budget_do_not_allocate_model_call(self):
+        for boundary in ("cancelled_lease", "exhausted_budget"):
+            with self.subTest(boundary=boundary):
+                self._exercise_real_graph(safe_stop=boundary)
+
+    def test_higher_fence_recovery_checks_the_durable_ledger_before_gateway(self):
+        for replay in ("settled", "unknown", "mismatched_digest", "stale_fence"):
+            with self.subTest(replay=replay):
+                self._exercise_real_graph(replay=replay)
+
+    def _exercise_real_graph(self, *, failure_stage=None, safe_stop=None, replay=None):
         from psycopg.errors import QueryCanceled
+        from research.intelligence.gateway_errors import OperationMismatchError
         from research.intelligence.model_runtime import build_local_objective_runtime
         from research.kernel import fingerprint
         from research.orchestration.checkpoints import new_checkpointer
@@ -90,41 +101,58 @@ class ObjectModelFeedbackTests(TestCase):
         _, comparison, evaluation, operation, digest, _ = _prepare(self.scope, context, runtime)
         investigation_payload = {
             "model_execution": "local_development", "automatic_restricted_execution": True,
-            "python_evaluation_draft": True, "model_budget": {"max_calls": 6, "max_tokens": 24000},
+            "python_evaluation_draft": True,
+            "model_budget": {"max_calls": 6, "max_tokens": 24000, "max_iterations": 1},
             "model_runtime_sha256": fingerprint(runtime.config.model_dump(mode="json")),
         }
         binding = {"request_sha256": digest, "comparison_id": str(comparison), "evaluation_job_id": str(evaluation),
                    "iteration": 1, "investigation_payload": investigation_payload}
-        job = Mock(id=uuid4(), fencing_token=7, payload={"plan_id": str(self.plan)}, operation_key=operation,
-                   job_type=OBJECT_REVISION_JOB_TYPE)
+        fence = 9 if replay else 7
+        owner = "replacement-owner" if replay else "test-owner"
+        job = Mock(id=uuid4(), fencing_token=fence, payload={"plan_id": str(self.plan)}, operation_key=operation,
+                   job_type=OBJECT_REVISION_JOB_TYPE, attempt_count=2 if replay else 1, max_attempts=3)
         cursor, queue = Mock(rowcount=1), Mock()
         queue._transaction.side_effect = lambda: nullcontext(cursor)
         queue._claim.return_value = job
+        renewals = 0
+
         def renew():
+            nonlocal renewals
+            renewals += 1
+            if safe_stop == "cancelled_lease" and renewals == 2:
+                return False
             if failure_stage == "revision_lease_renew":
                 raise QueryCanceled("private heartbeat information")
             return True
 
         queue.maintain_lease.return_value = nullcontext(renew)
         checks = []
+        ledger_lookups = []
         locks = 0
 
-        def execute(sql, _=None):
+        def execute(sql, params=None):
             nonlocal locks
             checks.append(sql)
             if sql.startswith("SELECT ar.lock_object_model_revision"):
                 locks += 1
                 if locks == 2 and failure_stage == "revision_lease_lock":
                     raise QueryCanceled("private lock information")
-                cursor.fetchone.return_value = (binding,)
+                if replay:
+                    self.assertEqual(params, (self.scope.workspace_id, self.scope.project_id,
+                                              self.plan, job.id, owner, fence))
+                cursor.fetchone.return_value = (None if replay == "stale_fence" and locks == 4 else binding,)
             elif "SELECT request_sha256, result" in sql:
+                ledger_lookups.append(params)
                 if failure_stage == "revision_provider_preflight":
                     raise QueryCanceled("private ledger replay information")
-                cursor.fetchone.return_value = None
+                cursor.fetchone.return_value = {
+                    "settled": (digest, response), "unknown": (digest, None),
+                    "mismatched_digest": ("0" * 64, response),
+                }.get(replay)
             elif "SELECT count(*), coalesce(sum" in sql:
                 if failure_stage == "revision_durable_admission":
                     raise QueryCanceled("private aggregate information")
-                cursor.fetchone.return_value = (2, 13643, 0)
+                cursor.fetchone.return_value = (2, 24000 if safe_stop == "exhausted_budget" else 13643, 0)
             else:
                 cursor.fetchone.return_value = (True,)
 
@@ -133,9 +161,19 @@ class ObjectModelFeedbackTests(TestCase):
         with (patch(module + ".PostgresJobs", return_value=queue),
               patch(module + "._context", return_value=context)):
             def run():
-                return work_object_model_feedback(Mock(), self.scope, "test-owner",
+                return work_object_model_feedback(Mock(), self.scope, owner,
                     lambda: nullcontext(new_checkpointer()), objective_runtime=runtime, metered_enabled=False)
 
+            if safe_stop == "cancelled_lease":
+                with (self.assertLogs(module, level="WARNING") as logs,
+                      self.assertRaisesRegex(RuntimeError, "lease is no longer active")):
+                    run()
+                self.assertIn("stage=revision_lease_renew", logs.output[0])
+                transport.assert_not_called()
+                self.assertFalse(any("INSERT INTO ar.objective_model_calls" in sql for sql in checks))
+                queue.finish.assert_called_once_with(job.id, "test-owner", 7, "failed",
+                                                     error_code="object_revision_incomplete")
+                return
             if failure_stage is not None:
                 with self.assertLogs(module, level="WARNING") as logs, self.assertRaises(QueryCanceled):
                     run()
@@ -146,7 +184,43 @@ class ObjectModelFeedbackTests(TestCase):
                 queue.finish.assert_called_once_with(job.id, "test-owner", 7, "failed",
                                                      error_code="object_revision_incomplete")
                 return
-            self.assertTrue(run())
+            if replay == "mismatched_digest":
+                with (self.assertLogs(module, level="WARNING"),
+                      self.assertRaisesRegex(OperationMismatchError, "pinned objective model request changed")):
+                    run()
+            else:
+                self.assertTrue(run())
+        if replay:
+            transport.assert_not_called()
+            self.assertFalse(any("INSERT INTO ar.objective_model_calls" in sql for sql in checks))
+            if replay == "stale_fence":
+                self.assertEqual(ledger_lookups, [])
+                queue.finish.assert_called_once_with(job.id, owner, fence, "cancelled")
+                return
+            self.assertEqual(ledger_lookups, [(self.scope.workspace_id, self.scope.project_id, self.plan, operation)])
+            if replay == "unknown":
+                queue.finish.assert_called_once_with(job.id, owner, fence, "failed",
+                                                     error_code="object_revision_provider_uncertain")
+                return
+            if replay == "mismatched_digest":
+                queue.finish.assert_called_once_with(job.id, owner, fence, "failed",
+                                                     error_code="object_revision_incomplete")
+                return
+            settled_sql, settled_args = cursor.execute.call_args.args
+            self.assertIn("finish_object_model_revision", settled_sql)
+            self.assertEqual(settled_args[:6], (self.scope.workspace_id, self.scope.project_id,
+                                                self.plan, job.id, owner, fence))
+            self.assertEqual(settled_args[-3].obj["parent_sha256"], self.manifest["version_sha256"])
+            self.assertIsNone(settled_args[-1])
+            queue.finish.assert_not_called()
+            return
+        if safe_stop == "exhausted_budget":
+            transport.assert_not_called()
+            self.assertFalse(any("INSERT INTO ar.objective_model_calls" in sql for sql in checks))
+            self.assertIn("finish_object_model_revision", cursor.execute.call_args.args[0])
+            self.assertEqual(cursor.execute.call_args.args[1][-3:], (None, None, "model_budget_reached"))
+            queue.finish.assert_not_called()
+            return
         transport.assert_called_once()
         self.assertNotIn("not-part-of-the-request", str(transport.call_args))
         self.assertEqual(sum("INSERT INTO ar.objective_model_calls" in sql for sql in checks), 1)

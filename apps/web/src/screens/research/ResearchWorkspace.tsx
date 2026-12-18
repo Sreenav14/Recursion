@@ -119,6 +119,7 @@ function TimelineLane({ title, lane, criteriaOnly = false }: { title: string; la
   const Icon = lane.status === "succeeded" ? CheckCircle2 : Clock3;
   const status = criteriaOnly && lane.status === "succeeded" ? "Criteria reviewed" : statusLabel[lane.status];
   const modelErrors: Record<string, string> = {
+    objective_model_runtime_unavailable: "The research worker has no approved model runtime available. Check the worker setup before retrying.",
     objective_model_quota_unavailable: "An approved request or token window is unavailable. Check the provider account quota.",
     objective_model_outcome_uncertain: "A previous model call has an unknown outcome. Reconcile its receipt before retrying.",
     objective_model_policy_denied: "The run reached its model budget or lacks a verified free model route.",

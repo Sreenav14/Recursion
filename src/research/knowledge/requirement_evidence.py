@@ -338,6 +338,25 @@ def _literature_provenance(source):
     return False
 
 
+def _requires_full_text(need):
+    full_text = r"(?:full[- ]texts?|(?:full|complete|entire) (?:article|paper|publication))"
+    if re.search(r"\babstracts?\s+(?:(?:is|are)\s+)?(?:acceptable|sufficient|fine|allowed|only)\b",
+                 f"{need.resource} {need.purpose}", re.I):
+        return False
+    for text, pattern in (
+        (need.resource, rf"\b{full_text}\b"),
+        (need.purpose, rf"\b(?:require|read|inspect|consult|retrieve|extract from)\s+(?:the )?{full_text}\b"),
+    ):
+        for clause in re.split(r"[.!?;\n]", text):
+            if re.search(pattern, clause, re.I) and not re.search(
+                rf"\b(?:no|not|never|without|exclude|avoid|skip|don['\u2019]t)\b[^,]*\b{full_text}\b"
+                r"|\b(?:if|when|where)\s+(?:(?:it|they)\s+(?:is|are)\s+)?(?:publicly\s+)?available\b"
+                r"|\b(?:optional|not required)\b", clause, re.I,
+            ):
+                return True
+    return False
+
+
 def _score(need, source, *, adaptive=False, objective="", lead=False):
     kind = getattr(need, "kind", None)
     if not accepts_excerpt(need) or (kind == "project_knowledge" and not source.get("version_id")):
@@ -345,8 +364,13 @@ def _score(need, source, *, adaptive=False, objective="", lead=False):
     url = source.get("url")
     if kind == "public_reference" and not (source.get("retrieved_at") and isinstance(url, str) and url.startswith("https://")):
         return 0
-    if kind == "literature" and not lead and not _literature_provenance(source):
-        return 0
+    if kind == "literature" and not lead:
+        if not _literature_provenance(source):
+            return 0
+        # Abstracts can guide discovery, not satisfy an explicitly requested
+        # full-text source. A PDF passage is still only candidate evidence.
+        if source.get("source_kind") == "publisher_deposited_abstract" and _requires_full_text(need):
+            return 0
     words = _terms(source["excerpt"])
     specific = _terms(need.resource)
     overlap = words & specific

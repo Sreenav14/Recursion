@@ -171,6 +171,7 @@ it.each([
   ["objective_model_provider_configuration_rejected", "The model route could not run with the current provider configuration. Check the configured provider and account before retrying."],
   ["objective_model_provider_request_or_response_rejected", "The model request failed or the reply was unusable. Inspect the investigation before retrying."],
   ["objective_project_evidence_unavailable", "A project source this investigation relied on could no longer be verified. Check the project's sources before retrying."],
+  ["objective_model_runtime_unavailable", "The research worker has no approved model runtime available. Check the worker setup before retrying."],
   ["internal private provider text", "Worker reported a failure"],
 ])("shows a safe investigation failure description for %s", (error, detail) => {
   const run: ResearchRun = {

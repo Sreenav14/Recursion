@@ -79,6 +79,36 @@ class ExperimentHistoryTests(TestCase):
             self.assertEqual((row.status, row.numeric_result.candidate_score), ("completed", 2.0))
             self.assertNotIn("qrels", row.numeric_result.model_dump())
 
+    def test_second_object_round_requires_its_own_independent_score_and_binding(self):
+        first, second = uuid4(), uuid4()
+        cursor = Cursor([phase(1, first, profile="research-python-v2"),
+                         phase(2, second, profile="research-python-v2")])
+        parent = {"comparison_id": str(first), "candidate_version_sha256": "1"*64, "result": NUMERIC}
+        child = {"comparison_id": str(second), "candidate_version_sha256": "2"*64,
+                 "result": NUMERIC | {"candidate_score": 0.5, "candidate_minus_baseline": -0.5,
+                                      "baseline_receipt_sha256": "5"*64, "candidate_receipt_sha256": "6"*64}}
+        outcomes = {first: {"action": "revision_proposed", "reason": "weak_development_result",
+                            "candidate_version_sha256": "2"*64},
+                    second: {"action": "keep_candidate", "reason": "development_improvement_threshold_met"}}
+        with (patch("research.persistence.experiment_history._object_round_history",
+                    side_effect=[parent, parent, parent, child]) as read,
+              patch("research.persistence.experiment_history.object_feedback_history",
+                    side_effect=lambda _cursor, _scope, _plan, comparison: outcomes[comparison]) as feedback):
+            stale, verified = (read_experiment_history(cursor, self.scope, self.plan) for _ in range(2))
+        self.assertEqual(read.call_args_list,
+                         [((cursor, self.scope, self.plan, item), {}) for item in (first, second, first, second)])
+        self.assertEqual(feedback.call_args_list,
+                         [((cursor, self.scope, self.plan, item), {}) for item in (first, first, second)])
+        self.assertEqual(stale.iterations[0].numeric_result.candidate_score, 2.0)
+        self.assertEqual(stale.iterations[1].status, "reconciling")
+        self.assertIsNone(stale.iterations[1].numeric_result)
+        self.assertIsNone(stale.stopping_reason)
+        self.assertEqual(verified.iterations[0].revision_decision.candidate_version_sha256,
+                         verified.iterations[1].candidate_version_sha256)
+        self.assertEqual(verified.iterations[1].numeric_result.candidate_score, 0.5)
+        self.assertEqual(verified.iterations[1].numeric_result.candidate_receipt_sha256, "6"*64)
+        self.assertEqual(verified.stopping_reason, "development_improvement_threshold_met")
+
     def test_absent_schema_and_expired_scoring(self):
         cursor = Cursor([], present=False)
         self.assertIsNone(read_experiment_history(cursor, self.scope, self.plan))

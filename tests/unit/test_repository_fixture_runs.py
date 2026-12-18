@@ -199,6 +199,28 @@ class ResearchRunTests(unittest.TestCase):
         self.assertFalse(any("investigation_evidence =" in call.args[0] for call in self.cursor.execute.call_args_list))
         queue._enqueue.assert_not_called()
 
+    @patch("research.persistence.research_runs.research_memory", return_value=[])
+    @patch("research.persistence.research_runs.PostgresJobs")
+    def test_approved_job_with_missing_worker_runtime_fails_before_model_ledger(self, queue_type, _memory):
+        queue = queue_type.return_value
+        queue._transaction.side_effect = self.transaction
+        job_id = uuid4()
+        queue._claim.return_value = Job(job_id, self.scope.project_id, "investigate",
+                                        "repository_fixture_investigation",
+                                        {"model_execution": "local_development"}, fencing_token=5)
+        plan = {"domain": "exploratory_research", "objective": "Review scoped documents."}
+        bound = (None, None, self.plan, False, None, plan, None, None, True)
+        self.cursor.fetchone.side_effect = [("active",), None, bound, ("active",), (True,)]
+        with patch("research.persistence.objective_model_calls.ObjectiveModelCalls") as ledger:
+            self.assertTrue(run_fixture_job(Mock(), self.scope, "worker", "investigation", objective_runtime=None))
+        ledger.assert_not_called()
+        queue.maintain_lease.assert_not_called()
+        finish = next(call.args[1] for call in self.cursor.execute.call_args_list if "ar.finish_job" in call.args[0])
+        self.assertEqual(finish, (self.scope.workspace_id, self.scope.project_id, job_id, "worker", 5,
+                                  "failed", "objective_model_runtime_unavailable"))
+        self.assertFalse(any("investigation_evidence =" in call.args[0] for call in self.cursor.execute.call_args_list))
+        queue._enqueue.assert_not_called()
+
     def test_controls_reject_stale_commands_and_cancel_in_the_authorized_transaction(self):
         identity = (self.scope.workspace_id, self.scope.project_id, self.plan)
         pause = ResearchRunCommand(action="pause", control_revision=0)

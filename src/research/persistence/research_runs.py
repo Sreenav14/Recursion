@@ -31,6 +31,10 @@ CONTROL_TRANSITIONS = {
 }
 
 
+class _ObjectiveRuntimeUnavailable(PolicyDeniedError):
+    """The claimed objective job has no configured model runtime on this worker."""
+
+
 def _job_type(lane):
     return f"repository_fixture_{lane}"
 
@@ -968,7 +972,7 @@ def run_fixture_job(connect, scope, owner, lane, *, objective_runtime=None, know
                 raise ValueError("The review is outside the approved objective methodology.")
             if lane == "investigation" and job.payload.get("model_execution") in ("verified_free", "approved_budget", "local_development"):
                 if objective_runtime is None:
-                    raise PolicyDeniedError("No approved objective model runtime is installed in this worker.")
+                    raise _ObjectiveRuntimeUnavailable()
                 from .objective_model_calls import ObjectiveModelCalls
                 from ..knowledge.project_evidence import project_source_versions_active, search_project_sources, selected_source_excerpts
                 from ..knowledge.requirement_evidence import ApprovedReferenceReader
@@ -1079,6 +1083,8 @@ def run_fixture_job(connect, scope, owner, lane, *, objective_runtime=None, know
         error = "objective_model_outcome_uncertain"
     except ProjectEvidenceUnavailable:
         error = "objective_project_evidence_unavailable"
+    except _ObjectiveRuntimeUnavailable:
+        error = "objective_model_runtime_unavailable"
     except PolicyDeniedError:
         error = "objective_model_policy_denied"
     except ProviderDispatchError as failure:

@@ -557,6 +557,39 @@ class ObjectivePreviewAPI(TestCase):
                          ["objective_preview_actor", "verify_free_objective_preview"] * 2)
         self.assertEqual(self.catalog.research_runs.mock_calls, [])
 
+    def test_repository_answer_grounds_a_new_constraint_but_does_not_grant_access(self):
+        restriction = "Use the attached checkout only; do not run its code."
+        misleading_question = "Should the preview fetch private repository files?"
+        attachment = {"kind": "repository_snapshot", "file_count": 12, "contents_included": False}
+        self.catalog.research.preview_attachment_metadata.return_value = attachment
+        self.body.update(objective="Identify the architectural weaknesses in the software repository.",
+                         constraints=[], snapshot_id=str(uuid4()),
+                         clarification_answers=[{"question": misleading_question, "answer": restriction}])
+        self.answer.update(intent="Assess the software architecture.",
+                           problem="Identify architectural weaknesses from the attached repository.",
+                           deliverables=["An evidence-backed architecture review."],
+                           explicit_constraint_quotes=["span-0"],
+                           needs=[{"resource": "Attached repository files",
+                                   "purpose": "Ground each identified weakness in its source.", "required": True}])
+        client = self.client_for(build(self.complete))
+        result = client.post(self.path, json=self.body, headers=self.headers)
+        self.assertEqual(result.status_code, 200, result.text)
+        view = result.json()
+        self.assertEqual(view["explicit_constraint_quotes"], [restriction])
+        self.assertEqual(view["declared_constraints"], [])
+        self.assertTrue(view["needs"][0]["required"])
+        self.assertEqual(self.transport_input[0]["project_context"]["attachment"], attachment)
+        self.assertEqual(self.transport_input[0]["user_spans"], {"span-0": restriction})
+        self.assertNotIn(self.body["snapshot_id"], json.dumps(self.transport_input[0]))
+
+        self.answer["explicit_constraint_quotes"] = [misleading_question]
+        rejected = client.post(self.path, json=self.body,
+                               headers=self.headers | {"Idempotency-Key": "repository-unattributed-question"})
+        self.assertEqual(rejected.json()["code"], "OBJECTIVE_PREVIEW_INVALID")
+        self.assertEqual([call[0] for call in self.catalog.research.method_calls],
+                         ["objective_preview_actor", "verify_free_objective_preview", "preview_attachment_metadata"] * 2)
+        self.assertEqual(self.catalog.research_runs.mock_calls, [])
+
     def test_selected_frozen_dataset_binding_is_available_without_internal_ids(self):
         version = str(uuid4())
         self.body["dataset_version_id"] = version

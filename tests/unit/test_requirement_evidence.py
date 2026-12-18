@@ -182,6 +182,53 @@ class AcquisitionTests(unittest.TestCase):
         self.assertEqual(reused["resource_matches"][0]["source_ids"], ["abstract"])
         reader.assert_called_once()
 
+    def test_abstract_is_a_lead_and_cannot_satisfy_explicit_full_text_requirement(self):
+        study = plan(("Orbital dynamics full-text paper", True)) | {"objective": "Review orbital dynamics"}
+        need = study["objective_understanding"]["interpretation"]["needs"][0]
+        need["kind"] = "literature"
+        excerpt = "Orbital dynamics depends on the range of the perturbation."
+        abstract = passage(excerpt) | {
+            "id": "abstract", "source_kind": "publisher_deposited_abstract",
+            "doi": "10.1234/example", "url": "https://api.crossref.org/works/10.1234/example",
+            "retrieved_at": "2026-12-13", "version_id": "prior-abstract",
+        }
+        pdf = passage(excerpt) | {
+            "id": "pdf-excerpt", "source_kind": "pdf_extracted_passage", "document_sha256": "f" * 64,
+            "page_number": 2, "extracted_pages": 4, "url": "https://papers.example/reference.pdf",
+            "retrieved_at": "2026-12-13", "version_id": None,
+        }
+        reader = Mock(return_value=([pdf], []))
+        result = acquire_evidence(study, lambda *_: [abstract], reader, lambda: True)
+        reader.assert_called_once()
+        self.assertEqual(result["project_sources"], [abstract])
+        self.assertEqual(result["resource_matches"][0]["source_ids"], ["pdf-excerpt"])
+        reader.return_value = ([abstract | {"version_id": None}], [])
+        result = acquire_evidence(study, lambda *_: [], reader, lambda: True)
+        self.assertEqual([source["id"] for source in result["public_sources"]], ["abstract"])
+        self.assertEqual(result["resource_matches"][0]["status"], "no_match")
+
+    def test_optional_or_excluded_full_text_does_not_make_an_abstract_ineligible(self):
+        abstract = passage("Orbital dynamics depends on the perturbation range.") | {
+            "id": "abstract", "source_kind": "publisher_deposited_abstract",
+            "doi": "10.1234/example", "url": "https://api.crossref.org/works/10.1234/example",
+            "retrieved_at": "2026-12-13", "version_id": "prior-abstract",
+        }
+        for resource, purpose in (
+            ("Orbital dynamics full text if available", "Assess the evidence."),
+            ("Orbital dynamics", "Read full text if available; abstracts acceptable."),
+            ("Orbital dynamics", "Do not read the full text."),
+            ("Orbital dynamics", "Exclude full texts; read abstracts only."),
+        ):
+            with self.subTest(resource=resource, purpose=purpose):
+                study = plan((resource, True)) | {"objective": "Review orbital dynamics"}
+                need = study["objective_understanding"]["interpretation"]["needs"][0]
+                need.update(kind="literature", purpose=purpose)
+                reader = Mock(return_value=([], []))
+                result = acquire_evidence(study, lambda *_: [abstract], reader, lambda: True)
+                reader.assert_not_called()
+                self.assertEqual(result["resource_matches"][0]["source_ids"], ["abstract"])
+                self.assertEqual(result["project_sources"][0]["source_kind"], "publisher_deposited_abstract")
+
     def test_non_document_inputs_are_not_fulfilled_by_descriptive_passages(self):
         study = plan(("Training observations", True), ("Final observations", True), ("Prior results", True))
         for need, kind in zip(study["objective_understanding"]["interpretation"]["needs"],
