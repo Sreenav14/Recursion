@@ -7,6 +7,7 @@ import { useArtifacts, useDatasets, useMe, useProject } from "../../api/queries"
 import { useSession } from "../../api/session";
 import { Button } from "../../components/ui/Button";
 import { Field, Textarea } from "../../components/ui/Input";
+import { Dialog } from "../../components/ui/Dialog";
 import { Notice, ProblemNotice } from "../../components/ui/Notice";
 import { Select } from "../../components/ui/Select";
 import { SkeletonRows } from "../../components/ui/Skeleton";
@@ -168,7 +169,7 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
   if (planId && query.isPending) return <SkeletonRows rows={3} />;
   if (planId && query.isError) return <ProblemNotice error={query.error} />;
   if (plan?.objective_review_pending) {
-    return <PendingObjective key={plan.id} scope={scope} plan={plan} writeable={writeable}
+    return <PendingObjective key={plan.id} scope={scope} plan={plan} writeable={writeable} owner={role === "owner"}
       available={previewAvailable} answerLimit={answerLimit} checking={capabilities.isPending}
       metered={capabilities.data?.local_objective_models === true}
       acceptsTokenCap={capabilities.data?.objective_preview_accepts_token_cap}
@@ -476,15 +477,17 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
   );
 }
 
-function PendingObjective({ scope, plan, available, checking, metered, maxOutputTokens, acceptsTokenCap, answerLimit, writeable }: {
+function PendingObjective({ scope, plan, available, checking, metered, maxOutputTokens, acceptsTokenCap, answerLimit, writeable, owner }: {
   scope: ProjectScope; plan: ResearchPlan; available: boolean; checking: boolean; metered: boolean;
   answerLimit?: number;
-  maxOutputTokens?: number | null; acceptsTokenCap?: boolean; writeable: boolean;
+  maxOutputTokens?: number | null; acceptsTokenCap?: boolean; writeable: boolean; owner: boolean;
 }) {
   const { client } = useSession();
   const cache = useQueryClient();
   const actions = useIdempotentAction();
   const [objective, setObjective] = useState(plan.objective);
+  const [confirmClearPython, setConfirmClearPython] = useState(false);
+  const [previewReset, setPreviewReset] = useState(0);
   const [review, setReview] = useState<{ key: string; receipt: string; value: ReviewedObjective }>();
   const input: ObjectiveInterpretationInput = {
     objective: objective.trim(),
@@ -504,9 +507,9 @@ function PendingObjective({ scope, plan, available, checking, metered, maxOutput
   const inputKey = JSON.stringify(input);
   const current = review?.key === inputKey ? review : undefined;
   const save = useMutation({
-    mutationFn: () => actions.run(
-      `review-objective:${scope.workspaceId}:${scope.projectId}:${plan.id}:${inputKey}:${current?.receipt ?? ""}`,
-      key => client.reviseResearchPlan(scope, plan, input.objective, key, undefined, false, current && {
+    mutationFn: (clearPython: boolean) => actions.run(
+      `review-objective:${scope.workspaceId}:${scope.projectId}:${plan.id}:${inputKey}:${clearPython ? "clear-python" : current?.receipt ?? ""}`,
+      key => client.reviseResearchPlan(scope, plan, input.objective, key, undefined, false, clearPython ? { clear_python_evaluation: true } : current && {
         objective_understanding: current.value, interpretation_receipt: current.receipt,
       }),
     ),
@@ -519,6 +522,8 @@ function PendingObjective({ scope, plan, available, checking, metered, maxOutput
   });
   const interpreting = useIsMutating({ mutationKey: ["objective-preview", scope.workspaceId, scope.projectId] }) > 0;
   const editable = writeable && !plan.superseded_by_id;
+  const canClearPython = editable && owner && plan.objective_review_pending === true &&
+    plan.python_evaluation_draft === true && plan.inferred_python_draft !== true;
   const objectiveTooLong = Array.from(input.objective).length > 1000;
   return <div className="research-setup mx-auto grid w-full min-w-0 max-w-4xl gap-5">
     <ResearchIntro title={plan.superseded_by_id ? "Superseded objective draft" : "Objective interpretation pending"}
@@ -536,7 +541,7 @@ function PendingObjective({ scope, plan, available, checking, metered, maxOutput
           <Textarea id="pending-research-objective" value={objective} rows={4} disabled={save.isPending || interpreting}
             onChange={event => { setObjective(event.target.value); setReview(undefined); }} />
         </Field>
-        <ObjectivePreview key={inputKey} scope={scope} input={input} available={available} answerLimit={answerLimit} checking={checking}
+        <ObjectivePreview key={inputKey + ":" + previewReset} scope={scope} input={input} available={available} answerLimit={answerLimit} checking={checking}
           acceptsTokenCap={acceptsTokenCap}
           metered={metered} maxOutputTokens={maxOutputTokens} disabled={save.isPending || objectiveTooLong} onReviewed={(key, result, clarification_answers) => {
             const { receipt, ...interpretation } = result;
@@ -545,9 +550,24 @@ function PendingObjective({ scope, plan, available, checking, metered, maxOutput
         <Button type="button" className="w-fit" variant="primary"
           disabled={!input.objective || objectiveTooLong || save.isPending || interpreting || (current
             ? Boolean(current.value.interpretation.clarifying_questions.length) : input.objective === plan.objective)}
-          onClick={() => save.mutate()}>
+          onClick={() => save.mutate(false)}>
           {current ? "Save interpretation" : "Save pending revision"}
         </Button>
+        {canClearPython && <>
+          <Button type="button" className="w-fit" disabled={!input.objective || objectiveTooLong || save.isPending || interpreting}
+            onClick={() => setConfirmClearPython(true)}>Remove Python experiment scope</Button>
+          <Dialog open={confirmClearPython} title="Remove Python experiment scope?" onClose={() => setConfirmClearPython(false)}
+            footer={<><Button onClick={() => setConfirmClearPython(false)}>Cancel</Button>
+              <Button variant="primary" disabled={!input.objective || objectiveTooLong || save.isPending || interpreting}
+                onClick={() => {
+                  setConfirmClearPython(false);
+                  setReview(undefined);
+                  setPreviewReset(count => count + 1);
+                  save.mutate(true);
+                }}>Save as investigation only</Button></>}>
+            <p>This saves a new pending draft without its Python experiment settings, selected dataset or baseline. Your objective, constraints and other attachments stay in the draft. This does not start research.</p>
+          </Dialog>
+        </>}
         {save.error && <ProblemNotice error={save.error} />}
       </>}
   </section></div>;

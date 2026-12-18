@@ -667,6 +667,14 @@ def _select_startup_workers(settings, requested: str | None, workspace_id: str, 
     return chosen, notes
 
 
+def _primary_worker_environment(name, configured, owner_env):
+    """Project the opt-in local diagnostic onto the native execution worker only."""
+    flag = "RECURSION_LOCAL_NATIVE_TIMING"
+    if name == "execution" and owner_env.get(flag) == "1":
+        return configured | {flag: "1"}
+    return configured
+
+
 def _research_startup_check(log_dir):
     """Only accept the first completed health sweep from this launch."""
     log = log_dir / "worker-research.log"
@@ -863,7 +871,8 @@ def cmd_up(args) -> int:
             worker_names, worker_notes = [], []
             research_ready = _research_startup_check(log_dir)
             for name, arguments, worker_env in primary["PRIMARY_WORKERS"]:
-                _spawn(f"worker:{name}", [sys.executable, "-B", *arguments], cwd=root, env=worker_env)
+                _spawn(f"worker:{name}", [sys.executable, "-B", *arguments], cwd=root,
+                       env=_primary_worker_environment(name, worker_env, os.environ))
                 worker_names.append(name)
         else:
             ws_id = (args.workspace_id or settings.worker_workspace_id).strip()

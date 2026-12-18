@@ -329,6 +329,15 @@ class ResearchApiTests(unittest.TestCase):
         scope, who, plan_id, revision, key = self.catalog.research.revise.call_args.args
         self.assertEqual((scope.project_id, who.subject, plan_id, revision.plan_sha256, key),
                          (self.project, "alice", self.plan, body["plan_sha256"], "revision-key"))
+        self.assertFalse(revision.clear_python_evaluation)
+        self.catalog.research.revise.reset_mock()
+        self.assertEqual(self.client.patch(path, json=body | {"clear_python_evaluation": "true"},
+                                           headers=headers).status_code, 422)
+        self.catalog.research.revise.assert_not_called()
+        result = self.client.patch(path, json=body | {"clear_python_evaluation": True},
+                                   headers=headers | {"Idempotency-Key": "clear-python"})
+        self.assertEqual(result.status_code, 201, result.text)
+        self.assertTrue(self.catalog.research.revise.call_args.args[3].clear_python_evaluation)
 
     def test_history_uses_an_inclusive_scoped_anchor_and_omits_it_from_next_page(self):
         plans = [ResearchPlan(id=uuid4(), objective=f"Objective {i}", domain="repository", snapshot_id=None,

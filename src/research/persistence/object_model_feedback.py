@@ -2,6 +2,7 @@
 import json
 import logging
 import re
+from hashlib import sha256
 from typing import Literal
 from uuid import UUID
 
@@ -21,6 +22,12 @@ from .workspace_guest_checks import WorkspaceGuestChecks
 
 
 logger = logging.getLogger(__name__)
+
+
+def _diagnostic_correlation(job_id: UUID, fence: int) -> tuple[str, int | str]:
+    token = (sha256(b"recursion:object-model-feedback-job:v1\x00" + job_id.bytes).hexdigest()[:24]
+             if type(job_id) is UUID else "-")
+    return token, fence if type(fence) is int and 1 <= fence <= 2**63 - 1 else "-"
 
 
 def _summarize_diagnostics(rows, version):
@@ -178,9 +185,11 @@ def work_object_model_feedback(connect, scope, owner, checkpoint_context, *, obj
         queue.finish(job.id, owner, job.fencing_token, "failed", error_code="object_revision_provider_uncertain")
     except Exception as error:
         sqlstate = error.sqlstate if isinstance(error, DatabaseError) else None
-        logger.warning("Object model feedback failed: stage=%s exception=%s sqlstate=%s",
+        correlation, diagnostic_fence = _diagnostic_correlation(job.id, job.fencing_token)
+        logger.warning("Object model feedback failed: stage=%s exception=%s sqlstate=%s job_ref=%s fence=%s",
                        stage, type(error).__name__,
-                       sqlstate if isinstance(sqlstate, str) and re.fullmatch(r"[0-9A-Z]{5}", sqlstate) else "-")
+                       sqlstate if isinstance(sqlstate, str) and re.fullmatch(r"[0-9A-Z]{5}", sqlstate) else "-",
+                       correlation, diagnostic_fence)
         queue.finish(job.id, owner, job.fencing_token, "failed", error_code="object_revision_incomplete")
         raise
     return True

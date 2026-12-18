@@ -461,6 +461,7 @@ class ResearchPlan(StudyAttachments):
 
 
 class ResearchRevision(Contract):
+    clear_python_evaluation: bool = False
     dataset_version_id: Annotated[UUID, Field(strict=False)] | None = None
     objective: Objective
     plan_sha256: Digest

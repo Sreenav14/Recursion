@@ -68,6 +68,30 @@ class ObjectiveReportTests(unittest.TestCase):
         self.assertEqual(projected["quotation_checks"], {"matched": 2, "unverified": 0})
         self.assertNotIn("comparison", projected)
 
+    def test_pdf_excerpt_qualification_does_not_claim_full_review_or_downgrade_answer(self):
+        from hashlib import sha256
+
+        study = _conceptual_study("met")
+        quote = "The observed result applies to the sampled cohort."
+        study["collected_public_sources"] = [{
+            "id": "pdf-page", "excerpt": quote, "excerpt_sha256": sha256(quote.encode()).hexdigest(),
+            "source_kind": "pdf_extracted_passage", "page_number": 2, "extracted_pages": 15,
+            "document_sha256": "a" * 64,
+        }]
+        study["citation_audit"] = [{"claims": [
+            {"evidence_id": "pdf-page", "quote": quote, "quote_matched": True},
+        ]}]
+        projected = objective_summary(study, None)
+        self.assertEqual(projected["status"], "answer_produced")
+        self.assertEqual(projected["assessment"], "model_self_check")
+        self.assertEqual(projected["quotation_checks"], {"matched": 1, "unverified": 0})
+        self.assertIn(
+            "A matching quotation from a retained PDF excerpt verifies wording on its identified page, "
+            "not full-document review or independent validation.",
+            projected["limitations"],
+        )
+        self.assertNotIn("comparison", projected)
+
     def test_unmeasured_conceptual_research_does_not_imply_experiment(self):
         summary = objective_summary({"execution_status": "unverified"}, None)
         self.assertEqual(summary["status"], "unverified")

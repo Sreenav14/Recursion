@@ -622,3 +622,77 @@ it("reopens exact saved versions and previews the revision without granting exec
   ));
   expect(client.createResearchPlan).not.toHaveBeenCalled();
 });
+
+it.each(["owner", "developer", "viewer", "superseded"] as const)("allows only an active owner to explicitly remove pending Python scope (%s)", async state => {
+  currentRole.value = state === "superseded" ? "owner" : state;
+  const scope = { workspaceId: "workspace", projectId: "project" };
+  const objective = "Compare candidate forecasts in Python.";
+  const original = {
+    id: "pending-python", objective, domain: "greenfield_engineering", objective_review_pending: true,
+    python_evaluation_draft: true, experiment_required: true, generate_workspace: true,
+    constraints: ["Retain citations."], source_version_ids: ["source-one"],
+    ...(state === "superseded" ? { superseded_by_id: "revised" } : {}),
+  };
+  client.getResearchPlan.mockResolvedValue(original);
+  client.researchCapabilities.mockResolvedValue({ objective_preview_available: true, local_objective_models: true });
+  client.reviseResearchPlan.mockResolvedValue({ ...original, id: "revised", python_evaluation_draft: false });
+  render(<QueryClientProvider client={new QueryClient()}><ResearchScreen scope={scope} planId={original.id} /></QueryClientProvider>);
+  await screen.findByRole("heading", { name: state === "superseded" ? "Superseded objective draft" : "Objective interpretation pending" });
+  const remove = screen.queryByRole("button", { name: "Remove Python experiment scope" });
+  if (state === "owner") {
+    expect(remove).toBeVisible();
+    fireEvent.change(screen.getByLabelText("Research objective"), { target: { value: "Review the forecast designs without running experiments." } });
+    const dialog = document.querySelector<HTMLDialogElement>('dialog[aria-label="Remove Python experiment scope?"]')!;
+    dialog.showModal = () => { dialog.open = true; };
+    dialog.close = () => { dialog.open = false; };
+    fireEvent.click(remove!);
+    expect(client.reviseResearchPlan).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(client.reviseResearchPlan).not.toHaveBeenCalled();
+    fireEvent.click(remove!);
+    fireEvent.click(screen.getByRole("button", { name: "Save as investigation only" }));
+    await waitFor(() => expect(client.reviseResearchPlan).toHaveBeenCalledExactlyOnceWith(
+      scope, original, "Review the forecast designs without running experiments.", expect.any(String), undefined, false,
+      { clear_python_evaluation: true },
+    ));
+  } else {
+    expect(remove).not.toBeInTheDocument();
+    expect(client.reviseResearchPlan).not.toHaveBeenCalled();
+  }
+  expect(client.interpretObjective).not.toHaveBeenCalled();
+  expect(client.createResearchPlan).not.toHaveBeenCalled();
+});
+
+it("clears the displayed preview after a rejected Python scope reset without dispatching again", async () => {
+  currentRole.value = "owner";
+  const scope = { workspaceId: "workspace", projectId: "project" };
+  client.getResearchPlan.mockResolvedValue({ id: "pending-python", objective: "Compare forecasts in Python.",
+    domain: "greenfield_engineering", objective_review_pending: true, python_evaluation_draft: true, experiment_required: true });
+  client.researchCapabilities.mockResolvedValue({ objective_preview_available: true });
+  client.interpretObjective.mockResolvedValue({
+    intent: " prior forecast".trim(), problem: "Compare models.", expected_outcomes: [], deliverables: [],
+    explicit_constraint_quotes: [], inferred_constraints: [], assumptions: [], success_criteria: [],
+    declared_constraints: [], unspecified_information: [], clarifying_questions: [], receipt: "a".repeat(64),
+  });
+  client.reviseResearchPlan.mockRejectedValueOnce(new ApiError({
+    type: "about:blank", status: 422, title: "Plan revision rejected", detail: "Refresh the draft before trying again.",
+    code: "VALIDATION_FAILED", request_id: "test",
+  }));
+  render(<QueryClientProvider client={new QueryClient()}><ResearchScreen scope={scope} planId="pending-python" /></QueryClientProvider>);
+  const interpret = await screen.findByRole("button", { name: "Interpret objective" });
+  await waitFor(() => expect(interpret).toBeEnabled());
+  fireEvent.click(interpret);
+  expect(await screen.findByText("prior forecast")).toBeVisible();
+  const dialog = document.querySelector<HTMLDialogElement>('dialog[aria-label="Remove Python experiment scope?"]')!;
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; };
+  const remove = screen.getByRole("button", { name: "Remove Python experiment scope" });
+  fireEvent.click(remove);
+  fireEvent.click(screen.getByRole("button", { name: "Save as investigation only" }));
+  expect(await screen.findByText("Refresh the draft before trying again.")).toBeVisible();
+  expect(screen.queryByText("prior forecast")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Save pending revision" })).toBeDisabled();
+  expect(remove).toBeEnabled();
+  expect(client.interpretObjective).toHaveBeenCalledTimes(1);
+  expect(client.reviseResearchPlan).toHaveBeenCalledTimes(1);
+});

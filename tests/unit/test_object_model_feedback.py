@@ -32,6 +32,20 @@ class ObjectModelFeedbackTests(TestCase):
             "candidate_receipt_sha256": self.result.candidate_receipt_sha256,
         }
 
+    def test_failed_job_correlation_is_stable_and_does_not_expose_job_id(self):
+        from hashlib import sha256
+        from research.persistence.object_model_feedback import _diagnostic_correlation
+
+        job_id = uuid4()
+        expected = sha256(b"recursion:object-model-feedback-job:v1\x00" + job_id.bytes).hexdigest()[:24]
+        self.assertEqual(_diagnostic_correlation(job_id, 7), (expected, 7))
+        self.assertEqual(_diagnostic_correlation(job_id, 9), (expected, 9))
+        self.assertNotIn(job_id.hex, expected)
+        self.assertNotEqual(_diagnostic_correlation(uuid4(), 7)[0], expected)
+        for invalid in (0, -1, True, "private identifier", 2**63):
+            self.assertEqual(_diagnostic_correlation(job_id, invalid), (expected, "-"))
+        self.assertEqual(_diagnostic_correlation(str(job_id), 7), ("-", 7))
+
     def test_lock_query_cancelled_logs_safe_stage_and_does_not_allocate_provider_call(self):
         from psycopg.errors import QueryCanceled
         from research.persistence.object_model_feedback import work_object_model_feedback
@@ -51,7 +65,11 @@ class ObjectModelFeedbackTests(TestCase):
                                            objective_runtime=runtime)
         self.assertIn("stage=lock_revision exception=QueryCanceled sqlstate=57014", logs.output[0])
         self.assertNotIn("sensitive SQL", logs.output[0])
+        from research.persistence.object_model_feedback import _diagnostic_correlation
+        job_ref, fence = _diagnostic_correlation(job.id, job.fencing_token)
+        self.assertIn(f"job_ref={job_ref} fence={fence}", logs.output[0])
         self.assertNotIn(str(job.id), logs.output[0])
+        self.assertNotIn(job.id.hex, logs.output[0])
         calls.assert_not_called()
         checkpoint.assert_not_called()
         queue.finish.assert_called_once_with(job.id, "test-owner", 7, "failed",

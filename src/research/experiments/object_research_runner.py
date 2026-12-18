@@ -5,8 +5,10 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import logging
+import os
 from tempfile import TemporaryFile
-from time import monotonic_ns
+from time import monotonic_ns, perf_counter_ns
 from uuid import UUID
 
 from ..api.object_storage import ObjectRef
@@ -139,6 +141,14 @@ async def run_object_research(provider, store, *, scope: Scope, attempt: UUID, m
         raise ValueError("The loader accepts only pinned Python source files")
     data=environment.datasets[0]
     verify_dataset_object(environment,data,dataset_ref)
+    timings = {} if os.getenv("RECURSION_LOCAL_NATIVE_TIMING") == "1" else None
+
+    def begin():
+        return perf_counter_ns() if timings is not None else 0
+
+    def finish(phase, started):
+        if timings is not None:
+            timings[phase] = perf_counter_ns() - started
 
     async def gate():
         if not await asyncio.to_thread(active) or not await asyncio.to_thread(approved):
@@ -156,17 +166,22 @@ async def run_object_research(provider, store, *, scope: Scope, attempt: UUID, m
     with ExitStack() as spools:
         source=spools.enter_context(TemporaryFile())
         async with asyncio.timeout(budget.wall_seconds):
+            started = begin()
             await _bounded_io(store.copy_verified,dataset_ref,source,max_bytes=budget.max_dataset_bytes)
+            finish("copy", started)
             await gate()
             if not await asyncio.to_thread(host_ready,budget):
                 raise RuntimeError("Native resource headroom changed before launch")
             try:
+                started = begin()
                 scoped_launch = getattr(type(provider), "create_object_guest", None)
                 if scoped_launch is not None:
                     guest = await scoped_launch(provider, attempt, scope=scope, image_ref=environment.image_ref,
                                                 budget=budget)
                 else:
                     guest=await provider._create(attempt,image_ref=environment.image_ref,budget=budget)
+                finish("launch", started)
+                started = begin()
                 await prepare_guest_transfer(guest)
                 await guest.fs.mkdir(_SOURCE)
                 directories=set()
@@ -184,15 +199,20 @@ async def run_object_research(provider, store, *, scope: Scope, attempt: UUID, m
                     ["-I","-B","-c",_READY_SOURCE,_SOURCE,json.dumps([f.path for f in files]),_DATA],user="root",timeout=4)
                 if prepared.exit_code or prepared.stderr_bytes or prepared.stdout_bytes:
                     raise RuntimeError("Guest source isolation setup failed")
+                finish("stage", started)
                 await gate()
                 start=monotonic_ns()
                 size,log_digest=await _capture(guest,command_args=["-I","-B","-c",_RUN,
                     _SOURCE,_SOURCE+"/"+workspace.entrypoint,_DATA,PREDICTIONS_PATH,ARTIFACT_PATH],budget=budget)
                 elapsed=monotonic_ns()-start
+                if timings is not None:
+                    timings["command"] = elapsed
+                started = begin()
                 outputs={}
                 for name in await seal_guest_outputs(guest,budget):
                     receipt,spool=await spool_sealed_guest_output(guest,name,budget)
                     outputs[name]=receipt,spools.enter_context(spool)
+                finish("spool", started)
                 try:
                     async with asyncio.timeout(1):
                         metrics=await guest.metrics()
@@ -201,7 +221,10 @@ async def run_object_research(provider, store, *, scope: Scope, attempt: UUID, m
                 except Exception:
                     telemetry={}
             finally:
+                started = begin()
                 await provider.destroy(attempt)
+                finish("destroy", started)
+            started = begin()
             refs={}
             for name,(receipt,spool) in outputs.items():
                 await gate()
@@ -220,7 +243,13 @@ async def run_object_research(provider, store, *, scope: Scope, attempt: UUID, m
                         raise PermissionError("The exact stored version could not be pinned")
                     return ref
                 refs[name] = await _bounded_io(publish)
+            finish("publish", started)
             await gate()
+    if timings is not None:
+        logging.getLogger(__name__).warning(
+            "Native timing ns: copy=%d launch=%d stage=%d command=%d spool=%d destroy=%d publish=%d",
+            *(timings[phase] for phase in ("copy", "launch", "stage", "command", "spool", "destroy", "publish")),
+        )
     return ObjectGuestResult(version_sha256,environment.environment_sha256,
         fingerprint({"schema":"object-research-input-v1","datasets":[data.canonical()]}),
         refs["predictions.json"],refs.get("model.bin"),elapsed,size,log_digest,telemetry)

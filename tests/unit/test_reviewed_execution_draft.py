@@ -156,6 +156,108 @@ class ReviewedDraftTests(TestCase):
         self.assertFalse(body.require_objective_completeness)
         self.assertFalse(catalog._save_plan.call_args.kwargs["require_python_plan_review"])
 
+    def test_clearing_explicit_pending_python_preserves_guidance_and_drops_execution_scope(self):
+        from research.kernel import Problem
+
+        source = uuid4()
+        original = ResearchPlan(id=uuid4(), objective="Compare recovery methods without running code.",
+            domain="auto", requested_domain="greenfield_engineering", next_action="Interpret", state="needs_input",
+            plan_sha256="a" * 64, objective_review_pending=True, python_evaluation_draft=True,
+            experiment_required=True, generate_workspace=True, require_objective_completeness=True,
+            python_plan_review_required=True, constraints=["Preserve the evidence."],
+            source_version_ids=[source], external_references=["Retained design note"])
+        catalog = Mock()
+        catalog.read.return_value = original
+        fields = dict(objective=original.objective, plan_sha256=original.plan_sha256,
+                      clear_python_evaluation=True, constraints=["Do not collect new data."])
+        PostgresResearchIntake.revise(catalog, Mock(), Mock(), original.id, ResearchRevision(**fields), "clear")
+        result = catalog._save_plan.call_args.args[2]
+        self.assertEqual(result.objective, original.objective)
+        self.assertEqual(result.constraints, ["Preserve the evidence.", "Do not collect new data."])
+        self.assertEqual(result.source_version_ids, [source])
+        self.assertEqual(result.external_references, original.external_references)
+        self.assertEqual(result.domain, "auto")
+        for field in ("objective_understanding", "budget_authorization", "dataset_version_id", "reference_baseline_artifact_id",
+                      "python_execution_resources", "python_evaluation_draft", "experiment_required", "generate_workspace",
+                      "require_objective_completeness", "restricted_contract_id"):
+            self.assertFalse(getattr(result, field), field)
+        options = catalog._save_plan.call_args.kwargs
+        self.assertIs(options["previous"], original)
+        self.assertTrue(options["clear_python_evaluation"] and options["objective_changed"])
+        self.assertFalse(options["require_python_plan_review"])
+        catalog._save_plan.reset_mock()
+        for invalid, updates in ((original, {"dataset_version_id": uuid4()}),
+                                 (original, {"generate_workspace": True}),
+                                 (original.model_copy(update={"objective_review_pending": False}), {}),
+                                 (original.model_copy(update={"inferred_python_draft": True}), {})):
+            catalog.read.return_value = invalid
+            with self.assertRaises(Problem) as denied:
+                PostgresResearchIntake.revise(catalog, Mock(), Mock(), original.id,
+                    ResearchRevision(**(fields | updates)), "clear")
+            self.assertEqual(denied.exception.code, "PYTHON_EVALUATION_CLEAR_INVALID")
+        catalog._save_plan.assert_not_called()
+
+    def test_clear_request_fingerprint_distinguishes_reset_and_replays_before_current_plan_checks(self):
+        from contextlib import nullcontext
+        from research.kernel import Problem, Scope
+
+        scope, actor, cursor = Scope.parse(uuid4(), uuid4()), uuid4(), Mock()
+        old = ResearchPlan(id=uuid4(), objective="Compare recovery methods.", domain="auto",
+            next_action="Interpret", state="needs_input", plan_sha256="a" * 64,
+            objective_review_pending=True, python_evaluation_draft=True)
+        saved = old.model_copy(update={"id": uuid4(), "python_evaluation_draft": False, "revision": 2,
+                                       "supersedes_plan_id": old.id, "plan_sha256": "b" * 64})
+        body = ResearchIntake(objective=old.objective)
+        store = PostgresResearchIntake(Mock())
+        store._project = Mock(return_value=nullcontext((cursor, actor)))
+        store._replay_plan = Mock(return_value=saved)
+        store._check_revision = Mock()
+        cursor.fetchone.return_value = ("owner",)
+        base = {"previous": old, "objective_changed": True}
+        for option in ({}, {"clear_python_evaluation": False}, {"clear_python_evaluation": True},
+                       {"clear_python_evaluation": True}):
+            self.assertIs(store._save_plan(scope, Mock(), body, "same-key", **(base | option)), saved)
+        keys = [call.args[1] for call in store._replay_plan.call_args_list]
+        shas = [call.args[2] for call in store._replay_plan.call_args_list]
+        self.assertEqual(len(set(keys)), 1)
+        self.assertEqual(shas[0], shas[1])
+        self.assertEqual(shas[2], shas[3])
+        self.assertNotEqual(shas[0], shas[2])
+        store._check_revision.assert_not_called()
+        self.assertEqual(cursor.execute.call_count, 2)
+        self.assertTrue(all("SELECT role" in query.args[0] for query in cursor.execute.call_args_list))
+        store._replay_plan.reset_mock()
+        cursor.fetchone.return_value = ("developer",)
+        with self.assertRaises(Problem) as denied:
+            store._save_plan(scope, Mock(), body, "same-key", **(base | {"clear_python_evaluation": True}))
+        self.assertEqual((denied.exception.status, denied.exception.code), (403, "PYTHON_EVALUATION_CLEAR_OWNER_REQUIRED"))
+        store._replay_plan.assert_not_called()
+
+    def test_clear_pending_python_rechecks_exact_evaluator_and_automatic_start_authority(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from research.kernel import Problem, Scope
+
+        scope, cursor = Scope.parse(uuid4(), uuid4()), Mock()
+        old = SimpleNamespace(id=uuid4(), plan_sha256="a" * 64)
+        with patch("research.persistence.python_plan_review.read_review") as review, \
+             patch("research.persistence.python_plan_review.read_authorization") as consent:
+            for status, activation in (("approved", None), ("approval_stale", "revoked"), ("pending", None),
+                                       ("declined", None), (None, "authorized"), (None, "started"), (None, "unknown"),
+                                       ("pending", "revoked"), (None, "revoked"), (None, "expired"), (None, None)):
+                with self.subTest(status=status, activation=activation):
+                    review.return_value = SimpleNamespace(status=status) if status else None
+                    consent.return_value = (None, None, None, activation) if activation else None
+                    if status is not None or activation not in (None, "revoked", "expired"):
+                        with self.assertRaises(Problem) as denied:
+                            PostgresResearchIntake._check_python_clear_authority(cursor, scope, old)
+                        self.assertEqual(denied.exception.code, "PYTHON_EVALUATION_CLEAR_AUTHORITY_EXISTS")
+                    else:
+                        PostgresResearchIntake._check_python_clear_authority(cursor, scope, old)
+                    exact = (cursor, (scope.workspace_id, scope.project_id, old.id), old.plan_sha256)
+                    self.assertEqual(review.call_args.args, exact)
+                    self.assertEqual(consent.call_args.args, exact)
+
     def test_resource_revision_preserves_reviewed_experimental_lane(self):
         original = ResearchPlan(id=uuid4(), objective="Predict values and evaluate MAE.",
             domain="exploratory_research", requested_domain="auto", next_action="Review",

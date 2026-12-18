@@ -21,7 +21,7 @@ from research.api.settings import (
     load_settings,
     validate_api_settings,
 )
-from research.development.commands import _web_dev_command, cmd_up
+from research.development.commands import _primary_worker_environment, _web_dev_command, cmd_up
 from research.development.configuration import load_dev_settings, resolve_worker
 from research.development.supervisor import (
     ForegroundProcessJob,
@@ -278,6 +278,19 @@ class AppFactoryAndLocalSessionTests(unittest.TestCase):
 
 
 class SupervisorAndWorkerRegistryTests(unittest.TestCase):
+    def test_native_timing_requires_exact_owner_opt_in_and_only_reaches_execution(self):
+        flag = "RECURSION_LOCAL_NATIVE_TIMING"
+        configured = {"RECURSION_EXISTING_SETTING": "keep"}
+        for value in (None, "", "0", "true", " 1 ", "1"):
+            owner = {"RECURSION_UNRELATED_SECRET": "not inherited"}
+            if value is not None:
+                owner[flag] = value
+            for worker in ("knowledge", "research", "evaluation", "execution"):
+                with self.subTest(value=value, worker=worker):
+                    expected = configured | ({flag: "1"} if worker == "execution" and value == "1" else {})
+                    self.assertEqual(_primary_worker_environment(worker, configured, owner), expected)
+                    self.assertNotIn(flag, configured)
+
     def test_pid_reuse_guard_refuses_to_kill_unrelated_process(self):
         current_pid = os.getpid()
         real_ct = process_create_time(current_pid)

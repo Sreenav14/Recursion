@@ -503,6 +503,15 @@ class PostgresResearchIntake:
         previous = self.read(scope, who, plan_id)
         if previous.plan_sha256 != revision.plan_sha256:
             raise Problem(409, "PLAN_CHANGED", "Conflict", "Review the current plan before revising it.")
+        clear_python = revision.clear_python_evaluation
+        if clear_python and (not previous.objective_review_pending or not previous.python_evaluation_draft
+                or previous.inferred_python_draft or verify_objective_review is not None or dataset_setup
+                or revision.adopt_specialist_scope or revision.generate_workspace is True
+                or revision.require_objective_completeness is True or revision.budget_authorization is not None
+                or revision.dataset_version_id is not None or revision.reference_baseline_artifact_id is not None
+                or revision.python_execution_resources is not None):
+            raise Problem(422, "PYTHON_EVALUATION_CLEAR_INVALID", "Cannot clear Python evaluation",
+                          "Clear only an explicitly selected Python evaluation on a pending objective, without adding execution inputs or approval.")
         snapshot_id = revision.snapshot_id or previous.snapshot_id
         work_limits = revision.work_limits or previous.work_limits
         generate_workspace = previous.generate_workspace if revision.generate_workspace is None else revision.generate_workspace
@@ -526,7 +535,7 @@ class PostgresResearchIntake:
                           "Use the same objective and snapshot when adopting discovered tests.")
         refresh_setup = False
         refresh_resources = False
-        if (same_inputs and verify_objective_review is None and not revision.adopt_specialist_scope and work_limits == previous.work_limits
+        if (same_inputs and not clear_python and verify_objective_review is None and not revision.adopt_specialist_scope and work_limits == previous.work_limits
             and references == previous.external_references and constraints == previous.constraints
             and generate_workspace == previous.generate_workspace
             and require_completeness == previous.require_objective_completeness and reference_id == prior_reference_id
@@ -562,6 +571,12 @@ class PostgresResearchIntake:
             dataset_id = revision.dataset_version_id
             reference_id = revision.reference_baseline_artifact_id
             resources = revision.python_execution_resources
+        if clear_python:
+            same_objective_inputs = False
+            domain = "repository" if snapshot_id is not None else "auto"
+            generate_workspace = require_completeness = False
+            dataset_id = reference_id = resources = None
+        clear_execution = clear_python or reset_inferred
         understood = (objective_understanding if verify_objective_review is not None else
                       previous.objective_understanding if same_objective_inputs else None)
         body = ResearchIntake(objective=revision.objective, domain=domain, objective_understanding=understood,
@@ -572,20 +587,22 @@ class PostgresResearchIntake:
                               repo_context_id=getattr(previous, "repo_context_id", None),
                               external_references=references,
                               constraints=constraints,
-                              decision_benchmark=previous.decision_benchmark,
-                              restricted_contract_id=previous.restricted_contract.id if previous.restricted_contract else None,
-                              python_evaluation_draft=previous.python_evaluation_draft and not reset_inferred,
-                              experiment_required=previous.experiment_required and not reset_inferred,
+                              decision_benchmark=None if clear_python else previous.decision_benchmark,
+                              restricted_contract_id=(previous.restricted_contract.id
+                                                      if previous.restricted_contract and not clear_python else None),
+                              python_evaluation_draft=previous.python_evaluation_draft and not clear_execution,
+                              experiment_required=previous.experiment_required and not clear_execution,
                               generate_workspace=generate_workspace,
                               require_objective_completeness=require_completeness,
                               attachments_note=previous.attachments_note,
-                              budget_authorization=revision.budget_authorization or previous.budget_authorization)
+                              budget_authorization=None if clear_python else revision.budget_authorization or previous.budget_authorization)
         if verify_objective_review is not None:
             verify_objective_review(body)
         return self._save_plan(scope, who, body, key, previous=previous,
                                objective_changed=not same_objective_inputs, dataset_setup=dataset_setup, refresh_setup=refresh_setup, refresh_resources=refresh_resources,
                                adopt_scope=revision.adopt_specialist_scope,
-                               require_python_plan_review=previous.python_plan_review_required and not reset_inferred)
+                               require_python_plan_review=previous.python_plan_review_required and not clear_execution,
+                               clear_python_evaluation=clear_python)
 
     @staticmethod
     def _check_revision(cursor, scope, previous):
@@ -609,6 +626,25 @@ class PostgresResearchIntake:
                           "Finish the active research run before revising it. Bundled and retrieval runs keep their original plans.")
 
     @staticmethod
+    def _require_python_clear_owner(cursor, scope, actor):
+        cursor.execute("SELECT role FROM ar.memberships WHERE (workspace_id,user_id)=(%s,%s)",
+                       (scope.workspace_id, actor))
+        if cursor.fetchone() != ("owner",):
+            raise Problem(403, "PYTHON_EVALUATION_CLEAR_OWNER_REQUIRED", "Forbidden",
+                          "Only the current workspace owner can clear Python evaluation.")
+
+    @staticmethod
+    def _check_python_clear_authority(cursor, scope, previous):
+        from .python_plan_review import read_authorization, read_review
+
+        identity = (scope.workspace_id, scope.project_id, previous.id)
+        review = read_review(cursor, identity, previous.plan_sha256)
+        authorization = read_authorization(cursor, identity, previous.plan_sha256)
+        if review is not None or (authorization is not None and authorization[3] not in ("expired", "revoked")):
+            raise Problem(409, "PYTHON_EVALUATION_CLEAR_AUTHORITY_EXISTS", "Python evaluation setup already requested",
+                          "Clear Python before requesting independent review. A draft with a review request or active automatic-start authorization cannot be reset here.")
+
+    @staticmethod
     def _replay_plan(cursor, identity, request_sha, legacy_request_sha=None):
         cursor.execute("""
             SELECT request_sha256, plan FROM ar.research_intakes WHERE (workspace_id, project_id, id) = (%s, %s, %s)
@@ -623,7 +659,8 @@ class PostgresResearchIntake:
         return ResearchPlan.model_validate_json(json.dumps(saved[1]))
 
     def _save_plan(self, scope, who, body, key, *, previous=None, adopt_scope=False,
-                   require_python_plan_review=False, objective_changed=False, dataset_setup=False, refresh_setup=False, refresh_resources=False):
+                   require_python_plan_review=False, objective_changed=False, dataset_setup=False, refresh_setup=False,
+                   refresh_resources=False, clear_python_evaluation=False):
         review_pending = (body.objective_understanding is None and body.fixture is None and
                           (previous is None or previous.objective_review_pending or objective_changed))
         requested_limits = body.work_limits
@@ -729,6 +766,8 @@ class PostgresResearchIntake:
                 "require_objective_completeness")}
             if requested_limits is None:
                 request.pop("work_limits", None)
+        if clear_python_evaluation:
+            request["clear_python_evaluation"] = True
         request_sha = fingerprint(request)
         legacy_request_sha = fingerprint(request | {"generate_workspace": True}) if legacy_implicit_workspace else None
         if body.snapshot_id is not None and method != "repository":
@@ -739,6 +778,8 @@ class PostgresResearchIntake:
             raise Problem(422, "FIXTURE_PLAN_MISMATCH", "Validation Failed",
                           "Use the selected bundled objective without an uploaded snapshot.")
         with self._project(scope, who, write=True) as (cursor, actor):
+            if clear_python_evaluation:
+                self._require_python_clear_owner(cursor, scope, actor)
             plan_id = uuid5(NAMESPACE_URL, fingerprint(["recursion:research-intake", *map(str, scoped),
                                                         str(actor), key]))
             identity = (*scoped, plan_id)
@@ -944,13 +985,18 @@ class PostgresResearchIntake:
         with self._project(scope, who, write=True) as (cursor, current_actor):
             if current_actor != actor:
                 raise Problem(409, "ACTOR_CHANGED", "Conflict", "The authorized account changed.")
+            if clear_python_evaluation:
+                self._require_python_clear_owner(cursor, scope, current_actor)
             if previous is not None:
                 if (saved := self._replay_plan(cursor, identity, request_sha, legacy_request_sha)) is not None:
                     return saved
                 self._check_revision(cursor, scope, previous)
-                if refresh_setup and not self._unstarted_plan(cursor, scope, previous.id):
+                if (refresh_setup or clear_python_evaluation) and not self._unstarted_plan(cursor, scope, previous.id):
                     raise Problem(409, "RESEARCH_PLAN_ALREADY_STARTED", "Conflict",
-                                  "Evaluation setup cannot be refreshed after research has started.")
+                                  ("Python evaluation cannot be cleared after research has started." if clear_python_evaluation
+                                   else "Evaluation setup cannot be refreshed after research has started."))
+                if clear_python_evaluation:
+                    self._check_python_clear_authority(cursor, scope, previous)
                 if refresh_resources and self._refresh_resource_proposal(cursor, scope, previous) != body.python_execution_resources:
                     raise Problem(409, "RESEARCH_RESOURCE_REFRESH_CHANGED", "Conflict",
                                   "The exact resource proposal or authorization changed. Reopen the current plan.")

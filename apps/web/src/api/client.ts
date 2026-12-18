@@ -209,7 +209,7 @@ export class ApiClient {
   async reviseResearchPlan(scope: ProjectScope, plan: ResearchPlan, objective: string, key: string,
     snapshotId?: string, adoptSpecialistScope = false,
     guidance?: Pick<ResearchIntakeInput, "dataset_version_id" | "constraints" | "external_references" |
-      "generate_workspace" | "objective_understanding" | "interpretation_receipt">): Promise<ResearchPlan> {
+      "generate_workspace" | "objective_understanding" | "interpretation_receipt"> & { clear_python_evaluation?: true }): Promise<ResearchPlan> {
     return (await this.request<ResearchPlan>(`${projectBase(scope)}/research/intakes/${encodeURIComponent(plan.id)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json", "Idempotency-Key": key },

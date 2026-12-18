@@ -304,7 +304,8 @@ def revalidate_citation_audit(study):
 
 def objective_summary(study, history):
     """Treat quotation matches as traceability checks, never as proof of a claim."""
-    retained = {source["id"] for source in _retained_sources(study) if source.get("id")}
+    retained_sources = tuple(_retained_sources(study))
+    retained = {source["id"] for source in retained_sources}
     missing = [row["resource"] for row in study.get("resource_matches", [])
                if row.get("required") and row.get("status") != "evaluator_input" and retained.isdisjoint(row.get("source_ids") or []) and row.get("resource")]
     projected = revalidate_citation_audit(study)
@@ -319,6 +320,11 @@ def objective_summary(study, history):
         decision["next_step"] = "Supply the missing required resources or revise the scope. " + decision["next_step"]
     if claims:
         limits.append("A matching quotation establishes the wording of a passage. Its relevance and interpretation still require review.")
+    if any(source.get("source_kind") == "pdf_extracted_passage" for source in retained_sources):
+        limits.append(
+            "A matching quotation from a retained PDF excerpt verifies wording on its identified page, "
+            "not full-document review or independent validation."
+        )
     if unchecked:
         decision["next_step"] += " Check unmatched quotations against the original sources."
     undelivered = [row["resource"] for row in study.get("resource_matches", [])

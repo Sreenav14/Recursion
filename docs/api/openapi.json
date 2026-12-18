@@ -7000,6 +7000,11 @@
             ],
             "title": "Budget Authorization"
           },
+          "clear_python_evaluation": {
+            "default": false,
+            "title": "Clear Python Evaluation",
+            "type": "boolean"
+          },
           "constraints": {
             "items": {
               "maxLength": 1000,
