@@ -388,9 +388,15 @@ def _score(need, source, *, adaptive=False, objective="", lead=False):
 
 
 def _valid(source):
-    text = source.get("excerpt")
-    return (bool(source.get("id")) and isinstance(text, str) and bool(text.strip())
-            and sha256(text.encode()).hexdigest() == source.get("excerpt_sha256"))
+    if not isinstance(source, dict):
+        return False
+    identity, text = source.get("id"), source.get("excerpt")
+    if not isinstance(identity, str) or not identity.strip() or not isinstance(text, str) or not text.strip():
+        return False
+    try:
+        return sha256(text.encode()).hexdigest() == source.get("excerpt_sha256")
+    except UnicodeEncodeError:
+        return False
 
 
 def acquire_evidence(plan, gather, collect_public, alive, *, adaptive=False, bound=()):

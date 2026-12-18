@@ -303,7 +303,8 @@ class ObjectiveReportTests(unittest.TestCase):
         self.assertEqual(summary["previous_development_result"]["comparison"]["candidate"], 6.5)
         self.assertIn("No final selection", " ".join(summary["limitations"]))
 
-        for specific_reason in ("revision_diagnostics_arrived_after_queue", "revision_authorization_unavailable"):
+        for specific_reason in ("revision_diagnostics_arrived_after_queue", "revision_authorization_unavailable",
+                                "revision_request_changed"):
             with self.subTest(reason=specific_reason):
                 scored_parent = first | {"stopping_reason": specific_reason,
                                          "revision_decision": {"action": "stop", "reason": specific_reason}}

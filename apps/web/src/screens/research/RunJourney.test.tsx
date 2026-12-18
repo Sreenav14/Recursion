@@ -194,6 +194,7 @@ it.each([
   ["revision_request_not_completed", "The revision did not complete."],
   ["revision_diagnostics_arrived_after_queue", "A workspace diagnostic changed after the revision was queued."],
   ["revision_authorization_unavailable", "Revision authorization was unavailable when the worker picked it up."],
+  ["revision_request_changed", "The planned revision no longer matched the queued request."],
 ])("keeps the last verified comparison without presenting %s as success", (reason, explanation) => {
   const lane = { status: "succeeded", attempt: 1, evidence: null, error: null } as const;
   const run: ResearchRun = {
@@ -273,11 +274,15 @@ it("labels cached stage and verified scores as last recorded when the run refres
   };
   const { rerender } = render(<RunJourney run={run} path="/research/test" experimentRequested stale />);
   expect(screen.getByText("Last recorded status")).toBeVisible();
+  expect(screen.getByText("Check the connection before acting on this last recorded status.")).toBeVisible();
+  expect(screen.getByRole("link", { name: "Inspect last recorded sandbox run" })).toHaveAttribute("href", "/research/test?view=sandboxes");
+  expect(screen.queryByText("Follow the stage that's active now.")).not.toBeInTheDocument();
   expect(screen.getByRole("status")).toHaveTextContent(/last successful check/);
   expect(screen.getByRole("heading", { name: "Sandbox run in progress" })).toBeVisible();
   expect(within(screen.getByLabelText("Latest verified scores")).getByText("11 / 16")).toBeVisible();
   rerender(<RunJourney run={run} path="/research/test" experimentRequested />);
   expect(screen.queryByText("Last recorded status")).not.toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Follow sandbox run" })).toBeVisible();
   expect(screen.queryByText(/Could not refresh this run/)).not.toBeInTheDocument();
 });
 

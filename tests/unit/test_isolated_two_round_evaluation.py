@@ -82,7 +82,21 @@ class IsolatedTwoRoundEvidenceTests(TestCase):
             with self.subTest(score=score, threshold=threshold):
                 revised = self.round("c", score)
                 args = self.fixture.scope, self.plan, self.first, revised
-                kwargs = {"parent_version": "b" * 64, "minimum_improvement": threshold}
+                kwargs = {"parent_version": "b" * 64, "minimum_improvement": threshold,
+                          "evaluator_build_before": "7" * 64, "evaluator_build_after": "7" * 64}
                 verify_second_round_selection(*args, **kwargs, disposition=expected)
                 with self.assertRaisesRegex(ValueError, "stored disposition"):
                     verify_second_round_selection(*args, **kwargs, disposition=retain if expected == keep else keep)
+
+    def test_selection_rejects_missing_malformed_or_changed_evaluator_build(self):
+        for before, after, error in ((None, "7" * 64, "require exact SHA-256"),
+                                     ("7" * 64, "7" * 40, "require exact SHA-256"),
+                                     ("0" * 64, "0" * 64, "require exact SHA-256"),
+                                     ("7" * 64, "8" * 64, "build changed")):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                verify_second_round_selection(
+                    self.fixture.scope, self.plan, self.first, self.second,
+                    parent_version="b" * 64, minimum_improvement=1.0,
+                    disposition={"action": "keep_candidate", "reason": "development_improvement_threshold_met"},
+                    evaluator_build_before=before, evaluator_build_after=after,
+                )

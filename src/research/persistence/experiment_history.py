@@ -15,6 +15,7 @@ _TERMINAL = {"completed", "failed", "cancelled"}
 _REVISION_FAILURE_REASONS = {
     "object_revision_late_diagnostics": "revision_diagnostics_arrived_after_queue",
     "object_revision_binding_unavailable": "revision_authorization_unavailable",
+    "object_revision_request_changed": "revision_request_changed",
 }
 
 
@@ -63,7 +64,7 @@ def object_feedback_history(cursor, scope, plan_id, comparison):
 
 
 def _specific_revision_failure_reason(cursor, scope, plan_id, comparison, numeric):
-    """Resolve only two known error codes for the exact independent first-round score."""
+    """Resolve only known error codes for the exact independent first-round score."""
     from ..orchestration.object_research_revision import OBJECT_REVISION_JOB_TYPE, object_revision_operation
 
     baseline, candidate = numeric["baseline_receipt_sha256"], numeric["candidate_receipt_sha256"]

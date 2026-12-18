@@ -153,7 +153,8 @@ def work_object_model_feedback(connect, scope, owner, checkpoint_context, *, obj
         stage = "prepare_revision_request"
         _, comparison, evaluation, operation, digest, args = _prepare(scope, current, objective_runtime)
         if job.operation_key != operation or digest != binding["request_sha256"]:
-            raise RouteIneligibleError("Object revision input differs from the queued request.")
+            queue.finish(job.id, owner, job.fencing_token, "cancelled", error_code="object_revision_request_changed")
+            return True
         calls = ObjectiveModelCalls(queue, scope, plan, job, owner, objective_runtime,
                                     metered_enabled=metered_enabled, object_revision=True, revision_diagnostic=diagnostic)
         reason = "model_stopped_or_no_admissible_revision"

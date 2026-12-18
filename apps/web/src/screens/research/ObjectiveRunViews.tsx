@@ -96,6 +96,8 @@ export function revisionFailureDetail(reason?: string | null): string | undefine
       return "The revision did not complete. No revised candidate was scored.";
     case "revision_diagnostics_arrived_after_queue":
       return "A workspace diagnostic changed after the revision was queued. No revised candidate was scored.";
+    case "revision_request_changed":
+      return "The planned revision no longer matched the queued request. No revised candidate was scored.";
     case "revision_authorization_unavailable":
       return "Revision authorization was unavailable when the worker picked it up. No revised candidate was scored.";
   }

@@ -52,7 +52,9 @@ docker compose down
 
 Compose builds MinIO from the pinned release and stores data in the dedicated `minio-data` volume. The internal S3 endpoint is `http://object-store:9000`. `storage-init` creates the five private buckets and verifies signed access and versioning. For data in a previous object store, follow the migration procedure before switching consumers. [Storage decision](docs/adr/0001-local-s3-storage.md)
 
-### M1 and M2 integration checks
+### Legacy M1 and M2 Compose checks (not a release gate)
+
+Do not run the legacy schema harness against a fresh or primary database as a release check. It invokes a direct Alembic upgrade to head, which does not apply the local primary runtime-owner prerequisites before 0112. The clean scratch rehearsal reproduced PostgreSQL SQLSTATE `42704` for that path. The [owner-correct disposable rehearsal](docs/RECURSION_QA_ACCEPTANCE.md) verified schema 0113 and SQL queue/ledger invariants, not a clean full Compose startup. Use the existing supervisor for normal local work; clean Compose acceptance requires separate verification in an isolated environment.
 
 From the repository root with a working Docker engine, export `RECURSION_MIGRATION_PASSWORD` and `RECURSION_OPENSEARCH_BENCHMARK_PASSWORD` in the current shell. Use the same values in `.env` if they are defined there. The migration password enters the Postgres bootstrap process through the environment. The benchmark runner receives its scoped password through Compose.
 

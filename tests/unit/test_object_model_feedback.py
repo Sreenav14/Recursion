@@ -124,6 +124,37 @@ class ObjectModelFeedbackTests(TestCase):
         checkpoint.assert_not_called()
         queue.maintain_lease.assert_not_called()
 
+    def test_settled_late_diagnostic_changes_pin_and_cancels_before_dispatch(self):
+        from hashlib import sha256
+
+        from research.persistence.object_model_feedback import work_object_model_feedback
+
+        runtime, checkpoint, queue, cursor = Mock(plan_route_id="existing-route"), Mock(), Mock(), Mock()
+        runtime.gateway.operation_digest.side_effect = lambda route, request: sha256(
+            request.structured_input.encode("utf-8")
+        ).hexdigest()
+        _, _, _, operation, original_digest, _ = _prepare(self.scope, self.context, runtime)
+        runtime.gateway.operation_digest.reset_mock()
+        job = Mock(id=uuid4(), fencing_token=7, payload={"plan_id": str(self.plan)}, operation_key=operation)
+        queue._transaction.side_effect = lambda: nullcontext(cursor)
+        queue._claim.return_value = job
+        cursor.fetchone.side_effect = [(True,), (self.context,), ({"request_sha256": original_digest},), (self.context,)]
+        settled = {"version_sha256": self.context["prior_version"], "operation": "python_syntax",
+                   "status": "succeeded", "receipt": {"status": "passed"}}
+        module = "research.persistence.object_model_feedback"
+        with (patch(module + ".PostgresJobs", return_value=queue),
+              patch(module + ".WorkspaceGuestChecks.read", side_effect=[[], [settled]]),
+              patch(module + ".ObjectiveModelCalls") as calls):
+            self.assertTrue(work_object_model_feedback(Mock(), self.scope, "test-owner", checkpoint,
+                                                       objective_runtime=runtime))
+        before, after = runtime.gateway.operation_digest.call_args_list
+        self.assertNotEqual(before.args[1].structured_input, after.args[1].structured_input)
+        queue.finish.assert_called_once_with(job.id, "test-owner", 7, "cancelled",
+                                             error_code="object_revision_request_changed")
+        calls.assert_not_called()
+        checkpoint.assert_not_called()
+        queue.maintain_lease.assert_not_called()
+
     def test_real_worker_graph_and_local_admission_ledger_reach_synthetic_transport(self):
         self._exercise_real_graph()
 

@@ -532,3 +532,12 @@ The lane mapping is the existing six-owner crosswalk above. Schedule independent
 - Separate approval requested for one disposable, read-only browser rehearsal with one synthetic draft and cleanup. It will not authorize an existing-stack restart, workers, model usage, or a two-round research campaign.
 
 - [GitHub Actions 50223909865](https://github.com/Sreenav14/Recursion/actions/runs/50223909865) on `ad04c024ddb2f5f9130934bfbc487e9b3ef9b2c5`: 1,622 Python tests run / 1,619 passed / 3 skipped, 332 frontend tests passed; TypeScript caught an unsupported Testing Library locator option in the new viewer test. Corrected the exact accessible-name assertion; targeted test and TypeScript now pass locally. No live changes or rehearsal started.
+
+- [GitHub Actions 50224204924](https://github.com/Sreenav14/Recursion/actions/runs/50224204924) passed on `2d15615a66970d4e695e106cd06fad9dd021fe4a`: Python 1,622 run (1,619 passed, 3 skipped), frontend 332 passed, production build and 0113 migration checks passed, zero failures. Still no live browser or worker run; disposable read-only runtime approval is pending.
+
+### Release-candidate follow-up (offline)
+
+- Fixed revision request drift when a late diagnostic settles between queueing and claim: the worker cancels before checkpoint or model admission and records a stable reason. This reproduces a distinct deterministic defect, not the archived STAB-030 root cause. No second live score or restart receipt was created.
+- Fixed stale active-run guidance and fail-closed retained-evidence validation. Added an acceptance-only check for a stable independently observed evaluator build; cohort identity alone did not prove evaluator-build identity.
+- Tightened disposable cleanup validation for the exact stopped fixture container. A fresh scoped browser read and real cleanup are still open. The legacy direct Compose migration harness skips the 0112 runtime-owner prerequisites and is not a release gate; base and development overlay configuration passed without starting services.
+- Focused offline evidence: 14 revision/boundary tests, 31 retained-evidence/evaluator tests, 19 disposable UI tests, 29 RunJourney tests, frontend typecheck and one Docker context test passed. Preserve earlier green CI as the baseline, not as validation of this unpushed batch.

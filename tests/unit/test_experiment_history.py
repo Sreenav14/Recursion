@@ -73,6 +73,7 @@ class ExperimentHistoryTests(TestCase):
         operation = object_revision_operation(scope, self.plan, comparison, evaluation, 1)
         for stored, public in (("object_revision_late_diagnostics", "revision_diagnostics_arrived_after_queue"),
                                ("object_revision_binding_unavailable", "revision_authorization_unavailable"),
+                               ("object_revision_request_changed", "revision_request_changed"),
                                ("old_or_unknown", None), (None, None)):
             with self.subTest(stored=stored):
                 cursor = Mock()

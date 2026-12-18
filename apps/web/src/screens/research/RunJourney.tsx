@@ -231,7 +231,8 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
         : experimentRequested ? "Planning, running code, and independently scoring it are separate steps."
         : "Reviewing criteria is not the same as measuring an experiment.";
   const focusStage = !interrupted ? current ?? failure : undefined;
-  const next = finishedReview ? (partialReview ? "Open findings to review available evidence and what remains unresolved." : liveReview ? "Check which ideas have supporting evidence." : "Review the saved findings before planning more work.")
+  const next = stale ? "Check the connection before acting on this last recorded status."
+    : finishedReview ? (partialReview ? "Open findings to review available evidence and what remains unresolved." : liveReview ? "Check which ideas have supporting evidence." : "Review the saved findings before planning more work.")
     : state === "paused" ? "Resume from the run controls when you're ready."
     : cleanupPending ? "Wait for the sandbox cleanup receipt. Earlier verified results remain available." : state === "cancelled" ? "Review the saved stages. No further work is scheduled."
     : setup || (focusStage === prep && prep.state === "blocked") ? prep.detail
@@ -265,7 +266,7 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
         {focusStage?.view && <Link to={researchRecordPath(path, focusStage.view)}
           className="inline-flex min-h-11 items-center gap-1 text-sm font-medium underline underline-offset-2">
           {focusStage === sandbox && sandbox.state === "blocked" ? "Inspect sandbox requirements" :
-            (current ? "Follow " : "Inspect ") + focusStage.label.toLowerCase()}<ArrowRight size={13} aria-hidden="true" />
+            (stale ? "Inspect last recorded " : current ? "Follow " : "Inspect ") + focusStage.label.toLowerCase()}<ArrowRight size={13} aria-hidden="true" />
         </Link>}
       </div>
     </header>

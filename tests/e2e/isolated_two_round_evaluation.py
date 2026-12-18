@@ -102,8 +102,13 @@ def verify_two_rounds(scope, plan_id, earlier, successor, *, parent_version):
 
 
 def verify_second_round_selection(scope, plan_id, earlier, successor, *, parent_version,
-                                  minimum_improvement, disposition):
-    """Check the stored decision against the original approved threshold, not score order alone."""
+                                  minimum_improvement, disposition, evaluator_build_before,
+                                  evaluator_build_after):
+    """Check supplied build observations and the decision, not runtime or persistence."""
+    if not all(_digest(value) and value != "0" * 64 for value in (evaluator_build_before, evaluator_build_after)):
+        raise ValueError("Both observed evaluator builds require exact SHA-256 digests.")
+    if evaluator_build_before != evaluator_build_after:
+        raise ValueError("The observed evaluator build changed during the two-round QA.")
     verify_two_rounds(scope, plan_id, earlier, successor, parent_version=parent_version)
     if type(minimum_improvement) not in (int, float) or not 0 <= minimum_improvement <= MAX_ABS_NUMERIC_VALUE:
         raise ValueError("Missing bounded approved improvement threshold.")

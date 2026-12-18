@@ -27,6 +27,17 @@ def passage(text):
 
 
 class AcquisitionTests(unittest.TestCase):
+    def test_malformed_retained_records_do_not_displace_valid_evidence(self):
+        from research.kernel.research_contracts import InvestigationNeed
+        from research.knowledge.requirement_evidence import match_resources
+
+        need = InvestigationNeed(kind="project_knowledge", resource="Durability recovery", purpose="Check durability", required=True)
+        good = passage("Durability recovery requires a persisted checkpoint.")
+        malformed = [None, good | {"id": ["chunk"]}, good | {"excerpt": chr(0xD800)},
+                     good | {"excerpt": "Changed after hashing."}]
+        self.assertEqual(match_resources([need], [*malformed, good])[0]["source_ids"], [good["id"]])
+        self.assertEqual(match_resources([need], malformed)[0]["status"], "no_match")
+
     def test_public_reference_needs_retrieval_provenance(self):
         study = plan(("Crash recovery", True)) | {"objective": "Compare recovery protocols"}
         study["objective_understanding"]["interpretation"]["needs"][0]["kind"] = "public_reference"
