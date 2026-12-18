@@ -353,7 +353,8 @@ it("saves a Python-scoped pending objective without contacting an available mete
     generate_workspace: true, require_objective_completeness: true, snapshot_id: null,
     work_limits: { max_stages: 4, max_elapsed_seconds: 900 },
   }), expect.any(String));
-  const request = client.createResearchPlan.mock.calls[0][1];
+  const request = client.createResearchPlan.mock.calls[0]?.[1];
+  expect(request).toBeDefined();
   expect(request).not.toHaveProperty("interpretation_receipt");
   expect(request).not.toHaveProperty("objective_understanding");
   expect(request).not.toHaveProperty("budget_authorization");
