@@ -62,6 +62,20 @@ class DatasetDiscoveryTests(TestCase):
             ("You must not ever create synthetic data.", False, True),
             ("If real data is unavailable, use synthetic data.", False, False),
             ("Use synthetic data only when the owner approves.", False, False),
+            ("Can we use synthetic data?", False, False),
+            ("Explain why researchers use synthetic data.", False, False),
+            ("I wonder whether we use synthetic data.", False, False),
+            ("Write a guide explaining how researchers use synthetic data.", False, False),
+            ("Build a model that explains why other researchers are using synthetic data.", False, False),
+            ("Please use synthetic data.", True, False),
+            ("You may use synthetic data.", True, False),
+            ("I explicitly authorize you to generate synthetic data.", True, False),
+            ("Build a movie recommender using synthetic data offline.", True, False),
+            ("Should we use synthetic data", False, False),
+            ("Use synthetic data only with my approval.", False, False),
+            ("Use synthetic data only as a last resort.", False, False),
+            ("Prefer to use synthetic data.", False, False),
+            ("Refrain from using synthetic data.", False, True),
             ("No reserved holdout rows; create synthetic data.", True, False),
             ("Do not generate or use synthetic data.", False, True),
             ("Use synthetic data. Never create new synthetic data.", True, True),
@@ -81,6 +95,21 @@ class DatasetDiscoveryTests(TestCase):
                     if affirmative or not denied:
                         self.assertIsNone(selected)
 
+    def test_only_complete_user_constraints_and_clarifications_authorize_generation(self):
+        from research.evaluation.dataset_discovery import SyntheticMovies
+
+        draft = plan("Build a movie recommender. Can we use synthetic data?")
+        draft.objective_understanding.interpretation.explicit_constraint_quotes = ["use synthetic data"]
+        draft.objective_understanding.interpretation.declared_constraints = ["Use synthetic data."]
+        self.assertIsNone(public_development_source(draft))
+        draft.objective_understanding.clarification_answers = [
+            SimpleNamespace(answer="Yes. Use synthetic data.") ]
+        self.assertIs(public_development_source(draft), SyntheticMovies)
+        draft.constraints = ["Refrain from using synthetic data."]
+        self.assertIsNone(public_development_source(draft))
+        approved = plan("Build a movie recommender.", constraints=["Use synthetic data."])
+        self.assertIs(public_development_source(approved), SyntheticMovies)
+
     def test_reviewed_denial_or_unmet_condition_cannot_enable_synthetic_retrieval(self):
         objective = "Compare memory retrieval strategies."
         for answer in ("If measured logs are unavailable, create synthetic sessions.",
@@ -97,6 +126,10 @@ class DatasetDiscoveryTests(TestCase):
                 self.assertIsInstance(public_development_source(plan(objective + f" Please {action}.", [])),
                                       RetrievalSource)
                 self.assertIsNone(public_development_source(plan(objective + f" If approved, {action}.", [])))
+                self.assertIsNone(public_development_source(plan(objective + f" Can we {action}?", [])))
+                self.assertIsNone(public_development_source(plan(objective + f" Explain why teams {action}.", [])))
+                self.assertIsNone(public_development_source(plan(objective + f" I wonder whether teams {action}.", [])))
+                self.assertIsNone(public_development_source(plan(objective + f" Please {action} only as a fallback.", [])))
                 self.assertIsNone(public_development_source(plan(
                     objective + f" Please do not, under any circumstances, {action}.", [])))
         draft = plan(objective + " Create synthetic sessions.", [])

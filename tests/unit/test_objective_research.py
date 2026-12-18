@@ -18,10 +18,23 @@ from research.experiments.workspace import ExperimentalWorkspace
 from research.api.settings import local_objective_models_enabled
 from research.knowledge.public_references import collect_public_references
 from research.orchestration.objective_research import checkpointed_objective_study, conduct_objective_study, ObjectiveProposal, SpecialistResult, WorkspaceSpecialistResult, prioritize_hypotheses
+from research.orchestration.objective_research import eligible_objective_specialists
 from research.persistence.objective_model_calls import ObjectiveModelCalls
 
 
 class ObjectiveResearchTests(unittest.TestCase):
+    def test_specialist_identity_ignores_model_whitespace_without_rewriting_assignment(self):
+        primary = SimpleNamespace(role="Evidence reviewer", question="Does the proof terminate?", profile="research")
+        duplicate = SimpleNamespace(role="EVIDENCE  reviewer", question="Does the proof\nterminate?", profile="research")
+        distinct = SimpleNamespace(role=primary.role, question="Does the proof cover the empty graph?", profile="research")
+        denied = SimpleNamespace(role="Other reviewer", question=primary.question, profile="not-approved")
+        specs, seen = eligible_objective_specialists(
+            SimpleNamespace(specialists=[primary, duplicate, distinct, denied]),
+            SimpleNamespace(model_profiles={"research"}),
+        )
+        self.assertEqual(specs, [primary, distinct])
+        self.assertEqual(len(seen), 2)
+
     def test_checkpointed_objective_reuses_reference_snapshot_and_terminal_receipt(self):
         from langgraph.checkpoint.memory import InMemorySaver
 

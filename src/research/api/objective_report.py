@@ -1,4 +1,5 @@
 """Derive a decision aid from the same scoped evidence as the objective export."""
+from hashlib import sha256
 from math import isfinite, ulp
 import re
 
@@ -241,6 +242,14 @@ def revalidate_citation_audit(study):
     for source in _retained_sources(study):
         excerpt = source.get("excerpt")
         if isinstance(excerpt, str):
+            # Legacy records without a digest can still be checked as text.
+            # A receipt that claims a digest must retain the exact bytes.
+            if "excerpt_sha256" in source:
+                try:
+                    if sha256(excerpt.encode("utf-8")).hexdigest() != source["excerpt_sha256"]:
+                        continue
+                except UnicodeEncodeError:
+                    continue
             excerpts_by_id.setdefault(source["id"], []).append(excerpt)
     audits = []
     for audit in study["citation_audit"]:

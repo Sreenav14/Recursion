@@ -79,9 +79,10 @@ class RetrievalSource:
         return _encode({"source": source, "features": features, "feature_schema": schema, "development_cases": cases})
 
 
-def requests_simulated_histories(instructions):
+def requests_simulated_histories(instructions, *, anchored=False):
     """Recognize the existing legacy generation verbs and resource aliases."""
-    return bool(re.search(r"\b(?:(?:generate|create|construct|use)\s+(?:\w+\s+){0,5}(?:synthetic|simulated)\s+"
+    match = re.match if anchored else re.search
+    return bool(match(r"\b(?:(?:generate|create|construct|use)\s+(?:\w+\s+){0,5}(?:synthetic|simulated)\s+"
                      r"(?:\w+\s+){0,4}(?:data|datasets?|scenarios?|cases|examples|histories|sessions?|records?)"
                      r"|(?:create|generate|construct)\s+(?:\w+\s+){0,5}test scenarios?"
                      r"|(?:simulate|synthesize)\s+(?:\w+\s+){0,4}(?:datasets?|histories|sessions?|records?))\b",

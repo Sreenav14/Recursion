@@ -133,6 +133,21 @@ class HistoryProperties(TestCase):
         self.assertEqual(study["citation_audit"][0]["matching_quotes"], 5)
         self.assertTrue(claims[0]["quote_matched"])
 
+    def test_quote_revalidation_rejects_changed_receipt_bytes_even_when_quote_still_matches(self):
+        from hashlib import sha256
+
+        quote = "The observed result was limited to the tested setting."
+        digest = sha256(quote.encode()).hexdigest()
+        claim = {"evidence_id": "receipt", "quote": quote, "quote_matched": True}
+        source = {"id": "receipt", "excerpt": quote, "excerpt_sha256": digest}
+        for excerpt, expected in ((quote, []), (f"{quote} Altered continuation.", ["receipt"])):
+            with self.subTest(excerpt=excerpt):
+                result = objective_summary({
+                    "citation_audit": [{"claims": [claim]}],
+                    "collected_public_sources": [source | {"excerpt": excerpt}],
+                }, None)
+                self.assertEqual(result.get("unverified_source_ids", []), expected)
+
     def test_replay_oracle(self):
         self.assertEqual(sum(probes(retained).values()), 8)
 

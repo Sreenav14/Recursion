@@ -254,6 +254,17 @@ def _instructions(plan):
     return objective, constraints, _text(objective, *constraints)
 
 
+def _user_source_authority(plan):
+    review = getattr(plan, "objective_understanding", None)
+    # Only the user's complete phrases can authorize generation. Grounded
+    # interpretation metadata can maintain restrictions, not create consent
+    # by repeating a substring separated from its conditional/negated context.
+    return "\n".join(_text(part) for part in (
+        plan.objective, *getattr(plan, "constraints", ()),
+        *(answer.answer for answer in getattr(review, "clarification_answers", ())),
+    ))
+
+
 def requested_development_versions(plan):
     """Extract exact pins only from affirmative instructions written by the user."""
     from uuid import UUID
@@ -287,7 +298,7 @@ def requested_development_versions(plan):
 # fully recognized deny-list clauses for that one check; never strip URLs,
 # public/host restrictions, or mixed lists with unrecognized items.
 _SYNTHETIC_WORD = re.compile(r"\bsynthetic\b")
-_DENIAL = r"(?:do not|don['\u2019]t|not|never|avoid|without|no)"
+_DENIAL = r"(?:do not|don['\u2019]t|not|never|avoid|refrain from|without|no)"
 _SYNTHETIC_VERB = r"(?:us(?:e|ing)|generat(?:e|ing)|creat(?:e|ing)|construct(?:ing)?)"
 _SYNTHETIC_DENIAL = re.compile(
     rf"\b{_DENIAL}\s+(?:{_SYNTHETIC_VERB}(?:(?:\s+(?:and|or)\s+|\s*/\s*){_SYNTHETIC_VERB})?\s+)?"
@@ -298,14 +309,28 @@ _SYNTHETIC_CLAUSE_DENIAL = re.compile(
     r"(?:(?:any|a|new|more|additional)\s+){0,2}synthetic\b"
 )
 _SYNTHETIC_CONDITION = re.compile(
-    r"\b(?:if|unless|provided(?: that)?|assuming(?: that)?|in case|subject to|when|only after)\b"
+    r"\b(?:if|unless|provided(?: that)?|assuming(?: that)?|in case|subject to|when|only after"
+    r"|pending (?:\w+ )?(?:approval|permission|consent)"
+    r"|only with|as (?:a |the )?(?:last resort|fallback)"
+    r"|(?:consider|prefer)(?:ing)? (?:to )?(?:use|using|generate|generating|create|creating)"
+    r"|(?:might|may|could) (?:use|generate|create|simulate|synthesize))\b"
 )
+_SYNTHETIC_QUESTION = re.compile(r"^\s*(?:can|could|should|may|would|do|does|is|are|what|which|whether|how)\b")
 _GENERATION_DENIAL = re.compile(
     rf"\b{_DENIAL}\s+(?:generat(?:e|ing)|creat(?:e|ing)|construct(?:ing)?)"
     r"\s+(?:(?:any|new)\s+)?(?:datasets?|simulated (?:data|scenarios|examples))\b"
 )
-_SYNTHETIC_REQUEST = re.compile(
-    r"\b(?:use|generate|create|construct|using|train on|evaluate (?:on|with))\s+(?:a\s+)?synthetic\b"
+_GENERATION_REQUEST_PREFIX = re.compile(
+    r"^(?:please\s+)?(?:(?:i\s+(?:explicitly\s+)?(?:authorize|permit|approve)\s+(?:you\s+)?to|you\s+may)\s+)?"
+)
+_SYNTHETIC_INPUT = r"synthetic (?:data(?:sets?)?|observations?|examples?|records?|scenarios?|cases?|samples?)\b"
+_SYNTHETIC_DIRECT_REQUEST = re.compile(
+    r"^(?:use|generate|create|construct|train on|evaluate (?:on|with))\s+(?:a\s+)?" + _SYNTHETIC_INPUT
+)
+_SYNTHETIC_ACTIONABLE_REQUEST = re.compile(
+    r"^(?:build|create|construct|design|develop|implement|train|fit|forecast|predict|evaluate|benchmark|measure|test)\s+"
+    r"(?:(?!(?:why|whether|that|how|who|whose|which|where|about)\b)[\w-]+\s+){1,16}"
+    r"using\s+(?:a\s+)?" + _SYNTHETIC_INPUT
 )
 _NON_ACQUISITION_DENIAL = re.compile(
     r"(?:do not|don['’]t|never|avoid|without|no) (?:use )?(.+)"
@@ -319,14 +344,26 @@ _NON_ACQUISITION_ITEMS = (
 
 
 def _source_clauses(text):
-    return re.split(r"[.!?;](?=\s|$)|\n", text)
+    return re.split(r"(?<=[.!?;])\s+|\n", text)
 
 
-def _conditional_synthetic_clause(part):
-    return bool(_SYNTHETIC_WORD.search(part) and _SYNTHETIC_CONDITION.search(part))
+def _non_authorizing_synthetic_clause(part):
+    return bool(part.rstrip().endswith("?") or _SYNTHETIC_QUESTION.match(part)
+                or _SYNTHETIC_CONDITION.search(part))
 
 
-def _source_intent(limits):
+def _affirmative_generation_clause(part, *, legacy=False):
+    request = _GENERATION_REQUEST_PREFIX.sub("", part.strip(), count=1)
+    if _non_authorizing_synthetic_clause(request):
+        return False
+    if legacy:
+        return not re.search(rf"\b{_DENIAL}\b", request) and requests_simulated_histories(request, anchored=True)
+    if _SYNTHETIC_DENIAL.search(request) or _SYNTHETIC_CLAUSE_DENIAL.search(request):
+        return False
+    return bool(_SYNTHETIC_DIRECT_REQUEST.match(request) or _SYNTHETIC_ACTIONABLE_REQUEST.match(request))
+
+
+def _source_intent(limits, *, authority=None):
     parts = _source_clauses(limits)
     remaining = []
     synthetic_denied = any(_SYNTHETIC_DENIAL.search(part) or _SYNTHETIC_CLAUSE_DENIAL.search(part)
@@ -343,11 +380,8 @@ def _source_intent(limits):
     # A positive request conflicts with an explicit prohibition. A name
     # or mere mention of synthetic data never authorizes generation.
     acquisition_limits = " ".join(remaining)
-    positive = any(
-        not _conditional_synthetic_clause(part) and not _SYNTHETIC_CLAUSE_DENIAL.search(part)
-        and _SYNTHETIC_REQUEST.search(_SYNTHETIC_DENIAL.sub("", part))
-        for part in remaining
-    )
+    positive = any(_affirmative_generation_clause(part)
+                   for part in (remaining if authority is None else _source_clauses(authority)))
     return positive, synthetic_denied, acquisition_limits
 
 
@@ -361,15 +395,12 @@ def public_development_source(plan, *, include_catalog=False):
         return None
     needs = required_resources(plan)
     descriptions = [_text(n.resource, n.purpose) for n in needs]
-    generated, synthetic_denied, acquisition_limits = _source_intent(limits)
+    generated, synthetic_denied, acquisition_limits = _source_intent(limits, authority=_user_source_authority(plan))
     retrieval = retrieval_source(objective, limits)
     if retrieval:
-        ambiguous_generation = any(
-            requests_simulated_histories(part)
-            and (_SYNTHETIC_CONDITION.search(part) or re.search(rf"\b{_DENIAL}\b", part))
-            for part in _source_clauses(limits)
-        )
-        if synthetic_denied or ambiguous_generation or any(
+        affirmative_history_request = any(_affirmative_generation_clause(part, legacy=True)
+                                          for part in _source_clauses(objective))
+        if synthetic_denied or not affirmative_history_request or any(
                 re.search(r"\b(?:private|existing|local|real|uploaded|provided|production|proprietary)\b", text)
                for text in descriptions):
             return None
@@ -473,7 +504,7 @@ def source_diagnosis(plan, scope) -> tuple[str, str]:
     needs = required_resources(plan)
     if review and review.interpretation.needs is not None and not needs:
         return "DATASET_REQUIREMENTS_MISSING", "The review identified no required development dataset. Specify the data needed or select a prepared dataset."
-    generated, synthetic_denied, acquisition_limits = _source_intent(limits)
+    generated, synthetic_denied, acquisition_limits = _source_intent(limits, authority=_user_source_authority(plan))
     if generated or not synthetic_denied and (_SYNTHETIC_WORD.search(acquisition_limits) or any(
         re.search(r"\bsynthetic\b", _text(need.resource, need.purpose)) for need in needs
     )):

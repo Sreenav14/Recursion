@@ -308,10 +308,14 @@ def reasoning_task_id(plan_id, index):
     return str(uuid5(plan_id, f"objective-specialist:{index}"))
 
 
+def _specialist_identity(spec):
+    return tuple(" ".join(value.casefold().split()) for value in (spec.role, spec.question))
+
+
 def eligible_objective_specialists(proposal, runtime):
     specs, seen = [], set()
     for spec in proposal.specialists if proposal else []:
-        key = spec.role.casefold(), spec.question.casefold()
+        key = _specialist_identity(spec)
         if key not in seen and spec.profile in runtime.model_profiles:
             seen.add(key)
             specs.append(spec)
@@ -1423,7 +1427,7 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
                         gaps.append((spec, item))
                 if (finding.open_questions and finding.followup and checks
                         and finding.followup.profile in runtime.model_profiles
-                        and (finding.followup.role.casefold(), finding.followup.question.casefold()) not in seen
+                        and _specialist_identity(finding.followup) not in seen
                         and not any(item is check for _, item in gaps for check in checks)):
                     gaps.append((spec, checks[0]))
         if evidence_revision and benchmark:
@@ -1455,7 +1459,7 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
         followup = next((result.followup for task_id, _, _, result, _ in preceding_round if result.followup
                          and (not (durable_grants or share_findings) or task_id == parent_id)
                          and result.followup.profile in runtime.model_profiles
-                         and (result.followup.role.casefold(), result.followup.question.casefold()) not in seen), None)
+                         and _specialist_identity(result.followup) not in seen), None)
         if followup is None and durable_grants:
             decisions.append({"status": "deferred_no_durable_parent_proposal",
                               "parent_specialist_id": parent_id, "prior_audit_sha256": fingerprint(audits)})
@@ -1470,9 +1474,9 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
                           f"Reassess {gap['approach']} and propose a distinct testable improvement. {spec.question}"[:1200]),
                 profile=spec.profile,
             )
-            if (followup.role.casefold(), followup.question.casefold()) in seen:
+            if _specialist_identity(followup) in seen:
                 break
-        seen.add((followup.role.casefold(), followup.question.casefold()))
+        seen.add(_specialist_identity(followup))
         decisions.append({"reason": ("Review the generated workspace and strengthen its proposed tests before isolated execution."
                                       if review_workspace else "Previous evidence checks found a citation gap or a candidate without a development gain."),
                           "role": followup.role, "prior_audit_sha256": fingerprint(audits)})
