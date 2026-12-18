@@ -97,13 +97,41 @@ class HistoryProperties(TestCase):
     def test_unmatched_quotes_never_turn_into_verified_sources(self):
         for flags in product((True, False), repeat=8):
             matched, retained_flags = flags[:4], flags[4:]
-            evidence = [{"id": str(i)} for i, exists in enumerate(retained_flags) if exists]
-            claims = [{"quote_matched": value, "evidence_id": str(i)} for i, value in enumerate(matched)]
+            quotes = [f"Primary measured result for cohort {i} was conclusive." for i in range(4)]
+            evidence = [{"id": str(i), "excerpt": f"Results: {quotes[i]} Limitations follow."}
+                        for i, exists in enumerate(retained_flags) if exists]
+            claims = [{"quote_matched": value, "evidence_id": str(i), "quote": quotes[i]}
+                      for i, value in enumerate(matched)]
             result = objective_summary({"citation_audit": [{"claims": claims}],
                                         "specialists": [{"evidence": evidence}]}, None)
             self.assertEqual(set(result.get("unverified_source_ids", [])),
                              {str(i) for i, value in enumerate(matched) if not (value and retained_flags[i])})
             self.assertNotIn("comparison", result)
+
+    def test_stale_quote_flags_cannot_bypass_current_exact_excerpt(self):
+        from research.api.objective_report import revalidate_citation_audit
+
+        quote = "The primary measured result was not conclusive."
+        evidence = [{"id": "changed", "excerpt": "The primary measured result was conclusive."},
+                    {"id": "correct", "excerpt": quote},
+                    {"id": "missing-excerpt"},
+                    {"id": "short", "excerpt": "Short text only."}]
+        claims = [
+            {"evidence_id": "changed", "quote_matched": True, "quote": quote},
+            {"evidence_id": "missing-excerpt", "quote_matched": True, "quote": quote},
+            {"evidence_id": "correct", "quote_matched": True},
+            {"evidence_id": "short", "quote_matched": True, "quote": "Short text"},
+            {"evidence_id": "correct", "quote_matched": False, "quote": quote},
+            {"evidence_id": "correct", "quote_matched": True, "quote": quote.replace(" ", "  ")},
+        ]
+        study = {"citation_audit": [{"claims": claims, "matching_quotes": 5, "unverified_citations": 1}],
+                 "specialists": [{"evidence": evidence}]}
+        projected = revalidate_citation_audit(study)["citation_audit"][0]
+        self.assertEqual([claim["quote_matched"] for claim in projected["claims"]],
+                         [False, False, False, False, False, True])
+        self.assertEqual((projected["matching_quotes"], projected["unverified_citations"]), (1, 5))
+        self.assertEqual(study["citation_audit"][0]["matching_quotes"], 5)
+        self.assertTrue(claims[0]["quote_matched"])
 
     def test_replay_oracle(self):
         self.assertEqual(sum(probes(retained).values()), 8)

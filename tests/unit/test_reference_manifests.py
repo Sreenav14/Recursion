@@ -174,6 +174,27 @@ class ReferenceManifestTests(unittest.TestCase):
             "Measure Recall@10 on the development observations.", ranking=True), (POPULARITY, None))
 
 
+    def test_comparator_exclusions_do_not_become_approved_recipe_choices(self):
+        seasonal = "Compare against 12-month seasonal lag."
+        cases = (
+            ("Do not compare against 12-month seasonal lag.", None, None, False),
+            (seasonal, None, ["Never use 12-month seasonal lag."], False),
+            (seasonal, [{"answer": "The seasonal lag must not be used."}], None, False),
+            (seasonal + " Instead use a neural network for comparison.", None, None, False),
+            ("Rank items. Do not rank by item counts.", None, None, True),
+            ("Evaluate Recall@10 without a reference.", None, None, True),
+            ("Do not use a median baseline; use a selected external comparator.", None, None, False),
+            ("Evaluate Recall@10.", [{"answer": "Do not use item popularity."}], None, True),
+        )
+        for objective, answers, constraints, ranking in cases:
+            with self.subTest(objective=objective, answers=answers, constraints=constraints):
+                self.assertIsNone(generated_reference_intent(objective, answers, constraints, ranking=ranking))
+                self.assertTrue(requires_selected_reference(objective, answers, constraints))
+        self.assertEqual(generated_reference_intent(
+            seasonal + " Do not open the network.", ranking=False), (SEASONAL_LAG, 12))
+        self.assertEqual(generated_reference_intent(
+            "Rank items. Do not open the network.", ranking=True), (POPULARITY, None))
+
     def monthly_bundle(self):
         observations = {2020 * 12 + i: 400.0 + i for i in range(48)}
         return json.loads(package_monthly_observations(b"test", observations, source=MONTHLY_SOURCE))

@@ -79,17 +79,22 @@ class RetrievalSource:
         return _encode({"source": source, "features": features, "feature_schema": schema, "development_cases": cases})
 
 
+def requests_simulated_histories(instructions):
+    """Recognize the existing legacy generation verbs and resource aliases."""
+    return bool(re.search(r"\b(?:(?:generate|create|construct|use)\s+(?:\w+\s+){0,5}(?:synthetic|simulated)\s+"
+                     r"(?:\w+\s+){0,4}(?:data|datasets?|scenarios?|cases|examples|histories|sessions?|records?)"
+                     r"|(?:create|generate|construct)\s+(?:\w+\s+){0,5}test scenarios?"
+                     r"|(?:simulate|synthesize)\s+(?:\w+\s+){0,4}(?:datasets?|histories|sessions?|records?))\b",
+                     instructions))
+
+
 def retrieval_source(instructions, limits):
     """Only explicit user requests can opt into simulated histories."""
     if not re.search(r"\b(?:retriev\w*|context compression|memory selection)\b", instructions):
         return None
     if not re.search(r"\b(?:memor(?:y|ies)|histories|sessions?|event logs?|records?)\b", instructions):
         return None
-    if not re.search(r"\b(?:(?:generate|create|construct|use)\s+(?:\w+\s+){0,5}(?:synthetic|simulated)\s+"
-                     r"(?:\w+\s+){0,4}(?:data|datasets?|scenarios?|cases|examples|histories|sessions?|records?)"
-                     r"|(?:create|generate|construct)\s+(?:\w+\s+){0,5}test scenarios?"
-                     r"|(?:simulate|synthesize)\s+(?:\w+\s+){0,4}(?:datasets?|histories|sessions?|records?))\b",
-                     instructions):
+    if not requests_simulated_histories(instructions):
         return None
     if re.search(r"\b(?:real|real-world|existing|private|proprietary|production|uploaded|provided|only use|use only)\b"
                  r"|\b(?:no|not|avoid|never|without|do not|don['’]t)\b[^.\n]{0,70}"

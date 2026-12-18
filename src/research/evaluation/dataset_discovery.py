@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 from ..knowledge.requirement_evidence import public_lookup_restricted
 from . import movie_ranking, noaa_monthly_co, noaa_monthly_co2
 from .movie_ranking import SyntheticMovies as SyntheticMovies
-from .synthetic_retrieval import RetrievalSource, retrieval_source
+from .synthetic_retrieval import RetrievalSource, requests_simulated_histories, retrieval_source
 
 # Only installed adapters can supply a destination, authorization rule and parser.
 SOURCES = (noaa_monthly_co, noaa_monthly_co2, movie_ranking, SyntheticMovies)
@@ -287,10 +287,26 @@ def requested_development_versions(plan):
 # fully recognized deny-list clauses for that one check; never strip URLs,
 # public/host restrictions, or mixed lists with unrecognized items.
 _SYNTHETIC_WORD = re.compile(r"\bsynthetic\b")
+_DENIAL = r"(?:do not|don['\u2019]t|not|never|avoid|without|no)"
+_SYNTHETIC_VERB = r"(?:us(?:e|ing)|generat(?:e|ing)|creat(?:e|ing)|construct(?:ing)?)"
 _SYNTHETIC_DENIAL = re.compile(
-    r"\b(?:no|not|without|never|avoid|don['’]t|real|measured)\s+(?:use\s+)?synthetic\b"
+    rf"\b{_DENIAL}\s+(?:{_SYNTHETIC_VERB}(?:(?:\s+(?:and|or)\s+|\s*/\s*){_SYNTHETIC_VERB})?\s+)?"
+    r"(?:(?:any|a|new|more|additional)\s+){0,2}synthetic\b"
 )
-_SYNTHETIC_REQUEST = re.compile(r"\b(?:use|generate|create|with|using|on)\s+(?:a\s+)?synthetic\b")
+_SYNTHETIC_CLAUSE_DENIAL = re.compile(
+    rf"\b{_DENIAL}\b[^.!?;\n]{{0,100}}?\b{_SYNTHETIC_VERB}\s+"
+    r"(?:(?:any|a|new|more|additional)\s+){0,2}synthetic\b"
+)
+_SYNTHETIC_CONDITION = re.compile(
+    r"\b(?:if|unless|provided(?: that)?|assuming(?: that)?|in case|subject to|when|only after)\b"
+)
+_GENERATION_DENIAL = re.compile(
+    rf"\b{_DENIAL}\s+(?:generat(?:e|ing)|creat(?:e|ing)|construct(?:ing)?)"
+    r"\s+(?:(?:any|new)\s+)?(?:datasets?|simulated (?:data|scenarios|examples))\b"
+)
+_SYNTHETIC_REQUEST = re.compile(
+    r"\b(?:use|generate|create|construct|using|train on|evaluate (?:on|with))\s+(?:a\s+)?synthetic\b"
+)
 _NON_ACQUISITION_DENIAL = re.compile(
     r"(?:do not|don['’]t|never|avoid|without|no) (?:use )?(.+)"
 )
@@ -302,10 +318,19 @@ _NON_ACQUISITION_ITEMS = (
 )
 
 
+def _source_clauses(text):
+    return re.split(r"[.!?;](?=\s|$)|\n", text)
+
+
+def _conditional_synthetic_clause(part):
+    return bool(_SYNTHETIC_WORD.search(part) and _SYNTHETIC_CONDITION.search(part))
+
+
 def _source_intent(limits):
-    parts = re.split(r"(?<=[.!?;])\s+", limits)
+    parts = _source_clauses(limits)
     remaining = []
-    synthetic_denied = bool(_SYNTHETIC_DENIAL.search(limits))
+    synthetic_denied = any(_SYNTHETIC_DENIAL.search(part) or _SYNTHETIC_CLAUSE_DENIAL.search(part)
+                           or _GENERATION_DENIAL.search(part) for part in parts)
     for part in parts:
         match = _NON_ACQUISITION_DENIAL.fullmatch(part.strip().rstrip(".!?;"))
         if match:
@@ -318,8 +343,12 @@ def _source_intent(limits):
     # A positive request conflicts with an explicit prohibition. A name
     # or mere mention of synthetic data never authorizes generation.
     acquisition_limits = " ".join(remaining)
-    positive = _SYNTHETIC_REQUEST.search(_SYNTHETIC_DENIAL.sub("", acquisition_limits))
-    return bool(positive), synthetic_denied, acquisition_limits
+    positive = any(
+        not _conditional_synthetic_clause(part) and not _SYNTHETIC_CLAUSE_DENIAL.search(part)
+        and _SYNTHETIC_REQUEST.search(_SYNTHETIC_DENIAL.sub("", part))
+        for part in remaining
+    )
+    return positive, synthetic_denied, acquisition_limits
 
 
 def public_development_source(plan, *, include_catalog=False):
@@ -335,7 +364,13 @@ def public_development_source(plan, *, include_catalog=False):
     generated, synthetic_denied, acquisition_limits = _source_intent(limits)
     retrieval = retrieval_source(objective, limits)
     if retrieval:
-        if synthetic_denied or any(re.search(r"\b(?:private|existing|local|real|uploaded|provided|production|proprietary)\b", text)
+        ambiguous_generation = any(
+            requests_simulated_histories(part)
+            and (_SYNTHETIC_CONDITION.search(part) or re.search(rf"\b{_DENIAL}\b", part))
+            for part in _source_clauses(limits)
+        )
+        if synthetic_denied or ambiguous_generation or any(
+                re.search(r"\b(?:private|existing|local|real|uploaded|provided|production|proprietary)\b", text)
                for text in descriptions):
             return None
         return retrieval

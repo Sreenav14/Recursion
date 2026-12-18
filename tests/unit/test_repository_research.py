@@ -368,9 +368,10 @@ class ResearchApiTests(unittest.TestCase):
         unavailable = self.client.get(self.path + "/capabilities", headers=self.headers)
         self.assertEqual(unavailable.json()["fixtures"], [])
         self.assertFalse(unavailable.json()["repository_review"])
-        self.catalog.research_runs.check_ready.side_effect = RuntimeError("missing repository schema")
+        self.catalog.check_ready.side_effect = RuntimeError("missing repository schema")
         self.assertEqual(client.get("/health/ready").status_code, 503)
-        self.catalog.research_runs.check_ready.side_effect = None
+        self.catalog.check_ready.assert_called_once_with(include_research=True)
+        self.catalog.check_ready.side_effect = None
         self.assertEqual(client.post(path, json=request | {"plan_sha256": "invalid"},
                                      headers=self.headers).status_code, 422)
         lane = ResearchLane(status="queued", attempt=0)

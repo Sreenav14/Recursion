@@ -1,6 +1,9 @@
 from unittest import TestCase
 from unittest.mock import MagicMock
 
+from fastapi.testclient import TestClient
+
+from research.api.app import create_app
 from research.api.durable_reports import PostgresReportCatalog
 
 
@@ -42,3 +45,19 @@ class PostgresCatalogReadinessTests(TestCase):
         self.cursor.execute.side_effect = [None, PermissionError("research denied")]
         with self.assertRaisesRegex(PermissionError, "research denied"):
             self.catalog.check_ready(include_research=True)
+
+    def test_combined_schema_and_permission_failures_surface_as_safe_http_503(self):
+        client = TestClient(create_app(MagicMock(), report_catalog=self.catalog,
+                                       repository_fixture_enabled=True))
+        for failure, outcomes in (
+            ("schema", [RuntimeError("private schema diagnostic")]),
+            ("permission", [None, PermissionError("private role diagnostic")]),
+        ):
+            with self.subTest(failure=failure):
+                self.connect.reset_mock()
+                self.cursor.execute.side_effect = outcomes
+                response = client.get("/health/ready")
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response.json()["code"], "CATALOG_UNAVAILABLE")
+                self.assertNotIn("private", response.text)
+                self.connect.assert_called_once_with()

@@ -25,6 +25,22 @@ _REFERENCE_MENTION = re.compile(
 )
 
 
+_REFERENCE_METHOD = (
+    r"(?:seasonal[- ]lag|(?:item |interaction |rating )counts?|item popularity|"
+    r"baseline|comparator|reference(?: model)?|popularity|previous|persistence|"
+    r"last (?:valid )?(?:training )?observation)"
+)
+_EXCLUDED_REFERENCE = re.compile(
+    rf"\b(?:no|not|never|without|avoid|exclude|instead of|don['\u2019]t)\b[^.!?;\n]*\b{_REFERENCE_METHOD}\b"
+    rf"|\b{_REFERENCE_METHOD}\b\s*(?:must|should|may|can)\s+not\s+(?:be\s+)?(?:use[ds]?|select(?:ed)?)\b",
+    re.IGNORECASE,
+)
+_ALTERNATE_COMPARISON = re.compile(
+    r"\binstead\s+(?:use|choose|select|prefer|adopt|require)\s+([^.!?;\n]{1,120}?)\s+for (?:the )?comparison\b",
+    re.IGNORECASE,
+)
+
+
 def _comparison_text(objective, answers, constraints):
     parts = [objective, *(constraints or ())]
     for item in answers or ():
@@ -35,7 +51,7 @@ def _comparison_text(objective, answers, constraints):
 def requires_selected_reference(objective: str, answers=None, constraints=None) -> bool:
     """Keep an explicit comparator separate from an inferred reference."""
     text = _comparison_text(objective, answers, constraints)
-    if text is None:
+    if text is None or _EXCLUDED_REFERENCE.search(text):
         return True
     targets = _explicit_targets(text)
     if _REFERENCE_MENTION.search(text):
@@ -66,7 +82,8 @@ def _canonical_training_median(text, targets):
 
 
 def _explicit_targets(text):
-    targets = [match[1] for match in _REFERENCE_DIRECTIVE.finditer(text)]
+    targets = [match[1] for directive in (_REFERENCE_DIRECTIVE, _ALTERNATE_COMPARISON)
+               for match in directive.finditer(text)]
     for match in _TARGET_INTRO.finditer(text):
         tail = text[match.end():].lstrip()
         clause = re.split(r"[.!?\n;]", tail, maxsplit=1)[0]
@@ -92,11 +109,7 @@ def _explicit_targets(text):
 def generated_reference_intent(objective: str, answers=None, constraints=None, *, ranking: bool):
     """Resolve a narrow supported comparator or leave an explicit choice unresolved."""
     text = _comparison_text(objective, answers, constraints)
-    if text is None:
-        return None
-    if re.search(r"\b(?:no|not|never|without|avoid|exclude|instead of)\b[^.!?\n]*"
-                 r"\b(?:baseline|comparator|reference|popularity|previous|persistence|"
-                 r"last (?:valid )?(?:training )?observation)\b", text, re.IGNORECASE):
+    if text is None or _EXCLUDED_REFERENCE.search(text):
         return None
     targets = _explicit_targets(text)
     if not targets:

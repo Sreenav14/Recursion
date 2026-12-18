@@ -20,8 +20,10 @@ class MovieRankingTests(TestCase):
         goal = "So I have to create a movie recomendation algorithm which should be more powerful than netflix, you can try something like two tower algorithm"
         self.assertIs(public_development_source(draft(goal)), movie_ranking)
         for suffix in (" offline", " without MovieLens", " for commercial use", " on MovieLens 25M",
-                       " on the Netflix Prize dataset", " using RMSE", " without synthetic data"):
+                       " on the Netflix Prize dataset", " using RMSE"):
             self.assertIsNone(public_development_source(draft(goal + suffix)), suffix)
+        # Banning generated data does not ban the compatible real dataset.
+        self.assertIs(public_development_source(draft(goal + " without synthetic data")), movie_ranking)
         self.assertIsNone(public_development_source(draft("Build a book recommender")))
         self.assertIsNone(public_development_source(draft("Review a film script")))
         self.assertIs(public_development_source(draft("Build a movie recommender using synthetic data offline")),

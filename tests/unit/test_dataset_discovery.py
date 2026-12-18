@@ -47,6 +47,63 @@ class DatasetDiscoveryTests(TestCase):
             self.assertIsNone(public_development_source(plan(objective, [], constraints=[blocked])))
         self.assertIsNone(public_development_source(plan("Compare agent memory retrieval algorithms.", [])))
 
+    def test_synthetic_generation_requires_an_affirmative_uncontradicted_request(self):
+        from research.evaluation.dataset_discovery import SyntheticMovies, _source_intent
+
+        goal = "Build a movie recommender."
+        requests = (
+            ("Generate synthetic data.", True, False),
+            ("Create synthetic data.", True, False),
+            ("Use synthetic data offline.", True, False),
+            ("Do not generate synthetic data.", False, True),
+            ("Never create synthetic data.", False, True),
+            ("Avoid using synthetic data.", False, True),
+            ("Do not under any circumstances generate synthetic data.", False, True),
+            ("You must not ever create synthetic data.", False, True),
+            ("If real data is unavailable, use synthetic data.", False, False),
+            ("Use synthetic data only when the owner approves.", False, False),
+            ("No reserved holdout rows; create synthetic data.", True, False),
+            ("Do not generate or use synthetic data.", False, True),
+            ("Use synthetic data. Never create new synthetic data.", True, True),
+            ("Risks with synthetic data remain unclear.", False, False),
+            ("Synthetic data is a separate option.", False, False),
+            ("Use synthetic data. Do not generate datasets.", True, True),
+            ("Use synthetic data. Never create synthetic examples.", True, True),
+        )
+        for clause, affirmative, denied in requests:
+            with self.subTest(clause=clause):
+                self.assertEqual(_source_intent(clause.casefold())[:2], (affirmative, denied))
+                selected = public_development_source(plan(goal + " " + clause))
+                if affirmative and not denied:
+                    self.assertIs(selected, SyntheticMovies)
+                else:
+                    self.assertIsNot(selected, SyntheticMovies)
+                    if affirmative or not denied:
+                        self.assertIsNone(selected)
+
+    def test_reviewed_denial_or_unmet_condition_cannot_enable_synthetic_retrieval(self):
+        objective = "Compare memory retrieval strategies."
+        for answer in ("If measured logs are unavailable, create synthetic sessions.",
+                       "You must not ever create synthetic sessions."):
+            with self.subTest(answer=answer):
+                draft = plan(objective, [])
+                draft.objective_understanding.clarification_answers = [SimpleNamespace(answer=answer)]
+                self.assertIsNone(public_development_source(draft))
+        from research.evaluation.dataset_discovery import RetrievalSource
+
+        for action in ("create simulated histories", "simulate historical sessions",
+                       "synthesize sessions", "create test scenarios"):
+            with self.subTest(action=action):
+                self.assertIsInstance(public_development_source(plan(objective + f" Please {action}.", [])),
+                                      RetrievalSource)
+                self.assertIsNone(public_development_source(plan(objective + f" If approved, {action}.", [])))
+                self.assertIsNone(public_development_source(plan(
+                    objective + f" Please do not, under any circumstances, {action}.", [])))
+        draft = plan(objective + " Create synthetic sessions.", [])
+        draft.objective_understanding.interpretation.declared_constraints = [
+            "Do not under any circumstances generate synthetic sessions."]
+        self.assertIsNone(public_development_source(draft))
+
     def test_real_public_source_remains_eligible_with_no_synthetic_or_sandbox_network(self):
         from unittest.mock import patch
         from research.evaluation.dataset_discovery import source_diagnosis
