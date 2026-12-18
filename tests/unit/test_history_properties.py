@@ -1,4 +1,5 @@
 """Bounded exhaustive checks on real decision and comparator code."""
+from copy import deepcopy
 from itertools import permutations, product
 from math import nextafter
 from unittest import TestCase
@@ -8,48 +9,35 @@ from research.evaluation.symbolic_identity import verify_polynomial_identity
 from research.kernel.research_contracts import ResearchExperimentHistory
 from research.evaluation.baseline_intent import generated_reference_intent
 from research.evaluation.reference_manifests import SEASONAL_LAG, _ALLOWED_PERIOD_MAX
-from tests.context_audit.probes import expected, probes, row
-
-
-def retained(rows):
-    return _decision({}, {"iterations": rows}).get("retained_development_result")
+from tests.context_audit.probes import row
 
 
 class HistoryProperties(TestCase):
-    def test_retention_for_every_two_round_score_order_and_evidence_state(self):
-        """Order abstraction for a fixed baseline.
-
-        A pair of finite scores has at most two distinct values on either
-        side of the baseline. Five ordered values therefore represent all
-        weak orderings, including equality with the baseline. Once shape
-        and baseline agree, signed score orders candidates strictly and
-        negative unique iteration breaks ties. Max on this total order is
-        associative, commutative and idempotent, so folding any nonempty
-        finite set gives its unique winner independently of enumeration.
-        """
+    def test_two_round_score_order_and_evidence_state_never_infer_selection(self):
+        """Every score ordering at a fixed baseline has the same authority limit."""
         for ranking in (False, True):
             domain = (0., .125, .25, .5, 1.) if ranking else (0., 2., 5., 7., 10.)
             baseline = domain[2]
             for scores in product(domain, repeat=2):
                 for states in product(("verified", "failed", "same_receipt"), repeat=2):
                     rows = []
-                    eligible = []
                     for i, (score, state) in enumerate(zip(scores, states), 1):
                         record = row(i, rank=ranking, candidate_score=score, candidate_minus_baseline=score-baseline)
                         if state == "failed":
                             record.update(status="failed", numeric_result=None)
                         elif state == "same_receipt":
                             record["numeric_result"]["candidate_receipt_sha256"] = "e" * 64
-                        elif (score > baseline if ranking else score < baseline):
-                            eligible.append(score)
                         rows.append(record)
-                    target = None
-                    if eligible:
-                        best = max(eligible) if ranking else min(eligible)
-                        target = next(i for i in (1, 2) if states[i-1] == "verified" and scores[i-1] == best)
                     for order in permutations(rows):
-                        selected = retained(list(order))
-                        self.assertEqual(selected and selected["iteration"], target, (ranking, scores, states))
+                        summary = _decision({}, {"iterations": list(order)})
+                        self.assertEqual(summary["iteration"], 2)
+                        self.assertNotIn("retained_development_result", summary)
+                        self.assertNotIn("selection", summary)
+                        previous = summary.get("previous_development_result")
+                        self.assertEqual(previous and previous["comparison"]["candidate"],
+                                         scores[0] if states[0] == "verified" else None)
+                        latest = summary.get("comparison")
+                        self.assertEqual(latest and latest["candidate"], scores[1] if states[1] == "verified" else None)
 
     def test_duplicate_iteration_is_ambiguous_in_either_order(self):
         for rows in permutations([row(1), row(1, -1)]):
@@ -61,7 +49,7 @@ class HistoryProperties(TestCase):
             self.assertNotIn("comparison", result)
             self.assertNotIn("retained_development_result", result)
 
-    def test_rounded_gains_must_not_determine_the_best_candidate(self):
+    def test_rounded_gains_preserve_exact_observations_without_cross_round_ranking(self):
         baseline = 1e12
         worse = nextafter(0., 1.)
         self.assertEqual(baseline - worse, baseline)
@@ -69,7 +57,10 @@ class HistoryProperties(TestCase):
                                        candidate_minus_baseline=-baseline),
                                    row(2, baseline_score=baseline, candidate_score=0.,
                                        candidate_minus_baseline=-baseline)]):
-            self.assertEqual(retained(list(order))["iteration"], 2)
+            result = _decision({}, {"iterations": list(order)})
+            self.assertEqual(result["comparison"]["candidate"], 0.)
+            self.assertEqual(result["previous_development_result"]["comparison"]["candidate"], worse)
+            self.assertNotIn("retained_development_result", result)
 
     def test_delta_sign_at_adjacent_floats(self):
         for rank, baseline in [(True, 0.5), (False, 1.), (False, 1e12)]:
@@ -149,17 +140,27 @@ class HistoryProperties(TestCase):
                 self.assertEqual(result.get("unverified_source_ids", []), expected)
 
     def test_replay_oracle(self):
-        self.assertEqual(sum(probes(retained).values()), 8)
+        prior = row(1, 2)
+        latest = row(2) | {"status": "queued", "numeric_result": None}
+        rows = [latest, prior]
+        original = deepcopy(rows)
+        initial = _decision({}, {"iterations": rows})
+        self.assertEqual(initial, _decision({}, {"iterations": list(reversed(rows))}))
+        self.assertEqual(rows, original)
+        self.assertEqual(initial["previous_development_result"]["candidate_version_sha256"], prior["candidate_version_sha256"])
+        self.assertNotIn("retained_development_result", initial)
 
-    def test_permutation_and_failures_preserve_best_verified_gain(self):
+    def test_permutation_and_failures_preserve_chronologically_previous_observation(self):
         for changes in product((None, -1, 0, 1, 2), repeat=3):
             records = [row(i, value or 0) if value is not None else
                        row(i) | {"status": "failed", "numeric_result": None}
                        for i, value in enumerate(changes, 1)]
-            gain = max(x or 0 for x in changes)
-            target = expected(records[changes.index(gain)]) if gain > 0 else None
+            previous_iteration = 2 if changes[1] is not None else 1 if changes[0] is not None else None
             for order in permutations(records):
-                self.assertEqual(retained(list(order)), target, changes)
+                summary = _decision({}, {"iterations": list(order)})
+                previous = summary.get("previous_development_result")
+                self.assertEqual(previous and previous["iteration"], previous_iteration, changes)
+                self.assertNotIn("retained_development_result", summary)
 
     def test_all_three_digit_seasonal_periods(self):
         for period in range(1001):

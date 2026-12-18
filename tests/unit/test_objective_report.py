@@ -248,10 +248,11 @@ class ObjectiveReportTests(unittest.TestCase):
                   "baseline_version_sha256": "d"*64, "status": "failed"}
         summary = objective_summary({}, {"iterations": [latest, first]})
         self.assertEqual(summary["status"], "failed")
-        retained = summary["retained_development_result"]
-        self.assertEqual(retained["candidate_version_sha256"], first["candidate_version_sha256"])
-        self.assertEqual(retained["assessment"], "recorded_development_comparison")
-        self.assertIn("holdout", " ".join(summary["limitations"]))
+        prior = summary["previous_development_result"]
+        self.assertEqual(prior["candidate_version_sha256"], first["candidate_version_sha256"])
+        self.assertEqual(prior["comparison"]["candidate"], 7.0)
+        self.assertNotIn("retained_development_result", summary)
+        self.assertIn("No final selection", " ".join(summary["limitations"]))
         different = dict(latest, baseline_version_sha256="f"*64)
         self.assertNotIn("retained_development_result",
                          objective_summary({}, {"iterations": [first, different]}))
@@ -259,6 +260,28 @@ class ObjectiveReportTests(unittest.TestCase):
             "numeric_result": first["numeric_result"] | {"samples": 30}}
         self.assertNotIn("retained_development_result",
                          objective_summary({}, {"iterations": [first, inconsistent]}))
+
+    def test_matching_score_shape_does_not_establish_cross_round_cohort_or_winner(self):
+        first = {"iteration": 1, "candidate_version_sha256": "a"*64,
+                 "baseline_version_sha256": "d"*64, "status": "completed", "cohort_sha256": "1"*64,
+                 "numeric_result": {"metric": "mae", "samples": 20, "direction": "minimize",
+                     "baseline_score": 10.0, "candidate_score": 4.0, "candidate_minus_baseline": -6.0,
+                     "baseline_receipt_sha256": "b"*64, "candidate_receipt_sha256": "c"*64}}
+        second = first | {"iteration": 2, "candidate_version_sha256": "e"*64, "cohort_sha256": "2"*64,
+                          "numeric_result": first["numeric_result"] | {
+                              "candidate_score": 6.0, "candidate_minus_baseline": -4.0,
+                              "baseline_receipt_sha256": "f"*64, "candidate_receipt_sha256": "3"*64}}
+        summary = objective_summary({}, {"iterations": [second, first]})
+        self.assertEqual(summary["comparison"]["candidate"], 6.0)
+        self.assertEqual(summary["previous_development_result"]["comparison"]["candidate"], 4.0)
+        self.assertNotIn("retained_development_result", summary)
+        self.assertNotIn("selection", summary)
+        self.assertIn("The report does not verify a common cohort across iterations.", summary["limitations"])
+        reason = "development_improvement_threshold_met"
+        second.update(stopping_reason=reason, revision_decision={"action": "stop", "reason": reason})
+        selected = objective_summary({}, {"iterations": [second, first]})
+        self.assertEqual(selected["selection"], "candidate")
+        self.assertEqual(selected["retained_development_result"]["candidate_version_sha256"], second["candidate_version_sha256"])
 
     def test_report_does_not_turn_failed_revision_into_a_retained_selection(self):
         reason = "revision_request_not_completed"

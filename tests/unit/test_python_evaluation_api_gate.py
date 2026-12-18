@@ -53,7 +53,7 @@ class PythonEvaluationEntryPointTest(TestCase):
 
     def test_authenticated_prepare_only_returns_actionable_exact_scoped_runtime_blocker(self):
         self.cursor.fetchone.side_effect = [
-            (True,), (self.digest, 1, "true", "owner"), None, (True,), None, None, (True,),
+            (True,), (self.digest, 1, "true", "owner", {"python_evaluation_draft": True, "revision": 1}), None, (True,), None, None, (True,),
             ("pending", None, self.now, None),
         ]
         saved = self.client.post(self.path, json=self.body, headers=_headers())

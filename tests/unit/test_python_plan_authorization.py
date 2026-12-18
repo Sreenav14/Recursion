@@ -31,7 +31,7 @@ class PythonPlanAuthorizationTests(TestCase):
 
     def test_owner_authorizes_without_worker_or_evaluator_or_enqueue(self):
         self.cursor.fetchone.side_effect = [
-            (True,), (self.digest, 1, "true", "owner"), None, (True,), None, None,
+            (True,), (self.digest, 1, "true", "owner", {"python_evaluation_draft": True, "revision": 1}), None, (True,), None, None,
             (True,), ("pending", None, datetime.now(timezone.utc), None), (True,), (True,),
             (self.runtime, self.budget.model_dump(mode="json"), self.actor, "authorized", None),
         ]
@@ -49,7 +49,7 @@ class PythonPlanAuthorizationTests(TestCase):
         policy = "d" * 64
         for stored in (policy, "e" * 64, None):
             self.cursor.fetchone.side_effect = [
-                (True,), (self.digest, 1, "true", "owner"), None, (True,), None, None,
+                (True,), (self.digest, 1, "true", "owner", {"python_evaluation_draft": True, "revision": 1}), None, (True,), None, None,
                 (True,), ("pending", None, datetime.now(timezone.utc), None), (True,),
                 (True,), (True,), (self.runtime, self.budget.model_dump(mode="json"), self.actor, "authorized", stored),
             ]
@@ -156,7 +156,7 @@ class PythonPlanAuthorizationTests(TestCase):
 
     def test_aggregate_opt_out_cannot_overwrite_existing_grant(self):
         self.cursor.fetchone.side_effect = [
-            (True,), (self.digest, 1, "true", "owner"), None, (True,), None, None,
+            (True,), (self.digest, 1, "true", "owner", {"python_evaluation_draft": True, "revision": 1}), None, (True,), None, None,
             (True,), ("pending", None, datetime.now(timezone.utc), None), (True,), (True,),
             (self.runtime, self.budget.model_dump(mode="json"), self.actor, "authorized", None),
         ]

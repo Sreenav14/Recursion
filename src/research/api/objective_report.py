@@ -95,8 +95,7 @@ def _decision(study, history):
             return {"status": "unverified", "conclusion": "The experiment history has ambiguous iteration numbers.",
                     "next_step": "Reconcile the iteration records before comparing candidates."}
         # Keep failed or pending revisions visible even after an earlier gain.
-        # Preserve the best recorded gain among like-for-like rounds, rather
-        # than replacing it with the status of an unmeasured revision.
+        # A matching baseline and metric shape do not establish a common cohort.
         latest = max(iterations, key=lambda row: row["iteration"])
         decision = _latest_result(latest)
         # A positive delta and the independently recorded stop decision are
@@ -124,49 +123,31 @@ def _decision(study, history):
         ) and "comparison" in decision:
             decision["limitations"].append("The revision did not complete. No final selection was verified.")
             decision["next_step"] = "Review why the revision did not complete before authorizing another attempt."
-        comparable = []
-        baseline_version = latest.get("baseline_version_sha256")
-        if _digest(baseline_version):
-            for row in iterations:
-                if row.get("baseline_version_sha256") != baseline_version or row.get("status") != "completed":
-                    continue
-                outcome = _latest_result(row)
-                if "comparison" not in outcome:
-                    continue
-                comparison = outcome["comparison"]
-                signature = (comparison["metric"], comparison.get("k"), comparison["samples"],
-                             comparison["direction"], comparison["baseline"])
-                comparable.append((signature, outcome))
-        if (decision["status"] in {"failed", "cancelled", "blocked"}
-                and "selection" not in decision and comparable):
-            previous = max((outcome for _, outcome in comparable), key=lambda outcome: outcome["iteration"])
-            decision["previous_development_result"] = {
-                "iteration": previous["iteration"], "candidate_version_sha256": previous["candidate_version_sha256"],
-                "baseline_version_sha256": baseline_version, "comparison": previous["comparison"],
-            }
-            decision["limitations"] = [*decision.get("limitations", []),
-                "The earlier development comparison is still available. "
-                "No final selection was verified for the latest attempt."]
-        # No common cohort identity is exported here. Restrict the summary to
-        # matching recorded comparator versions and scoring shapes, and never
-        # claim this ranking constitutes a new independent evaluation.
-        if comparable and len({signature for signature, _ in comparable}) == 1:
-            # Gains can round to the same float even when candidate scores differ.
-            sign = 1 if comparable[0][1]["comparison"]["direction"] == "maximize" else -1
-            best = max((outcome for _, outcome in comparable),
-                       key=lambda outcome: (sign * outcome["comparison"]["candidate"], -outcome["iteration"]))
-            if best["status"] == "improved":
-                decision["retained_development_result"] = {
-                    "iteration": best["iteration"], "candidate_version_sha256": best["candidate_version_sha256"],
-                    "comparison": best["comparison"], "baseline_version_sha256": baseline_version,
-                    "assessment": "recorded_development_comparison",
+        for row in sorted(iterations, key=lambda entry: entry["iteration"], reverse=True)[1:]:
+            baseline_version = row.get("baseline_version_sha256")
+            if not _digest(baseline_version):
+                continue
+            previous = _latest_result(row)
+            if "comparison" in previous:
+                decision["previous_development_result"] = {
+                    "iteration": previous["iteration"], "candidate_version_sha256": previous["candidate_version_sha256"],
+                    "baseline_version_sha256": baseline_version, "comparison": previous["comparison"],
                 }
-                if best["iteration"] != latest["iteration"]:
+                if "comparison" in decision:
+                    decision["limitations"].append("The report does not verify a common cohort across iterations.")
+                elif "selection" not in decision:
                     decision["limitations"] = [*decision.get("limitations", []),
-                        "An earlier independently scored candidate improved under the recorded development comparison. "
-                        "The latest attempt does not replace that evidence; holdout performance is unverified."]
-                    if decision.get("selection") != "baseline":
-                        decision["next_step"] += " Review the earlier development comparison before making a new selection."
+                        "The earlier development comparison is still available. "
+                        "No final selection was verified for the latest attempt."]
+                break
+        # The legacy field names an explicitly retained candidate only; it
+        # never ranks observations from cohorts that the report cannot match.
+        if decision.get("selection") == "candidate":
+            decision["retained_development_result"] = {
+                "iteration": decision["iteration"], "candidate_version_sha256": decision["candidate_version_sha256"],
+                "comparison": decision["comparison"], "baseline_version_sha256": latest["baseline_version_sha256"],
+                "assessment": "recorded_development_comparison",
+            }
         return decision
     selection = study.get("experiment_selection") or {}
     if selection.get("status") == "confirmed_decision_improvement":
