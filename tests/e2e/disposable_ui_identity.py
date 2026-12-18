@@ -26,6 +26,14 @@ def validate_requested_port(port, occupied_ports):
     return port
 
 
+def validate_ui_ports(*, database, api, web, occupied_ports):
+    """Pre-bind check only; callers still need exact post-bind listeners."""
+    ports = tuple(validate_requested_port(port, occupied_ports) for port in (database, api, web))
+    if len(set(ports)) != len(ports):
+        raise PermissionError("Disposable database, API and web require distinct ports.")
+    return ports
+
+
 def cached_config_image_id(details):
     """Accept only direct image-inspect metadata for the approved cached alias."""
     try:
@@ -46,7 +54,16 @@ def validate_ui_target(item, *, container_id, nonce, image_id, port):
     host, network = item.get("HostConfig"), item.get("NetworkSettings")
     if type(host) is not dict or type(network) is not dict:
         raise PermissionError("Cannot verify disposable network binding.")
-    labels = (item.get("Config") or {}).get("Labels") or {}
+    config = item.get("Config")
+    if type(config) is not dict:
+        raise PermissionError("Cannot verify disposable PostgreSQL configuration.")
+    env = config.get("Env", [])
+    if type(env) is not list or any(type(entry) is not str for entry in env):
+        raise PermissionError("Cannot verify disposable data directory.")
+    pgdata = [entry for entry in env if entry.partition("=")[0] == "PGDATA"]
+    if pgdata and pgdata != ["PGDATA=/var/lib/postgresql/data"]:
+        raise PermissionError("Disposable PostgreSQL data must remain on tmpfs.")
+    labels = config.get("Labels") or {}
     networks = network.get("Networks")
     if (type(labels) is not dict or any(key.startswith("com.docker.compose.") for key in labels)
             or type(networks) is not dict or host.get("Binds") or host.get("VolumesFrom")):

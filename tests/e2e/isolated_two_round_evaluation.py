@@ -11,7 +11,9 @@ from uuid import UUID
 
 from research.api.object_storage import ObjectRef
 from research.evaluation.object_research_metrics import ObjectMetricApproval, _verify_lane
-from research.evaluation.research_metrics import ResearchMetricResult, ResearchMetricSpec, valid_metric_comparison
+from research.evaluation.research_metrics import (
+    MAX_ABS_NUMERIC_VALUE, ResearchMetricResult, ResearchMetricSpec, valid_metric_comparison,
+)
 from research.kernel import Scope
 from research.persistence.object_result_transport import (
     OBJECT_EXECUTION_PROFILE, _expected_attempt, _scoped_environment, decode_object_metric_lane,
@@ -97,3 +99,25 @@ def verify_two_rounds(scope, plan_id, earlier, successor, *, parent_version):
         raise ValueError("Successor changed its frozen comparison or candidate lineage.")
     if len(set(old_receipts + new_receipts)) != 4 or len(set(old_jobs + new_jobs)) != 6:
         raise ValueError("Each round must have fresh jobs and independent receipts.")
+
+
+def verify_second_round_selection(scope, plan_id, earlier, successor, *, parent_version,
+                                  minimum_improvement, disposition):
+    """Check the stored decision against the original approved threshold, not score order alone."""
+    verify_two_rounds(scope, plan_id, earlier, successor, parent_version=parent_version)
+    if type(minimum_improvement) not in (int, float) or not 0 <= minimum_improvement <= MAX_ABS_NUMERIC_VALUE:
+        raise ValueError("Missing bounded approved improvement threshold.")
+
+    def meets_threshold(result):
+        gain = result.baseline_score - result.candidate_score
+        if result.direction == "maximize":
+            gain = -gain
+        return gain > 0 and gain >= minimum_improvement
+
+    if meets_threshold(earlier.result):
+        raise ValueError("The first result already met the stopping threshold.")
+    expected = ({"action": "keep_candidate", "reason": "development_improvement_threshold_met"}
+                if meets_threshold(successor.result) else
+                {"action": "retain_baseline", "reason": "iteration_limit_without_threshold_improvement"})
+    if disposition != expected:
+        raise ValueError("The stored disposition disagrees with the independently scored threshold.")

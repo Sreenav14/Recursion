@@ -7,7 +7,7 @@ import type { Page, ProjectScope } from "../../lib/types";
 import { RecordedActivity, ResearchWorkspace } from "./ResearchWorkspace";
 import { objectiveOutcome, ObjectiveOverview } from "./ObjectiveRunViews";
 
-const client = vi.hoisted(() => ({ publishReferenceWorkspace: vi.fn(), developmentInputsAvailable: vi.fn().mockResolvedValue(false), getPythonPlanReview: vi.fn().mockResolvedValue(null), requestPythonPlanReview: vi.fn(), revokePythonPlanAuthorization: vi.fn(), getResearchRun: vi.fn(), getResearchSource: vi.fn(), commandResearchRun: vi.fn(), cancelRegisteredExperiment: vi.fn(),
+const client = vi.hoisted(() => ({ downloadObjectiveReport: vi.fn(), publishReferenceWorkspace: vi.fn(), developmentInputsAvailable: vi.fn().mockResolvedValue(false), getPythonPlanReview: vi.fn().mockResolvedValue(null), requestPythonPlanReview: vi.fn(), revokePythonPlanAuthorization: vi.fn(), getResearchRun: vi.fn(), getResearchSource: vi.fn(), commandResearchRun: vi.fn(), cancelRegisteredExperiment: vi.fn(),
   reviseResearchPlan: vi.fn(), uploadRepository: vi.fn(), approveResearchPlan: vi.fn(), startResearchExecution: vi.fn(),
   importDevelopmentInputs: vi.fn(), getDatasetImport: vi.fn(), importedVersion: vi.fn(), getResearchPlan: vi.fn(),
   researchActivity: vi.fn<(
@@ -1919,4 +1919,31 @@ it("shows active and completed generated sandbox rounds with recorded receipts a
   expect(runs.getByText(candidateReceipt)).toBeInTheDocument();
   expect(runs.getByText("Elapsed time: 3 s")).toBeVisible();
   expect(runs.queryByRole("table")).not.toBeInTheDocument();
+});
+
+it("lets a read-only viewer request the exact saved report and refuses an unverified download", async () => {
+  const scope = { workspaceId: "viewer-workspace", projectId: "viewer-project" };
+  const digest = "a".repeat(64);
+  const plan: ResearchPlan = {
+    id: "viewer-report", revision: 1, domain: "exploratory_research", objective: "Compare saved research evidence",
+    snapshot_id: null, scope: [], findings: [], hypothesis: null, next_action: "Review", state: "plan_ready", plan_sha256: digest,
+  };
+  const lane = { status: "succeeded", attempt: 1, error: null, evidence: null } as const;
+  client.getResearchRun.mockResolvedValue({
+    plan_id: plan.id, plan_sha256: digest, mode: "objective_review", control_state: "running", control_revision: 0,
+    investigation: { ...lane, evidence: { review_kind: "live_objective_study", research_status: "completed" } }, experiment: lane,
+  } satisfies ResearchRun);
+  client.downloadObjectiveReport.mockResolvedValueOnce({
+    blob: new Blob(["synthetic report"]), sha256: null, filename: "research-viewer-report.json",
+  });
+  const approvalCount = client.approveResearchPlan.mock.calls.length;
+  const executionCount = client.startResearchExecution.mock.calls.length;
+  window.history.replaceState(null, "", "/w/viewer-workspace/p/viewer-project/research/viewer-report?view=code");
+  render(<QueryClientProvider client={new QueryClient()}><ResearchWorkspace scope={scope} plan={plan} canApprove={false} canControl={false} /></QueryClientProvider>);
+  expect(screen.queryByRole("button", { name: /Approve|Start experimentation|Cancel run/i })).not.toBeInTheDocument();
+  fireEvent.click(await screen.findByRole("button", { name: "Research report", exact: true }));
+  expect(await screen.findByText(/could not be verified against the server's SHA-256/)).toBeVisible();
+  expect(client.downloadObjectiveReport).toHaveBeenLastCalledWith(scope, plan.id);
+  expect(client.approveResearchPlan.mock.calls).toHaveLength(approvalCount);
+  expect(client.startResearchExecution.mock.calls).toHaveLength(executionCount);
 });

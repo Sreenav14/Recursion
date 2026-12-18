@@ -48,6 +48,30 @@ class DisposableUIIdentityTest(TestCase):
                 guard.validate_requested_port(value, {self.port})
         self.assertEqual(guard.validate_requested_port(self.port, {54293}), self.port)
 
+    def test_three_separate_ports_must_be_free_and_not_protected(self):
+        self.assertEqual(guard.validate_ui_ports(database=57842, api=57843, web=57844, occupied_ports={54293}),
+                         (57842, 57843, 57844))
+        for api, web, occupied in ((57842, 57844, set()), (18000, 57844, set()), (57843, 57844, {57844})):
+            with self.subTest(api=api, web=web, occupied=occupied), self.assertRaises(PermissionError):
+                guard.validate_ui_ports(database=57842, api=api, web=web, occupied_ports=occupied)
+
+    def test_rejects_pgdata_overrides_without_disclosing_environment(self):
+        for pgdata in (
+            ["PGDATA=/var/lib/postgresql/persistent-private"],
+            ["PGDATA=/var/lib/postgresql/data", "PGDATA=/private"],
+            ["PGDATA"],
+        ):
+            item = self.item()
+            item["Config"]["Env"] = [*pgdata, "POSTGRES_PASSWORD=never-disclose"]
+            with self.subTest(n=len(pgdata)), self.assertRaises(PermissionError) as raised:
+                guard.validate_ui_target(item, container_id=self.identity, nonce=self.nonce,
+                                         image_id=self.image, port=self.port)
+            self.assertEqual(str(raised.exception), "Disposable PostgreSQL data must remain on tmpfs.")
+        good = self.item()
+        good["Config"]["Env"] = ["PGDATA=/var/lib/postgresql/data", "POSTGRES_PASSWORD=never-disclose"]
+        guard.validate_ui_target(good, container_id=self.identity, nonce=self.nonce,
+                                 image_id=self.image, port=self.port)
+
     def test_wrong_or_ambiguous_live_bindings_can_never_supply_identity(self):
         for edits in (
             {"Name": "/recursion-db-rehearsal-071-087"}, {"Name": "/recursion-acceptance-072"},

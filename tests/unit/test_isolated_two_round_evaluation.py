@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from research.evaluation.research_metrics import ResearchMetricResult
 from research.persistence.object_result_transport import OBJECT_EXECUTION_PROFILE, _expected_attempt
-from tests.e2e.isolated_two_round_evaluation import RoundEvidence, verify_two_rounds
+from tests.e2e.isolated_two_round_evaluation import RoundEvidence, verify_second_round_selection, verify_two_rounds
 from . import test_object_research_metrics as fixtures
 
 
@@ -74,3 +74,15 @@ class IsolatedTwoRoundEvidenceTests(TestCase):
             self.verify(replace(self.second, claim=wrong_attempt))
         with self.assertRaisesRegex(ValueError, "fresh jobs"):
             self.verify(replace(self.second, execution_job_id=self.first.execution_job_id))
+
+    def test_second_round_cannot_select_a_gain_below_the_frozen_threshold_or_a_tie(self):
+        keep = {"action": "keep_candidate", "reason": "development_improvement_threshold_met"}
+        retain = {"action": "retain_baseline", "reason": "iteration_limit_without_threshold_improvement"}
+        for score, threshold, expected in ((0.0, 1.0, keep), (0.75, 0.5, retain), (1.0, 0.0, retain)):
+            with self.subTest(score=score, threshold=threshold):
+                revised = self.round("c", score)
+                args = self.fixture.scope, self.plan, self.first, revised
+                kwargs = {"parent_version": "b" * 64, "minimum_improvement": threshold}
+                verify_second_round_selection(*args, **kwargs, disposition=expected)
+                with self.assertRaisesRegex(ValueError, "stored disposition"):
+                    verify_second_round_selection(*args, **kwargs, disposition=retain if expected == keep else keep)

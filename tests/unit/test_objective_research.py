@@ -350,6 +350,7 @@ class ObjectiveResearchTests(unittest.TestCase):
             ("output_truncated", 4, True, None),
             ("output_truncated", 3, False, None),
             ("invalid_structure", 4, False, None),
+            ("provider_outcome_uncertain", 5, False, None),
             ("output_truncated", 5, True, "output_truncated"),
             ("output_truncated", 5, True, "provider_outcome_uncertain"),
         ):
@@ -362,6 +363,8 @@ class ObjectiveResearchTests(unittest.TestCase):
                     body = json.loads(request.structured_input)
                     synthesis_attempts.append((operation, body, request.output_allowance))
                     if operation == "synthesis":
+                        if reason == "provider_outcome_uncertain":
+                            raise OperationUncertainError("The first synthesis has no settled result.")
                         raise RejectedModelResponse(reason)
                     if retry_stop == "provider_outcome_uncertain":
                         raise OperationUncertainError("The concise operation has no settled result.")
@@ -395,6 +398,10 @@ class ObjectiveResearchTests(unittest.TestCase):
                 else:
                     self.assertNotIn("synthesis", completed)
                     self.assertIn({"stage": "synthesis", "reason": reason}, completed["model_limits"])
+                    if reason == "provider_outcome_uncertain":
+                        self.assertEqual(completed["research_status"], "partial")
+                        self.assertTrue(completed["hypotheses"] and completed["citation_audit"])
+                        self.assertFalse(any(row["operation_id"] == "synthesis" for row in completed["response_retries"]))
 
         # Each specialist request fits individually, but combined evidence
         # would exceed the gateway's hard structured-request limit.
