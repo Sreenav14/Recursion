@@ -196,6 +196,11 @@ class ObjectiveReportTests(unittest.TestCase):
         self.assertEqual(summary["selection"], "baseline")
         self.assertIn("baseline was retained", summary["conclusion"])
         self.assertNotIn("adopting", summary["next_step"])
+        for invalid in (None, "not-a-digest"):
+            missing_baseline = dict(row, baseline_version_sha256=invalid)
+            unpinned = objective_summary({}, {"iterations": [missing_baseline]})
+            self.assertEqual(unpinned["status"], "improved")
+            self.assertNotIn("selection", unpinned)
 
     def test_newer_attempt_supersedes_earlier_development_score(self):
         first = {"iteration": 1, "candidate_version_sha256": "a"*64, "status": "completed",
@@ -262,6 +267,11 @@ class ObjectiveReportTests(unittest.TestCase):
         self.assertNotIn("selection", objective_summary({}, {"iterations": [measured]}))
         measured["revision_decision"] = {"action": "stop", "reason": reason}
         self.assertEqual(objective_summary({}, {"iterations": [measured]})["selection"], "candidate")
+        for invalid in (None, "not-a-digest"):
+            missing_baseline = dict(measured, baseline_version_sha256=invalid)
+            unpinned = objective_summary({}, {"iterations": [missing_baseline]})
+            self.assertEqual(unpinned["status"], "improved")
+            self.assertNotIn("selection", unpinned)
 
     def test_decision_needs_both_checks_on_same_candidate(self):
         score = {"status": "development_gain", "candidate_sha256": "a"*64,

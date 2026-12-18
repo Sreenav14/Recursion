@@ -101,6 +101,7 @@ def _decision(study, history):
         # A positive delta and the independently recorded stop decision are
         # different facts. In particular a small gain may miss the frozen bar.
         if ("comparison" in decision
+                and _digest(latest.get("baseline_version_sha256"))
                 and latest.get("stopping_reason") == "iteration_limit_without_threshold_improvement"):
             decision["conclusion"] += (
                 " The approved improvement threshold was not reached before the iteration limit. "
@@ -109,6 +110,7 @@ def _decision(study, history):
             decision["next_step"] = "Keep the baseline. Review development errors before proposing a new experiment."
             decision["selection"] = "baseline"
         elif ("comparison" in decision and decision["status"] == "improved"
+              and _digest(latest.get("baseline_version_sha256"))
               and latest.get("stopping_reason") == "development_improvement_threshold_met"
               and latest.get("revision_decision") == {
                   "action": "stop", "reason": "development_improvement_threshold_met",
