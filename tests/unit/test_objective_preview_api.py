@@ -507,6 +507,56 @@ class ObjectivePreviewAPI(TestCase):
         self.catalog.research.create.assert_not_called()
         self.catalog.research_runs.approve.assert_not_called()
 
+    def test_comparative_policy_preview_resolves_city_without_changing_constraints_or_authority(self):
+        objective = ("Compare two congestion-pricing policies for my city. "
+                     "Use peer-reviewed evidence only; do not collect new data, estimate a local causal effect, "
+                     "or recommend a policy.")
+        evidence_constraint = "Use peer-reviewed evidence only"
+        prohibition = "do not collect new data, estimate a local causal effect, or recommend a policy."
+        self.body.update(objective=objective, constraints=["Report limitations of transferring findings."],
+                         requested_method="auto", draft_code=False, require_experiment=False)
+        question = {"question": "Which city should the comparison be framed around?",
+                    "missing_information": "City identity",
+                    "why_required": "Local applicability depends on the city's transport context."}
+        self.answer.update(intent="Compare two congestion-pricing policy designs.",
+                           problem="Assess evidence and its transferability, not local causal effects.",
+                           expected_outcomes=["Explain comparable findings and limitations."],
+                           deliverables=["A comparative literature synthesis."],
+                           explicit_constraint_quotes=[evidence_constraint, prohibition],
+                           inferred_constraints=[], assumptions=["Select two distinct designs from the literature."],
+                           success_criteria=["Compare designs without suggesting adoption."],
+                           unspecified_information=["City identity"], clarifying_questions=[question])
+        client = self.client_for(build(self.complete))
+        first = client.post(self.path, json=self.body, headers=self.headers)
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(first.json()["clarifying_questions"], [question])
+        self.assertEqual(first.json()["unspecified_information"], ["City identity"])
+
+        response = [{"question": question["question"], "answer": "Chicago."}]
+        self.answer.update(problem="Assess the applicability of published findings to Chicago.",
+                           unspecified_information=[], clarifying_questions=[])
+        second = client.post(self.path, json=self.body | {"clarification_answers": response},
+                             headers=self.headers | {"Idempotency-Key": "policy-city-answered"})
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(second.json()["clarifying_questions"], [])
+        self.assertEqual(second.json()["unspecified_information"], [])
+        self.assertNotEqual(first.json()["receipt"], second.json()["receipt"])
+        for result in (first, second):
+            view = result.json()
+            self.assertEqual(view["explicit_constraint_quotes"], [evidence_constraint, prohibition])
+            self.assertEqual(view["declared_constraints"], self.body["constraints"])
+            self.assertEqual(view["deliverables"], ["A comparative literature synthesis."])
+            self.assertEqual(view["inferred_constraints"], [])
+        self.assertEqual(len(self.transport_input), 2)
+        self.assertEqual(self.transport_input[1]["input"]["clarification_answers"], response)
+        for call in self.transport_input:
+            self.assertEqual(call["input"]["objective"], objective)
+            self.assertEqual(call["input"]["requested_method"], "auto")
+            self.assertFalse(call["input"]["draft_code"] or call["input"]["require_experiment"])
+        self.assertEqual([call[0] for call in self.catalog.research.method_calls],
+                         ["objective_preview_actor", "verify_free_objective_preview"] * 2)
+        self.assertEqual(self.catalog.research_runs.mock_calls, [])
+
     def test_selected_frozen_dataset_binding_is_available_without_internal_ids(self):
         version = str(uuid4())
         self.body["dataset_version_id"] = version

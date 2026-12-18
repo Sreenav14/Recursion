@@ -3,6 +3,7 @@
 import json
 from dataclasses import asdict
 from types import SimpleNamespace
+from typing import Callable, Literal
 from uuid import UUID, uuid5
 
 from ..agents.resource_allocation import AgentResources
@@ -16,6 +17,9 @@ from ..intelligence.pricing import quote as price_quote
 from ..intelligence.provider_approval import require_metered_objective_rate, require_verified_zero_rate
 from ..kernel import fingerprint
 from ..kernel.research_contracts import ObjectiveModelBudget
+
+
+ObjectRevisionDispatchStage = Literal["revision_provider_preflight", "revision_durable_admission", "revision_gateway"]
 
 
 class ObjectiveModelPaused(RuntimeError):
@@ -58,7 +62,8 @@ def _validate_aggregate_request_budget(limits, payload, *, local, metered, regis
 
 class ObjectiveModelCalls:
     def __init__(self, jobs, scope, plan_id, job, owner, runtime, *, metered_enabled=False,
-                 registered_revision=False, object_revision=False):
+                 registered_revision=False, object_revision=False,
+                 revision_diagnostic: Callable[[ObjectRevisionDispatchStage], None] | None = None):
         self.jobs, self.scope, self.runtime = jobs, scope, runtime
         self.key = (scope.workspace_id, scope.project_id, plan_id)
         self.job, self.owner = job, owner
@@ -67,6 +72,7 @@ class ObjectiveModelCalls:
             raise ValueError("A model call cannot have two revision authorities.")
         self.registered_revision = registered_revision
         self.object_revision = object_revision
+        self._revision_diagnostic = revision_diagnostic if object_revision else None
 
     def _locked_binding(self, cursor):
         if self.object_revision:
@@ -366,6 +372,8 @@ class ObjectiveModelCalls:
                 value["specialist_grant_sha256"] = grant_sha256
             return json.dumps(value) if value is not None else None
 
+        if self._revision_diagnostic is not None:
+            self._revision_diagnostic("revision_provider_preflight")
         with self.jobs._transaction() as cursor:
             if self.registered_revision or self.object_revision:
                 self._model_dispatch_binding(cursor, operation, digest)
@@ -400,6 +408,8 @@ class ObjectiveModelCalls:
 
         def admit(route, card, now, estimated_tokens, quoted_micros):
             nonlocal windows, account, priced, grant_sha256
+            if self._revision_diagnostic is not None:
+                self._revision_diagnostic("revision_durable_admission")
             metered = route.charge_class == "metered"
             with self.jobs._transaction() as cursor:
                 binding = self._model_dispatch_binding(cursor, operation, digest)
@@ -513,12 +523,16 @@ class ObjectiveModelCalls:
                     """, (units, window))
             windows, account = reservations, route.provider
             priced = card, now, reserved_micros, estimated_tokens, metered and not local
+            if self._revision_diagnostic is not None:
+                self._revision_diagnostic("revision_gateway")
 
         with self.runtime.ledger.capture() as usage:
             result = None
             failure_reason = None
             rate_limited = False
             try:
+                if self._revision_diagnostic is not None:
+                    self._revision_diagnostic("revision_gateway")
                 result = self.runtime.gateway.invoke(route_id, request, scope=self.scope,
                     operation_key=f"objective:{self.key[-1]}:{operation}", admit_operation=admit)
                 return result.result

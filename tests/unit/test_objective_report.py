@@ -231,6 +231,38 @@ class ObjectiveReportTests(unittest.TestCase):
         self.assertNotIn("retained_development_result",
                          objective_summary({}, {"iterations": [first, inconsistent]}))
 
+    def test_report_does_not_turn_failed_revision_into_a_retained_selection(self):
+        reason = "revision_request_not_completed"
+        first = {"iteration": 1, "candidate_version_sha256": "a"*64,
+                 "baseline_version_sha256": "d"*64, "status": "completed",
+                 "stopping_reason": reason, "revision_decision": {"action": "stop", "reason": reason},
+                 "numeric_result": {"metric": "mae", "samples": 82, "direction": "minimize",
+                     "baseline_score": 6.0, "candidate_score": 6.5, "candidate_minus_baseline": .5,
+                     "baseline_receipt_sha256": "b"*64, "candidate_receipt_sha256": "c"*64}}
+        summary = objective_summary({}, {"iterations": [first]})
+        self.assertEqual(summary["status"], "regressed")
+        self.assertNotIn("selection", summary)
+        child = {"iteration": 2, "candidate_version_sha256": "e"*64,
+                 "baseline_version_sha256": "d"*64, "status": "failed", "stopping_reason": reason}
+        summary = objective_summary({}, {"iterations": [first, child]})
+        self.assertEqual(summary["status"], "failed")
+        self.assertIn("no independent score", summary["conclusion"])
+        self.assertNotIn("selection", summary)
+        self.assertEqual(summary["previous_development_result"]["comparison"]["candidate"], 6.5)
+        self.assertIn("No final selection", " ".join(summary["limitations"]))
+
+    def test_report_selection_requires_a_verified_score_and_explicit_candidate_stop(self):
+        reason = "development_improvement_threshold_met"
+        measured = {"iteration": 1, "candidate_version_sha256": "a"*64,
+                    "baseline_version_sha256": "d"*64, "status": "completed",
+                    "stopping_reason": reason,
+                    "numeric_result": {"metric": "mae", "samples": 82, "direction": "minimize",
+                        "baseline_score": 6.0, "candidate_score": 5.0, "candidate_minus_baseline": -1.0,
+                        "baseline_receipt_sha256": "b"*64, "candidate_receipt_sha256": "c"*64}}
+        self.assertNotIn("selection", objective_summary({}, {"iterations": [measured]}))
+        measured["revision_decision"] = {"action": "stop", "reason": reason}
+        self.assertEqual(objective_summary({}, {"iterations": [measured]})["selection"], "candidate")
+
     def test_decision_needs_both_checks_on_same_candidate(self):
         score = {"status": "development_gain", "candidate_sha256": "a"*64,
                  "baseline_correct": 2, "candidate_correct": 4, "case_count": 5}

@@ -22,8 +22,10 @@ const laneCopy: Record<ResearchLane["status"], string> = {
   succeeded: "Results saved", failed: "Worker reported a failure", cancelled: "Work canceled",
 };
 
-function modelFailureDetail(error: ResearchLane["error"]): string | undefined {
+function laneFailureDetail(error: ResearchLane["error"]): string | undefined {
   switch (error) {
+    case "objective_project_evidence_unavailable":
+      return "A project source this investigation relied on could no longer be verified. Check the project's sources before retrying."
     case "objective_model_outcome_uncertain":
       return "The model call's outcome and usage could not be confirmed. Check its receipt before retrying.";
     case "objective_model_provider_configuration_rejected":
@@ -37,7 +39,7 @@ function modelFailureDetail(error: ResearchLane["error"]): string | undefined {
 
 function describeLane(lane?: ResearchLane | null): Pick<Step, "state" | "detail"> {
   if (!lane) return { state: "waiting", detail: "No recorded activity" };
-  const detail = (lane.status === "failed" ? modelFailureDetail(lane.error) : undefined) ?? laneCopy[lane.status];
+  const detail = (lane.status === "failed" ? laneFailureDetail(lane.error) : undefined) ?? laneCopy[lane.status];
   return { state: laneStatus[lane.status], detail };
 }
 
@@ -222,7 +224,7 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
       : !interrupted && !current && !failure && incompleteRevision
         ? "The previous comparison has a verified score. No revised candidate was scored."
       : verifiedStop ? "The latest experiment has a verified score and a recorded decision to stop."
-        : !current && !interrupted && failure === study && run && modelFailureDetail(run.investigation.error)
+        : !current && !interrupted && failure === study && run && laneFailureDetail(run.investigation.error)
           ? study.detail
         : experimentRequested ? "Planning, running code, and independently scoring it are separate steps."
         : "Reviewing criteria is not the same as measuring an experiment.";

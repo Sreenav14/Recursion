@@ -126,6 +126,7 @@ def _html_passages(text, objective, passage_goals):
         words = tokens(text[start:start+width])
         windows.append((start, set(words), set(zip(words, words[1:]))))
     chosen = []
+    dropped_weak_supplement = False
     for goal in goals:
         goal_tokens = tokens(goal)
         terms = set(goal_tokens)
@@ -142,6 +143,11 @@ def _html_passages(text, objective, passage_goals):
             first, end = bisect_left(offsets, start), bisect_left(offsets, start + width)
             if first == end:
                 continue
+            # A single loose hit can seed exploration, but should not use
+            # a supplemental receipt for a multi-term research goal.
+            if chosen and len(terms) > 1 and overlap < 2:
+                dropped_weak_supplement = True
+                continue
             # Prefer a whole passage rather than putting match terms against its edge.
             margin = min(offsets[first] - start, start + width - offsets[end - 1])
             # Nearby ordered topic terms outrank a bag of scattered matches.
@@ -150,7 +156,7 @@ def _html_passages(text, objective, passage_goals):
                 best, rank = start, quality
         if best is not None:
             chosen.append(best)
-    if len(chosen) < 2:
+    if len(chosen) < 2 and not dropped_weak_supplement:
         return (_passage(text, objective),)
     return tuple(text[start:start+width] for start in chosen)
 

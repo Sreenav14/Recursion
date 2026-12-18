@@ -58,6 +58,16 @@ class ObjectModelFeedbackTests(TestCase):
                                              error_code="object_revision_incomplete")
 
     def test_real_worker_graph_and_local_admission_ledger_reach_synthetic_transport(self):
+        self._exercise_real_graph()
+
+    def test_pre_allocation_faults_keep_fence_and_report_exact_safe_stage(self):
+        for stage in ("revision_lease_renew", "revision_lease_lock", "revision_provider_preflight",
+                      "revision_durable_admission"):
+            with self.subTest(stage=stage):
+                self._exercise_real_graph(failure_stage=stage)
+
+    def _exercise_real_graph(self, *, failure_stage=None):
+        from psycopg.errors import QueryCanceled
         from research.intelligence.model_runtime import build_local_objective_runtime
         from research.kernel import fingerprint
         from research.orchestration.checkpoints import new_checkpointer
@@ -90,16 +100,30 @@ class ObjectModelFeedbackTests(TestCase):
         cursor, queue = Mock(rowcount=1), Mock()
         queue._transaction.side_effect = lambda: nullcontext(cursor)
         queue._claim.return_value = job
-        queue.maintain_lease.return_value = nullcontext(lambda: True)
+        def renew():
+            if failure_stage == "revision_lease_renew":
+                raise QueryCanceled("private heartbeat information")
+            return True
+
+        queue.maintain_lease.return_value = nullcontext(renew)
         checks = []
+        locks = 0
 
         def execute(sql, _=None):
+            nonlocal locks
             checks.append(sql)
             if sql.startswith("SELECT ar.lock_object_model_revision"):
+                locks += 1
+                if locks == 2 and failure_stage == "revision_lease_lock":
+                    raise QueryCanceled("private lock information")
                 cursor.fetchone.return_value = (binding,)
             elif "SELECT request_sha256, result" in sql:
+                if failure_stage == "revision_provider_preflight":
+                    raise QueryCanceled("private ledger replay information")
                 cursor.fetchone.return_value = None
             elif "SELECT count(*), coalesce(sum" in sql:
+                if failure_stage == "revision_durable_admission":
+                    raise QueryCanceled("private aggregate information")
                 cursor.fetchone.return_value = (2, 13643, 0)
             else:
                 cursor.fetchone.return_value = (True,)
@@ -108,8 +132,21 @@ class ObjectModelFeedbackTests(TestCase):
         module = "research.persistence.object_model_feedback"
         with (patch(module + ".PostgresJobs", return_value=queue),
               patch(module + "._context", return_value=context)):
-            self.assertTrue(work_object_model_feedback(Mock(), self.scope, "test-owner",
-                lambda: nullcontext(new_checkpointer()), objective_runtime=runtime, metered_enabled=False))
+            def run():
+                return work_object_model_feedback(Mock(), self.scope, "test-owner",
+                    lambda: nullcontext(new_checkpointer()), objective_runtime=runtime, metered_enabled=False)
+
+            if failure_stage is not None:
+                with self.assertLogs(module, level="WARNING") as logs, self.assertRaises(QueryCanceled):
+                    run()
+                self.assertIn(f"stage={failure_stage} exception=QueryCanceled sqlstate=57014", logs.output[0])
+                self.assertNotIn("private", logs.output[0])
+                transport.assert_not_called()
+                self.assertFalse(any("INSERT INTO ar.objective_model_calls" in sql for sql in checks))
+                queue.finish.assert_called_once_with(job.id, "test-owner", 7, "failed",
+                                                     error_code="object_revision_incomplete")
+                return
+            self.assertTrue(run())
         transport.assert_called_once()
         self.assertNotIn("not-part-of-the-request", str(transport.call_args))
         self.assertEqual(sum("INSERT INTO ar.objective_model_calls" in sql for sql in checks), 1)

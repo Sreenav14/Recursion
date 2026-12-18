@@ -108,6 +108,16 @@ def _decision(study, history):
             )
             decision["next_step"] = "Keep the baseline. Review development errors before proposing a new experiment."
             decision["selection"] = "baseline"
+        elif ("comparison" in decision and decision["status"] == "improved"
+              and latest.get("stopping_reason") == "development_improvement_threshold_met"
+              and latest.get("revision_decision") == {
+                  "action": "stop", "reason": "development_improvement_threshold_met",
+              }):
+            decision["selection"] = "candidate"
+            decision["conclusion"] += " The recorded development stopping decision kept this candidate."
+        elif latest.get("stopping_reason") == "revision_request_not_completed" and "comparison" in decision:
+            decision["limitations"].append("The revision did not complete. No final selection was verified.")
+            decision["next_step"] = "Review why the revision did not complete before authorizing another attempt."
         comparable = []
         baseline_version = latest.get("baseline_version_sha256")
         if _digest(baseline_version):
@@ -121,6 +131,16 @@ def _decision(study, history):
                 signature = (comparison["metric"], comparison.get("k"), comparison["samples"],
                              comparison["direction"], comparison["baseline"])
                 comparable.append((signature, outcome))
+        if (decision["status"] in {"failed", "cancelled", "blocked"}
+                and "selection" not in decision and comparable):
+            previous = max((outcome for _, outcome in comparable), key=lambda outcome: outcome["iteration"])
+            decision["previous_development_result"] = {
+                "iteration": previous["iteration"], "candidate_version_sha256": previous["candidate_version_sha256"],
+                "baseline_version_sha256": baseline_version, "comparison": previous["comparison"],
+            }
+            decision["limitations"] = [*decision.get("limitations", []),
+                "The earlier development comparison is still available. "
+                "No final selection was verified for the latest attempt."]
         # No common cohort identity is exported here. Restrict the summary to
         # matching recorded comparator versions and scoring shapes, and never
         # claim this ranking constitutes a new independent evaluation.
@@ -140,7 +160,7 @@ def _decision(study, history):
                         "An earlier independently scored candidate improved under the recorded development comparison. "
                         "The latest attempt does not replace that evidence; holdout performance is unverified."]
                     if decision.get("selection") != "baseline":
-                        decision["next_step"] += " Review the retained development candidate before adoption."
+                        decision["next_step"] += " Review the earlier development comparison before making a new selection."
         return decision
     selection = study.get("experiment_selection") or {}
     if selection.get("status") == "confirmed_decision_improvement":

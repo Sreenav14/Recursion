@@ -171,6 +171,34 @@ class ResearchRunTests(unittest.TestCase):
                 self.assertFalse(any("investigation_evidence =" in call.args[0] for call in self.cursor.execute.call_args_list))
                 queue._enqueue.assert_not_called()
 
+    @patch("research.persistence.research_runs.research_memory", return_value=[])
+    @patch("research.persistence.research_runs.PostgresJobs")
+    def test_checkpoint_evidence_failure_settles_exact_lease_without_receipt_or_successor(self, queue_type, _memory):
+        from contextlib import nullcontext
+        from research.knowledge.project_evidence import ProjectEvidenceUnavailable
+
+        queue = queue_type.return_value
+        queue._transaction.side_effect = self.transaction
+        queue.maintain_lease.return_value = nullcontext(lambda: True)
+        job_id = uuid4()
+        queue._claim.return_value = Job(job_id, self.scope.project_id, "investigate",
+                                        "repository_fixture_investigation",
+                                        {"model_execution": "local_development"}, fencing_token=5)
+        plan = {"domain": "exploratory_research", "objective": "Review scoped documents."}
+        bound = (None, None, self.plan, False, None, plan, None, None, True)
+        self.cursor.fetchone.side_effect = [("active",), None, bound, (self.digest,), ("active",), (True,)]
+        with (patch("research.orchestration.checkpoints.postgres_checkpointer", return_value=nullcontext(Mock())),
+              patch("research.orchestration.objective_research.checkpointed_objective_study",
+                    side_effect=ProjectEvidenceUnavailable("private diagnostic that must not be published")) as study):
+            self.assertTrue(run_fixture_job(Mock(), self.scope, "worker", "investigation",
+                                            objective_runtime=Mock(), checkpoint_dsn="unused"))
+        self.assertEqual(study.call_args.kwargs["plan_sha256"], self.digest)
+        finish = next(call.args[1] for call in self.cursor.execute.call_args_list if "ar.finish_job" in call.args[0])
+        self.assertEqual(finish, (self.scope.workspace_id, self.scope.project_id, job_id, "worker", 5,
+                                  "failed", "objective_project_evidence_unavailable"))
+        self.assertFalse(any("investigation_evidence =" in call.args[0] for call in self.cursor.execute.call_args_list))
+        queue._enqueue.assert_not_called()
+
     def test_controls_reject_stale_commands_and_cancel_in_the_authorized_transaction(self):
         identity = (self.scope.workspace_id, self.scope.project_id, self.plan)
         pause = ResearchRunCommand(action="pause", control_revision=0)

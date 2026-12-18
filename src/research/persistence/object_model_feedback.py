@@ -2,6 +2,7 @@
 import json
 import logging
 import re
+from typing import Literal
 from uuid import UUID
 
 from psycopg import Error as DatabaseError
@@ -15,7 +16,7 @@ from ..orchestration.object_research_revision import (
 )
 from ..orchestration.objective_research import model_stop_reason
 from .jobs import PostgresJobs
-from .objective_model_calls import ObjectiveModelCalls
+from .objective_model_calls import ObjectiveModelCalls, ObjectRevisionDispatchStage
 from .workspace_guest_checks import WorkspaceGuestChecks
 
 
@@ -79,13 +80,18 @@ def _child_admissible(parent, child, editable_paths):
             and all(child_files[path]["kind"] == parent_files[path]["kind"] == "source" for path in changed))
 
 
-def _revision_alive(queue, scope, plan, job, owner, renew):
+def _revision_alive(queue, scope, plan, job, owner, renew, diagnostic):
+    diagnostic("revision_lease_renew")
     if not renew():
         return False
+    diagnostic("revision_lease_lock")
     with queue._transaction() as cursor:
         cursor.execute("SELECT ar.lock_object_model_revision(%s,%s,%s,%s,%s,%s)",
                        (scope.workspace_id, scope.project_id, plan, job.id, owner, job.fencing_token))
-        return cursor.fetchone()[0] is not None
+        active = cursor.fetchone()[0] is not None
+    if active:
+        diagnostic("run_revision_graph")
+    return active
 
 
 def work_object_model_feedback(connect, scope, owner, checkpoint_context, *, objective_runtime, metered_enabled=False):
@@ -116,6 +122,12 @@ def work_object_model_feedback(connect, scope, owner, checkpoint_context, *, obj
 
     plan = UUID(job.payload["plan_id"])
     stage = "lock_revision"
+
+    def diagnostic(boundary: ObjectRevisionDispatchStage | Literal[
+            "revision_lease_renew", "revision_lease_lock", "run_revision_graph"]):
+        nonlocal stage
+        stage = boundary
+
     try:
         with queue._transaction() as cursor:
             cursor.execute("SELECT ar.lock_object_model_revision(%s,%s,%s,%s,%s,%s)",
@@ -131,7 +143,7 @@ def work_object_model_feedback(connect, scope, owner, checkpoint_context, *, obj
         if job.operation_key != operation or digest != binding["request_sha256"]:
             raise RouteIneligibleError("Object revision input differs from the queued request.")
         calls = ObjectiveModelCalls(queue, scope, plan, job, owner, objective_runtime,
-                                    metered_enabled=metered_enabled, object_revision=True)
+                                    metered_enabled=metered_enabled, object_revision=True, revision_diagnostic=diagnostic)
         reason = "model_stopped_or_no_admissible_revision"
         stage = "open_revision_checkpoint"
         with queue.maintain_lease(job, owner, lease_seconds=120) as renew, checkpoint_context() as checkpointer:
@@ -142,7 +154,7 @@ def work_object_model_feedback(connect, scope, owner, checkpoint_context, *, obj
                     baseline_version=current["baseline_version"], environment_sha256=current["environment_sha256"],
                     evaluation_contract_sha256=current["approval_sha256"], iteration=1, iteration_limit=2,
                     remaining_model_calls=1, route=objective_runtime.plan_route_id, call=calls.invoke,
-                    alive=lambda: _revision_alive(queue, scope, plan, job, owner, renew),
+                    alive=lambda: _revision_alive(queue, scope, plan, job, owner, renew, diagnostic),
                     validate_child=lambda child: _child_admissible(current["parent"], child, args["editable_paths"]),
                     tried_workspace_sha256=(current["baseline_workspace_sha256"], current["parent"]["workspace_sha256"]),
                     **args,

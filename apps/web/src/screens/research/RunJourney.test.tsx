@@ -170,6 +170,7 @@ it.each([
   ["objective_model_outcome_uncertain", "The model call's outcome and usage could not be confirmed. Check its receipt before retrying."],
   ["objective_model_provider_configuration_rejected", "The model route could not run with the current provider configuration. Check the configured provider and account before retrying."],
   ["objective_model_provider_request_or_response_rejected", "The model request failed or the reply was unusable. Inspect the investigation before retrying."],
+  ["objective_project_evidence_unavailable", "A project source this investigation relied on could no longer be verified. Check the project's sources before retrying."],
   ["internal private provider text", "Worker reported a failure"],
 ])("shows a safe investigation failure description for %s", (error, detail) => {
   const run: ResearchRun = {
@@ -182,7 +183,7 @@ it.each([
   expect(within(screen.getByRole("list", { name: "Research stages" })).getByText(detail)).toBeVisible();
   expect(screen.getByRole("link", { name: "Inspect investigation" })).toHaveAttribute("href", "/research/test?view=agents");
   expect(screen.queryByText(error)).not.toBeInTheDocument();
-  if (error.startsWith("objective_model_")) {
+  if (error.startsWith("objective_")) {
     expect(screen.getAllByText(detail)).toHaveLength(2);
     expect(screen.queryByText(/Reviewing criteria is not/)).not.toBeInTheDocument();
   }
