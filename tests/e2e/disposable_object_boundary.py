@@ -27,7 +27,13 @@ def _run(args, payload=None, *, timeout=60):
                             capture_output=True, timeout=timeout, check=False)
     if result.returncode:
         # PostgreSQL error details may include temporary credentials or SQL.
-        raise RuntimeError("Disposable fixture command failed.")
+        state = None
+        if "psql" in args:
+            match = re.search(r"^(?:psql:<stdin>:[0-9]+:\s+)?(?:ERROR|FATAL):\s+([0-9A-Z]{5}):",
+                              result.stderr, re.MULTILINE)
+            state = match.group(1) if match else None
+        suffix = f" SQLSTATE {state}." if state else ""
+        raise RuntimeError("Disposable fixture command failed." + suffix)
     return result.stdout.strip()
 
 
@@ -81,7 +87,7 @@ def rehearse(container_id, nonce, *, run=_run):
     validate_target(item[0], container_id=container_id, nonce=nonce, image_id=image_id)
 
     psql = (*DOCKER, "exec", "-i", "--user", "postgres", container_id,
-            "psql", "-XqAt", "-U", "recursion_admin", "-d", DATABASE, "-v", "ON_ERROR_STOP=1")
+            "psql", "-XqAt", "-U", "recursion_admin", "-d", DATABASE, "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose")
     empty = ("BEGIN READ ONLY; SELECT current_database() = 'recursion_a6_fixture' AND "
              "to_regnamespace('ar') IS NULL AND "
              "to_regnamespace('migration_meta') IS NULL; ROLLBACK;")
@@ -100,6 +106,7 @@ def rehearse(container_id, nonce, *, run=_run):
     if run(psql, "SELECT version_num FROM migration_meta.alembic_version;") != HEAD:
         raise RuntimeError("Unexpected disposable database head.")
     for name in ("postgres_jobs.sql", "postgres_durable_v1.sql"):
+        print(f"Scratch SQL fixture: {name}", flush=True)
         run(psql, (ROOT / "tests/integration" / name).read_text(encoding="utf-8"))
     return HEAD
 

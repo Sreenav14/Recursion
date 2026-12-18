@@ -1,7 +1,10 @@
 """Command-order and isolation checks for an explicitly provisioned scratch DB."""
 import json
+from contextlib import redirect_stdout
+from io import StringIO
+from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from tests.e2e import disposable_object_boundary as fixture
 
@@ -65,6 +68,37 @@ class DisposableObjectBoundaryTest(TestCase):
                     fixture.rehearse(self.container, self.nonce, run=run)
                 self.assertEqual(run.call_count, 2)
                 self.assertIn(fixture.APPROVED_REPO, run.call_args.args[0])
+
+    def test_failure_diagnostics_emit_only_the_validated_postgres_state(self):
+        special = "upstream@example localhost password=Secret123 SELECT private_parameter"
+        for executable, stderr, expected in (
+            ("psql", f"psql:<stdin>:12: ERROR:  42501: {special}", " SQLSTATE 42501."),
+            ("psql", f"ERROR:  22p02: {special}", ""),
+            ("psql", f"DETAIL:  42501: {special}", ""),
+            ("alembic", f"ERROR:  42501: {special}", ""),
+        ):
+            with self.subTest(executable=executable, expected=expected):
+                failed = SimpleNamespace(returncode=1, stdout=special, stderr=stderr)
+                with patch.object(fixture.subprocess, "run", return_value=failed):
+                    with self.assertRaises(RuntimeError) as error:
+                        fixture._run((executable,), special)
+                self.assertEqual(str(error.exception), "Disposable fixture command failed." + expected)
+                self.assertNotIn(special, str(error.exception))
+
+    def test_announces_exact_fixture_before_attempt_instead_of_hiding_breakpoint(self):
+        rendered = f"BEGIN;\n{fixture.BOUNDARY}\nCOMMIT;"
+        for first_failure, names in (
+            (True, ["postgres_jobs.sql"]),
+            (False, ["postgres_jobs.sql", "postgres_durable_v1.sql"]),
+        ):
+            with self.subTest(first_failure=first_failure):
+                run = Mock(side_effect=[json.dumps([self.inspect()]), self.image(), "t",
+                                         rendered, "", "", fixture.HEAD,
+                                         *([] if first_failure else [""]), RuntimeError("safe failure")])
+                output = StringIO()
+                with redirect_stdout(output), self.assertRaisesRegex(RuntimeError, "safe failure"):
+                    fixture.rehearse(self.container, self.nonce, run=run)
+                self.assertEqual(output.getvalue().splitlines(), [f"Scratch SQL fixture: {name}" for name in names])
 
     def test_malformed_migration_stream_stops_before_bootstrap(self):
         run = Mock(side_effect=[json.dumps([self.inspect()]), self.image(), "t", "BEGIN; COMMIT;"])
