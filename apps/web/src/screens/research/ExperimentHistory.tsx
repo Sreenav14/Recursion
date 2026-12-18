@@ -92,6 +92,7 @@ const labels = [
 const executionStatuses = new Set(["eligible", "queued", "running", "scoring", "reconciling", "completed", "failed", "cancelled", "blocked"]);
 
 function describeStopReason(reason: string) {
+  if (reason === "revision_request_not_completed") return "The revision did not complete. No revised candidate was scored.";
   if (reason === "owner_cancelled") return "The owner canceled this experiment.";
   if (reason === "no_admissible_model_revision") return "No eligible edit was proposed. The baseline was retained and no second experiment ran.";
   if (reason === "iteration_limit_without_threshold_improvement") return "The revised candidate missed the required improvement. The baseline was retained.";
@@ -133,6 +134,8 @@ function ExperimentIteration({ iteration, anchor, nextRevision, historyReason }:
   const measured = Boolean(verifiedDecision || verifiedNumeric);
   const iterationReason = iteration.stopping_reason !== historyReason ? iteration.stopping_reason : null;
   const revisionReason = revision?.reason !== historyReason && revision?.reason !== iterationReason ? revision?.reason : null;
+  const revisionFailed = revision?.action === "stop" &&
+    (revision.reason ?? iteration.stopping_reason ?? historyReason) === "revision_request_not_completed";
   return <li id={anchor} tabIndex={-1} className="grid min-w-0 scroll-mt-4 gap-3 border-t border-line py-4 text-sm">
     <div className="flex flex-wrap items-start justify-between gap-2">
       <div className="grid gap-1">
@@ -154,7 +157,8 @@ function ExperimentIteration({ iteration, anchor, nextRevision, historyReason }:
     </div>}
     {verifiedNumeric && <NumericExecutionResult result={numeric} />}
     {revision && (revision.action === "revise" || revision.action === "stop") && <div className="grid gap-1 rounded-md bg-raised px-3 py-2">
-      <p><strong>Revision decision:</strong> {revision.action === "revise" ? "Revise" : "Stop"}</p>
+      <p><strong>{revisionFailed ? "Revision outcome:" : "Revision decision:"}</strong>{" "}
+        {revisionFailed ? "Did not complete" : revision.action === "revise" ? "Revise" : "Stop"}</p>
       {revisionReason && <p>{describeStopReason(revisionReason)}</p>}
       {nextRevision && <a href={"#" + nextRevision.anchor} className="w-fit text-ink underline underline-offset-4">
         Open revision in iteration {nextRevision.round}

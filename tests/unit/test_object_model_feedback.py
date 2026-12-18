@@ -3,7 +3,7 @@ import json
 from contextlib import nullcontext
 from dataclasses import asdict, replace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from research.evaluation.research_metrics import ResearchMetricResult
@@ -31,6 +31,31 @@ class ObjectModelFeedbackTests(TestCase):
             "baseline_receipt_sha256": self.result.baseline_receipt_sha256,
             "candidate_receipt_sha256": self.result.candidate_receipt_sha256,
         }
+
+    def test_lock_query_cancelled_logs_safe_stage_and_does_not_allocate_provider_call(self):
+        from psycopg.errors import QueryCanceled
+        from research.persistence.object_model_feedback import work_object_model_feedback
+
+        cursor, queue, runtime, checkpoint = Mock(), Mock(), Mock(), Mock()
+        queue._transaction.return_value = nullcontext(cursor)
+        cursor.fetchone.return_value = (True,)
+        cursor.execute.side_effect = [None, None, QueryCanceled("sensitive SQL and parameters")]
+        job = Mock(id=uuid4(), fencing_token=7, payload={"plan_id": str(self.plan)})
+        queue._claim.return_value = job
+        module = "research.persistence.object_model_feedback"
+        with (patch(module + ".PostgresJobs", return_value=queue),
+              patch(module + "._context", return_value=None),
+              patch(module + ".ObjectiveModelCalls") as calls, self.assertLogs(module, level="WARNING") as logs):
+            with self.assertRaises(QueryCanceled):
+                work_object_model_feedback(Mock(), self.scope, "test-owner", checkpoint,
+                                           objective_runtime=runtime)
+        self.assertIn("stage=lock_revision exception=QueryCanceled sqlstate=57014", logs.output[0])
+        self.assertNotIn("sensitive SQL", logs.output[0])
+        self.assertNotIn(str(job.id), logs.output[0])
+        calls.assert_not_called()
+        checkpoint.assert_not_called()
+        queue.finish.assert_called_once_with(job.id, "test-owner", 7, "failed",
+                                             error_code="object_revision_incomplete")
 
     def test_queue_request_is_pinned_to_exact_verified_aggregate_and_curated_source(self):
         runtime = Mock(plan_route_id="existing-route")

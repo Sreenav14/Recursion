@@ -1,7 +1,10 @@
 """Durable, separately fenced model feedback for the reviewed object Python lane."""
 import json
+import logging
+import re
 from uuid import UUID
 
+from psycopg import Error as DatabaseError
 from psycopg.types.json import Jsonb
 
 from ..intelligence.gateway_errors import GatewayError, OperationUncertainError, RouteIneligibleError
@@ -14,6 +17,9 @@ from ..orchestration.objective_research import model_stop_reason
 from .jobs import PostgresJobs
 from .objective_model_calls import ObjectiveModelCalls
 from .workspace_guest_checks import WorkspaceGuestChecks
+
+
+logger = logging.getLogger(__name__)
 
 
 def _summarize_diagnostics(rows, version):
@@ -109,22 +115,27 @@ def work_object_model_feedback(connect, scope, owner, checkpoint_context, *, obj
         return row is not None
 
     plan = UUID(job.payload["plan_id"])
+    stage = "lock_revision"
     try:
         with queue._transaction() as cursor:
             cursor.execute("SELECT ar.lock_object_model_revision(%s,%s,%s,%s,%s,%s)",
                            (*ids, plan, job.id, owner, job.fencing_token))
             binding = cursor.fetchone()[0]
+            stage = "load_revision_context"
             current = _context(cursor, scope, plan) if binding else None
         if current is None:
             queue.finish(job.id, owner, job.fencing_token, "cancelled")
             return True
+        stage = "prepare_revision_request"
         _, comparison, evaluation, operation, digest, args = _prepare(scope, current, objective_runtime)
         if job.operation_key != operation or digest != binding["request_sha256"]:
             raise RouteIneligibleError("Object revision input differs from the queued request.")
         calls = ObjectiveModelCalls(queue, scope, plan, job, owner, objective_runtime,
                                     metered_enabled=metered_enabled, object_revision=True)
         reason = "model_stopped_or_no_admissible_revision"
+        stage = "open_revision_checkpoint"
         with queue.maintain_lease(job, owner, lease_seconds=120) as renew, checkpoint_context() as checkpointer:
+            stage = "run_revision_graph"
             try:
                 revision = checkpointed_object_research_revision(
                     checkpointer, scope=scope, plan_id=plan, comparison_id=comparison, evaluation_job_id=evaluation,
@@ -141,6 +152,7 @@ def work_object_model_feedback(connect, scope, owner, checkpoint_context, *, obj
                 if reason is None:
                     raise
                 revision = None
+            stage = "settle_revision"
             manifest = revision.manifest if revision else None
             with queue._transaction() as cursor:
                 cursor.execute("SELECT ar.finish_object_model_revision(%s,%s,%s,%s,%s,%s,%s,%s,%s)",
@@ -152,7 +164,11 @@ def work_object_model_feedback(connect, scope, owner, checkpoint_context, *, obj
         queue.finish(job.id, owner, job.fencing_token, "cancelled")
     except OperationUncertainError:
         queue.finish(job.id, owner, job.fencing_token, "failed", error_code="object_revision_provider_uncertain")
-    except Exception:
+    except Exception as error:
+        sqlstate = error.sqlstate if isinstance(error, DatabaseError) else None
+        logger.warning("Object model feedback failed: stage=%s exception=%s sqlstate=%s",
+                       stage, type(error).__name__,
+                       sqlstate if isinstance(sqlstate, str) and re.fullmatch(r"[0-9A-Z]{5}", sqlstate) else "-")
         queue.finish(job.id, owner, job.fencing_token, "failed", error_code="object_revision_incomplete")
         raise
     return True

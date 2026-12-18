@@ -111,3 +111,16 @@ it("shows a verified stop once while retaining the decision and any distinct ite
   expect(screen.queryByText("Iteration stopping reason:")).not.toBeInTheDocument();
   expect(screen.queryByText(reason)).toBeNull();
 });
+
+it("keeps the measured incumbent comparison when a requested revision did not complete", () => {
+  const reason = "revision_request_not_completed";
+  render(<ExperimentHistory history={{ stopping_reason: reason, iterations: [{
+    ...first, revision_decision: { action: "stop", reason }, stopping_reason: reason,
+  }] }} />);
+  expect(screen.getByText("The revision did not complete. No revised candidate was scored.")).toBeVisible();
+  expect(screen.getByText("Revision outcome:").parentElement).toHaveTextContent("Revision outcome: Did not complete");
+  expect(screen.getByText("Independent evaluation: baseline 11/16; candidate 9/16.")).toBeVisible();
+  expect(screen.queryByText("Revision decision:")).not.toBeInTheDocument();
+  expect(screen.queryByText(reason)).not.toBeInTheDocument();
+  expect(screen.queryByRole("heading", { name: "Iteration 2" })).not.toBeInTheDocument();
+});
