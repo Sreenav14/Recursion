@@ -206,6 +206,8 @@ it("keeps the last verified comparison without presenting an incomplete revision
   render(<RunJourney run={run} path="/research/test" experimentRequested />);
   expect(screen.getByRole("heading", { name: "Revision did not complete" })).toBeVisible();
   expect(screen.getByText(/No revised candidate was scored/)).toBeVisible();
+  expect(screen.getByText(/Last scored comparison.*stages complete/)).toBeVisible();
+  expect(screen.queryByText(/^Progress.*stages complete/)).not.toBeInTheDocument();
   expect(within(screen.getByLabelText("Latest verified scores")).getByText("11 / 16")).toBeVisible();
   expect(screen.queryByRole("heading", { name: "Experiment complete" })).not.toBeInTheDocument();
 });

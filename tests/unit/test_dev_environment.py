@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,7 +23,7 @@ from research.api.settings import (
     load_settings,
     validate_api_settings,
 )
-from research.development.commands import _primary_worker_environment, _web_dev_command, cmd_up
+from research.development.commands import _primary_worker_environment, _web_dev_command, cmd_doctor, cmd_up
 from research.development.configuration import load_dev_settings, resolve_worker
 from research.development.supervisor import (
     ForegroundProcessJob,
@@ -278,6 +280,25 @@ class AppFactoryAndLocalSessionTests(unittest.TestCase):
 
 
 class SupervisorAndWorkerRegistryTests(unittest.TestCase):
+    def test_primary_doctor_distinguishes_running_processes_from_project_readiness(self):
+        records = dict.fromkeys(("worker:knowledge", "worker:research", "worker:execution", "worker:evaluation"), object())
+        for pid_alive in (True, False):
+            with self.subTest(pid_alive=pid_alive):
+                text = StringIO()
+                with (patch("research.development.primary_profile.selected", return_value=True),
+                      patch("research.development.primary_profile.inspect_database", return_value=(5432, "head")),
+                      patch("research.development.commands.repo_root", return_value=Path.cwd()),
+                      patch("research.development.commands.load_dev_settings"),
+                      patch("research.development.commands.state_dir"),
+                      patch("research.development.commands.load_supervisor_state", return_value=records),
+                      patch("research.development.commands.is_owned_process_alive", return_value=(pid_alive, "")),
+                      patch("research.development.commands.probe_http_json", return_value=(200, {})),
+                      patch("research.development.commands.probe_http_status", return_value=200),
+                      redirect_stdout(text)):
+                    self.assertEqual(cmd_doctor(None), 0 if pid_alive else 1)
+                self.assertIn("Project-level worker readiness and heartbeat freshness were not checked.", text.getvalue())
+                self.assertIn("process check only" if pid_alive else "required workers not running", text.getvalue())
+
     def test_native_timing_requires_exact_owner_opt_in_and_only_reaches_execution(self):
         flag = "RECURSION_LOCAL_NATIVE_TIMING"
         configured = {"RECURSION_EXISTING_SETTING": "keep"}

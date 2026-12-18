@@ -1091,6 +1091,9 @@ def cmd_doctor(_args) -> int:
             print(f"[{'OK   ' if code == 200 and web == 200 else 'ERROR'}] API ready={code or 'down'}, frontend={web or 'down'}")
             if required - running:
                 print("[ERROR] required workers not running: " + ", ".join(sorted(required - running)))
+            else:
+                print("[OK   ] required worker processes are running (process check only)")
+            print("[INFO ] Project-level worker readiness and heartbeat freshness were not checked.")
             return 0 if code == 200 and web == 200 and required <= running else 1
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"[ERROR] primary profile: {error}")

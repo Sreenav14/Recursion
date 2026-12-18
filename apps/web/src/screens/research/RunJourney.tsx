@@ -273,7 +273,7 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
       </dl>
     </div>}
     <details className="study-disclosure" open={finishedReview ? undefined : true}>
-      <summary>Progress · {steps.filter(step => step.state === "done").length} of {steps.length} stages complete</summary>
+      <summary>{incompleteRevision ? "Last scored comparison" : "Progress"} · {steps.filter(step => step.state === "done").length} of {steps.length} stages complete</summary>
     <div className="stage-rail">
       <h3 className="studio-kicker">Stage journal</h3>
       <ol aria-label="Research stages" className="min-w-0 divide-y divide-line border-y border-line">

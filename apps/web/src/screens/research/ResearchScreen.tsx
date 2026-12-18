@@ -30,6 +30,7 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
   const actions = useIdempotentAction();
   const [objective, setObjective] = useState(initialObjective);
   const [interpretationUnavailable, setInterpretationUnavailable] = useState<string>();
+  const [interpretedKey, setInterpretedKey] = useState<string>();
   const [reviewed, setReviewed] = useState<{ key: string; receipt: string; value: ReviewedObjective }>();
   const [domain, setDomain] = useState<ResearchDomain>("auto");
   const [showSettings, setShowSettings] = useState(false);
@@ -141,10 +142,15 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
   useEffect(() => {
     setReviewed(review => review?.key === previewKey ? review : undefined);
     setInterpretationUnavailable(key => key === previewKey ? key : undefined);
+    setInterpretedKey(key => key === previewKey ? key : undefined);
   }, [previewKey]);
   const currentReview = reviewed?.key === previewKey ? reviewed : undefined;
+  const meteredPreview = capabilities.data?.local_objective_models === true;
+  // An optional paid preview should not block saving an unreviewed objective.
+  // Once a result exists, the existing review and clarification gates still apply.
+  const canSaveBeforeMeteredPreview = meteredPreview && interpretedKey !== previewKey && !currentReview;
   const interpretationNeeded = capabilities.isPending ||
-    (previewAvailable && !currentReview && interpretationUnavailable !== previewKey) ||
+    (previewAvailable && !currentReview && interpretationUnavailable !== previewKey && !canSaveBeforeMeteredPreview) ||
     Boolean(currentReview?.value.interpretation.clarifying_questions.length);
   const choices = [
     pythonEvaluation ? "Independent Python experiment" : restrictedContract ? "Registered experiment" :
@@ -251,11 +257,12 @@ export function ResearchScreen({ scope, planId, initialObjective = "" }: {
             <ObjectivePreview key={previewKey} scope={scope} input={previewInput} disabled={busy || invalidReferences || objectiveTooLong}
               onUnavailable={setInterpretationUnavailable}
               available={previewAvailable} answerLimit={answerLimit} checking={capabilities.isPending}
-              metered={capabilities.data?.local_objective_models === true}
+              metered={meteredPreview}
               maxOutputTokens={capabilities.data?.objective_preview_max_output_tokens}
               acceptsTokenCap={capabilities.data?.objective_preview_accepts_token_cap}
               onReviewed={(key, value: ObjectiveInterpretation, clarification_answers) => {
                 const { receipt, ...interpretation } = value;
+                setInterpretedKey(key);
                 if (receipt) setReviewed({ key, receipt, value: { interpretation, clarification_answers } });
               }} />
             <div className="research-choices">

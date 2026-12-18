@@ -326,6 +326,40 @@ it("shows a separate model interpretation without saving or changing the draft, 
   expect(screen.queryByRole("heading", { name: "Objective interpretation" })).not.toBeInTheDocument();
 });
 
+it("saves a Python-scoped pending objective without contacting an available metered planner", async () => {
+  currentRole.value = "owner";
+  const scope = { workspaceId: "workspace", projectId: "project" };
+  const objective = "Compare two deterministic sorting routines on generated benchmark cases.";
+  const pendingPlan = { id: "pending-python", objective, domain: "auto", state: "needs_input",
+    objective_review_pending: true, python_evaluation_draft: true };
+  const cache = new QueryClient();
+  client.researchCapabilities.mockResolvedValue({
+    objective_preview_available: true, local_objective_models: true, python_experiment_available: true,
+  });
+  client.createResearchPlan.mockResolvedValue(pendingPlan);
+  render(<QueryClientProvider client={cache}>
+    <ResearchScreen scope={scope} initialObjective={objective} />
+  </QueryClientProvider>);
+
+  fireEvent.click(await screen.findByText(/Method and experiment settings/));
+  fireEvent.click(screen.getByLabelText("Request an independently evaluated Python experiment"));
+  const save = await screen.findByRole("button", { name: "Save objective as pending" });
+  expect(save).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Interpret objective" })).toBeEnabled();
+  fireEvent.click(save);
+  await waitFor(() => expect(cache.getQueryData(["research-plan", scope.workspaceId, scope.projectId, pendingPlan.id])).toEqual(pendingPlan));
+  expect(client.createResearchPlan).toHaveBeenCalledExactlyOnceWith(scope, expect.objectContaining({
+    objective, domain: "auto", python_evaluation_draft: true, experiment_required: true,
+    generate_workspace: true, require_objective_completeness: true, snapshot_id: null,
+    work_limits: { max_stages: 4, max_elapsed_seconds: 900 },
+  }), expect.any(String));
+  const request = client.createResearchPlan.mock.calls[0][1];
+  expect(request).not.toHaveProperty("interpretation_receipt");
+  expect(request).not.toHaveProperty("objective_understanding");
+  expect(request).not.toHaveProperty("budget_authorization");
+  expect(client.interpretObjective).not.toHaveBeenCalled();
+});
+
 it.each([undefined, "pending-plan"])("authorizes one metered preview from the new or pending objective (%s)", async planId => {
   currentRole.value = "owner";
   const scope = { workspaceId: "workspace", projectId: "project" };
@@ -367,6 +401,10 @@ it.each([undefined, "pending-plan"])("authorizes one metered preview from the ne
   expect(client.interpretObjective).toHaveBeenCalledExactlyOnceWith(
     scope, expect.objectContaining({ objective }), expect.any(String), true,
   );
+  if (!planId) {
+    expect(screen.queryByRole("button", { name: "Save objective as pending" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Review research plan" })).toBeEnabled();
+  }
   expect(client.createResearchPlan).not.toHaveBeenCalled();
 });
 
