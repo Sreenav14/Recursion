@@ -3,7 +3,7 @@
 import json
 from dataclasses import dataclass
 from hashlib import sha256
-from math import fsum, isfinite, log2, sqrt
+from math import fsum, isfinite, log2, sqrt, ulp
 from re import fullmatch
 from typing import Literal
 
@@ -17,7 +17,9 @@ MAX_CANDIDATES_PER_SAMPLE = 1_000
 MAX_K = 100
 MAX_PUBLIC_INPUT_BYTES = 64 * 1024
 MAX_ABS_NUMERIC_VALUE = 10**12
+MAX_REGRESSION_ERROR = 2 * MAX_ABS_NUMERIC_VALUE
 MAX_RELEVANCE = 30
+_OMITTED = object()
 
 
 @dataclass(frozen=True)
@@ -38,6 +40,23 @@ class ResearchMetricSpec:
     @property
     def direction(self) -> Direction:
         return "minimize" if self.metric in ("mae", "rmse") else "maximize"
+
+
+def valid_metric_comparison(spec, baseline, candidate, delta, *, improvement=_OMITTED) -> bool:
+    """Validate evaluator aggregates without widening admissible inputs or predictions."""
+    upper = MAX_REGRESSION_ERROR if spec.direction == "minimize" else 1
+    if not all(type(value) in (int, float) and 0 <= value <= upper for value in (baseline, candidate)):
+        return False
+    expected = candidate - baseline
+    tolerance = 8 * ulp(1.0) * max(1, baseline, candidate)
+
+    def consistent(value, measured):
+        return (type(value) in (int, float) and -upper <= value <= upper
+                and (value > 0) == (measured > 0) and (value < 0) == (measured < 0)
+                and abs(value - measured) <= tolerance)
+
+    return consistent(delta, expected) and (improvement is _OMITTED or consistent(
+        improvement, expected if spec.direction == "maximize" else -expected))
 
 
 @dataclass(frozen=True)

@@ -207,6 +207,12 @@ it("keeps the last verified comparison without presenting an incomplete revision
   expect(screen.getByRole("heading", { name: "Revision did not complete" })).toBeVisible();
   expect(screen.getByText(/No revised candidate was scored/)).toBeVisible();
   expect(screen.getByText(/Last scored comparison.*stages complete/)).toBeVisible();
+  const review = screen.getByRole("link", { name: "Review last scored comparison" });
+  expect(review).toHaveAttribute("href", "/research/test?view=experiments");
+  expect(review.closest(".research-next-step")).not.toBeNull();
+  review.focus();
+  expect(review).toHaveFocus();
+  expect(screen.queryByRole("button", { name: /Retry|Start/i })).not.toBeInTheDocument();
   expect(screen.queryByText(/^Progress.*stages complete/)).not.toBeInTheDocument();
   expect(within(screen.getByLabelText("Latest verified scores")).getByText("11 / 16")).toBeVisible();
   expect(screen.queryByRole("heading", { name: "Experiment complete" })).not.toBeInTheDocument();

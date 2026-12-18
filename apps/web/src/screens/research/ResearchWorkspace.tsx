@@ -1163,7 +1163,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
             A scoring rule could not be inferred confidently. Clarify what would count as a better result in the research objective.
           </p>}
           {!savedSetup && pythonReview.data?.status === "pending" &&
-            pythonReview.data.evaluation_package_status === "package_requested" && <p role="status">
+            !setupChecks.length && pythonReview.data.evaluation_package_status === "package_requested" && <p role="status">
             The proposed evaluation package is waiting for the independent evaluator. No experiment will start before the decision.
           </p>}
           {!savedSetup && pythonReview.data?.status === "pending" &&

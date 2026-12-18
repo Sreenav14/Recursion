@@ -501,7 +501,7 @@ class PostgresResearchRuns:
             limits = ResearchWorkLimits.model_validate(saved_limits) if saved_limits else None
             if objective_review and live:
                 payload = {"model_execution": approval.model_execution, "model_budget": limits_policy.model_dump(),
-                           "analysis_output_policy": "shared-v1", "study_memory_version": 2, "revision_policy": "evidence-v1",
+                           "analysis_output_policy": "shared-v1", "study_memory_version": 2, "revision_policy": "evidence-v2",
                            "model_runtime_sha256": model_runtime_sha256, "fetch_public_references": approval.fetch_public_references}
                 if ordinary_opt_out:
                     payload["local_investigation_metered_pin"] = _local_investigation_pin
@@ -1005,12 +1005,14 @@ def run_fixture_job(connect, scope, owner, lane, *, objective_runtime=None, know
                         version = job.payload["study_memory_version"]
                         if type(version) is not int or version not in (1, 2):
                             raise PolicyDeniedError("Unsupported study memory version.")
-                    if job.payload.get("revision_policy") not in (None, "evidence-v1"):
+                    revision_policy = job.payload.get("revision_policy")
+                    if revision_policy not in (None, "evidence-v1", "evidence-v2"):
                         raise PolicyDeniedError("Unsupported research revision policy.")
                     study = dict(plan_id=plan_id, plan=plan, runtime=objective_runtime,
                         analysis_output_policy=job.payload.get("analysis_output_policy"),
                         share_findings=job.payload.get("study_memory_version", 0),
-                        evidence_revision=job.payload.get("revision_policy") == "evidence-v1",
+                        evidence_revision=revision_policy in ("evidence-v1", "evidence-v2"),
+                        select_eligible_durable_followup=revision_policy == "evidence-v2",
                         call=calls.invoke, gather=gather, collect_public=public,
                         budget=ObjectiveModelBudget.from_job(job.payload), alive=active)
                     def active_sources(excerpts):

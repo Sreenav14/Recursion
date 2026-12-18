@@ -2,7 +2,7 @@
 from unittest import TestCase
 from unittest.mock import patch
 
-from research.knowledge.public_references import _html_passages, collect_public_references
+from research.knowledge.public_references import _html_passages, _passage, collect_public_references
 
 
 class PublicPassageRankingTests(TestCase):
@@ -60,3 +60,38 @@ class PublicPassageRankingTests(TestCase):
         self.assertIn(second, passages[1])
         self.assertLessEqual(sum(map(len, passages)), 2200)
         self.assertTrue(all(passage in " ".join(source.split()) for passage in passages))
+
+    def test_unicode_fallback_finds_a_contiguous_late_topic(self):
+        filler = " neutral prose " * 200
+        quote = "Η θερμική αγωγιμότητα μειώθηκε."
+        source = f"{filler}{quote}{filler}"
+        selected = _passage(source, "θερμική αγωγιμότητα")
+        self.assertIn(quote, selected)
+        self.assertIn(selected, " ".join(source.split()))
+        self.assertLessEqual(len(selected), 2200)
+
+    def test_unicode_pdf_selects_the_relevant_page_not_first_page(self):
+        from hashlib import sha256
+        from urllib.parse import urlsplit
+        from unittest.mock import MagicMock
+
+        url = "https://papers.example/reference.pdf"
+        body = b"%PDF-mocked-authorized-fixture"
+        quote = "Η θερμική αγωγιμότητα μειώθηκε."
+        connection = MagicMock()
+        response = connection.getresponse.return_value
+        response.status = 200
+        response.headers.get_content_type.return_value = "application/pdf"
+        response.getheader.return_value = "identity"
+        response.read.return_value = body
+        with (patch("research.knowledge.public_references._approved_connection",
+                    return_value=(urlsplit(url), connection)),
+              patch("research.knowledge.pdf_text.configured_pdf_extractor", return_value=object()),
+              patch("research.knowledge.pdf_text.extract_pdf_text", return_value=["Άλλα αποτελέσματα.", quote])):
+            sources, issues = collect_public_references(
+                [url], {"papers.example"}, objective="θερμική αγωγιμότητα", read_limit=1, follow_links=False)
+        self.assertEqual(issues, [])
+        self.assertEqual(len(sources), 1)
+        self.assertEqual(sources[0]["page_number"], 2)
+        self.assertEqual(sources[0]["excerpt"], quote)
+        self.assertEqual(sources[0]["document_sha256"], sha256(body).hexdigest())

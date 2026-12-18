@@ -1,15 +1,16 @@
-from dataclasses import replace
+from dataclasses import asdict, replace
 from hashlib import sha256
 import json
 from unittest import TestCase
 from uuid import uuid4
 
 from research.api.object_storage import ObjectRef
+from research.api.objective_report import _measurement
 from research.evaluation.object_research_metrics import (
     ObjectMetricApproval, ObjectMetricLane, compare_object_research_metrics,
     object_development_cohort_sha256, object_input_sha256,
 )
-from research.evaluation.research_metrics import ResearchMetricSpec
+from research.evaluation.research_metrics import MAX_ABS_NUMERIC_VALUE, ResearchMetricSpec, valid_metric_comparison
 from research.experiments.research_environment import (
     MIB, ObjectDatasetHandle, ResearchEnvironment, ResearchResourceBudget,
 )
@@ -85,6 +86,39 @@ class ObjectMetricsTests(TestCase):
                          (2, .5, 1., .5))
         self.assertEqual(self.store.calls, [(self.base.predictions, 128*1024), (self.cand.predictions, 128*1024)])
         self.assertEqual(result.candidate_receipt_sha256, self.approval.candidate_receipt_sha256)
+
+    def test_scalar_boundary_predictions_produce_reportable_double_bound_error(self):
+        bound = MAX_ABS_NUMERIC_VALUE
+        cases = [{"sample_id": "boundary", "target": -bound}]
+        baseline, candidate = self.lane("a", [0]), self.lane("b", [bound])
+        for metric in ("mae", "rmse"):
+            with self.subTest(metric=metric):
+                spec = ResearchMetricSpec(metric)
+                approval = self.approve(spec, cases, baseline, candidate)
+                result = self.evaluate(approval=approval, baseline=baseline, candidate=candidate, cases=cases)
+                self.assertEqual((result.baseline_score, result.candidate_score,
+                                  result.candidate_minus_baseline, result.improvement),
+                                 (bound, 2 * bound, bound, -bound))
+                self.assertEqual(_measurement({"numeric_result": asdict(result)}),
+                                 (metric, 1, bound, 2 * bound, "minimize"))
+                wrong_delta = asdict(result) | {"candidate_minus_baseline": -bound}
+                self.assertIsNone(_measurement({"numeric_result": wrong_delta}))
+                exceeded = self.lane("b", [bound + 1])
+                illegal = self.approve(spec, cases, baseline, exceeded)
+                with self.assertRaisesRegex(ValueError, "bounded numeric predictions"):
+                    self.evaluate(approval=illegal, baseline=baseline, candidate=exceeded, cases=cases)
+
+    def test_aggregate_predicate_checks_limit_delta_and_metric_direction(self):
+        bound = MAX_ABS_NUMERIC_VALUE
+        regression = ResearchMetricSpec("mae")
+        ranking = ResearchMetricSpec("ndcg_at_k", 2)
+        self.assertTrue(valid_metric_comparison(regression, 0, 2*bound, 2*bound, improvement=-2*bound))
+        self.assertFalse(valid_metric_comparison(regression, 0, 2*bound + 1, 2*bound + 1))
+        self.assertFalse(valid_metric_comparison(regression, 0, 2*bound, 2*bound, improvement=2*bound))
+        self.assertFalse(valid_metric_comparison(regression, 0, 2*bound, 2*bound, improvement=None))
+        self.assertTrue(valid_metric_comparison(ranking, 0, 1, 1, improvement=1))
+        self.assertFalse(valid_metric_comparison(ranking, 0, 1.01, 1.01))
+        self.assertFalse(valid_metric_comparison(ranking, 1, 1, 0.0001))
 
     def test_larger_regression_cohort_uses_v2_sample_cap_not_v1(self):
         cases = [{"sample_id": f"case-{n}", "target": 2} for n in range(225)]

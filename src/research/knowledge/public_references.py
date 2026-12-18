@@ -96,9 +96,9 @@ def _passage(text, objective):
     text = " ".join(text.split())
     if len(text) <= 2200 or not objective:
         return text[:2200]
-    terms = set(re.findall(r"[a-z0-9]{4,}", objective.casefold()))
+    terms = set(re.findall(r"[^\W_]{4,}", objective.casefold()))
     def score(start):
-        return len(terms.intersection(re.findall(r"[a-z0-9]{4,}", text[start:start+2200].casefold())))
+        return len(terms.intersection(re.findall(r"[^\W_]{4,}", text[start:start+2200].casefold())))
     starts = [*range(0, len(text) - 2200, 550), len(text) - 2200]
     start = max(starts, key=score)
     if start and text[start-1] != " ":
@@ -196,10 +196,10 @@ def _fetch(url, allowed_hosts, *, objective="", passage_goals=()):
             pages = extract_pdf_text(body, extractor)
         except ValueError:
             raise _ReferenceReadFailed("reference_pdf_unreadable") from None
-        terms = set(re.findall(r"[a-z0-9]{4,}", objective.casefold()))
+        terms = set(re.findall(r"[^\W_]{4,}", objective.casefold()))
         ranked = [(index, _passage(page, objective)) for index, page in enumerate(pages, 1) if page.strip()]
         page, excerpt = max(ranked, key=lambda item: (len(terms & set(re.findall(
-            r"[a-z0-9]{4,}", item[1].casefold()))), -item[0]))
+            r"[^\W_]{4,}", item[1].casefold()))), -item[0]))
         return excerpt, [], {"source_kind": "pdf_extracted_passage", "document_sha256": sha256(body).hexdigest(),
                              "page_number": page, "extracted_pages": len(pages)}
     decoded = body.decode("utf-8", errors="replace")

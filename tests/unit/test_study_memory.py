@@ -226,6 +226,87 @@ class StudyMemoryTests(TestCase):
         conduct_objective_study(**(self.params | {"call": call}))
         self.assertIn("Reassess First", self.requests[-1]["specialist"]["question"])
 
+    def test_v2_resumes_first_synced_checkpoint_only_with_exact_study_authority(self):
+        class CrashAfterInput(InMemorySaver):
+            interrupt = True
+
+            def put(self, config, checkpoint, metadata, new_versions):
+                saved = super().put(config, checkpoint, metadata, new_versions)
+                if self.interrupt and metadata.get("source") == "input":
+                    self.interrupt = False
+                    raise RuntimeError("offline worker loss after synced objective input")
+                return saved
+
+        store = CrashAfterInput()
+        thread_id = f"objective-v2-input:{self.params['plan_id']}"
+        options = self.params | {"select_eligible_durable_followup": True, "gather": lambda *_: []}
+        with self.assertRaisesRegex(RuntimeError, "loss after synced objective input"):
+            checkpointed_objective_study(store, thread_id, **options)
+        self.assertEqual(self.requests, [])
+        with self.assertRaisesRegex(ValueError, "authority|inputs changed"):
+            checkpointed_objective_study(store, thread_id, **(options | {
+                "plan": {"objective": "Wrong objective for this checkpoint."}}))
+        self.assertEqual(self.requests, [])
+        receipt = checkpointed_objective_study(store, thread_id, **options)
+        self.assertEqual(len(self.requests), 3)
+        self.assertEqual(checkpointed_objective_study(store, thread_id, **options), receipt)
+        self.assertEqual(len(self.requests), 3)
+
+    def test_pinned_durable_followup_skips_unavailable_or_duplicate_parents_without_changing_legacy(self):
+        from .test_durable_objective_grants import specialist
+
+        budget = ObjectiveModelBudget.model_validate({"max_calls": 7, "max_tokens": 21000, "max_iterations": 1,
+            "specialist_budget": {"max_calls": 4, "max_tokens": 10000, "max_active": 1, "durable_grants": True}})
+        eligible = {"role": "Trace corroboration", "profile": "research",
+                    "question": "Which independent source corroborates the finding?"}
+        for order, bad_profile, available, new_policy in (
+            (("Scope", "Duplicate", "Verification"), None, True, True),
+            (("Duplicate", "Verification", "Scope"), "reasoning", True, True),
+            (("Scope", "Duplicate", "Verification"), None, False, True),
+            (("Scope", "Duplicate", "Verification"), None, True, False),
+        ):
+            with self.subTest(order=order, bad_profile=bad_profile, available=available, new_policy=new_policy):
+                requests = []
+
+                def call(route, operation, request):
+                    if route == "planner":
+                        return request.structured_contract.model_validate({"title": "Document controls",
+                            "interpretation": "Analyze evidence gaps.", "questions": ["What is valid?"],
+                            "success_criteria": ["Report limits."], "specialists": [specialist(role) for role in order]})
+                    assignment = request.research_assignment
+                    role = assignment["role"]
+                    requests.append(assignment)
+                    result = {"approaches": [{"title": role, "hypothesis": "Evidence is incomplete.", "claims": [],
+                                              "proposed_test": "Check documents", "prototype": "No code."}],
+                              "open_questions": ["What is missing?"]}
+                    if role == "Verification" and available:
+                        result["followup"] = eligible
+                    if role == "Duplicate":
+                        duplicate = specialist("Scope", profile=bad_profile or "research")
+                        result["followup"] = {key: duplicate[key] for key in ("role", "question", "profile")}
+                    return request.structured_contract.model_validate(result)
+
+                options = self.params | {"budget": budget, "gather": lambda *_: [], "call": call,
+                                         "share_findings": 2, "evidence_revision": True,
+                                         "select_eligible_durable_followup": new_policy}
+                checkpointer = InMemorySaver()
+                key = f"objective-followup:{self.params['plan_id']}"
+                receipt = checkpointed_objective_study(checkpointer, key, **options)
+                expected = [*order, eligible["role"]] if available and new_policy else list(order)
+                self.assertEqual([entry["role"] for entry in requests], expected)
+                if available and new_policy:
+                    self.assertEqual(requests[-1]["parent_id"], next(row["id"] for row in requests
+                                                                    if row["role"] == "Verification"))
+                    self.assertEqual(requests[-1]["iteration"], 1)
+                else:
+                    self.assertEqual(receipt["adaptive_decision"]["status"], "deferred_no_durable_parent_proposal")
+                self.assertEqual(checkpointed_objective_study(checkpointer, key, **options), receipt)
+                self.assertEqual(len(requests), len(expected))
+                with self.assertRaisesRegex(ValueError, "authority does not match"):
+                    checkpointed_objective_study(checkpointer, key, **(options | {
+                        "select_eligible_durable_followup": not new_policy}))
+                self.assertEqual(len(requests), len(expected))
+
     def test_retirement_between_attempts_prevents_retry(self):
         live = True
         def call(route, operation, request):

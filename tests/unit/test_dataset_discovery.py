@@ -110,6 +110,23 @@ class DatasetDiscoveryTests(TestCase):
         approved = plan("Build a movie recommender.", constraints=["Use synthetic data."])
         self.assertIs(public_development_source(approved), SyntheticMovies)
 
+    def test_pending_synthetic_consent_does_not_select_preparation(self):
+        from unittest.mock import patch
+        from research.evaluation.dataset_discovery import SyntheticMovies
+
+        objective = "Build a movie recommender."
+        with patch.object(SyntheticMovies, "fetch_bundle") as prepare:
+            for text in ("Use synthetic data once I confirm.",
+                         "Use synthetic data only upon approval.",
+                         "Use synthetic data. Wait before generating anything."):
+                with self.subTest(text=text):
+                    source = public_development_source(plan(f"{objective} {text}"))
+                    if source is not None:
+                        source.fetch_bundle()
+                    self.assertIsNone(source)
+            prepare.assert_not_called()
+        self.assertIs(public_development_source(plan(f"{objective} Use synthetic data.")), SyntheticMovies)
+
     def test_reviewed_denial_or_unmet_condition_cannot_enable_synthetic_retrieval(self):
         objective = "Compare memory retrieval strategies."
         for answer in ("If measured logs are unavailable, create synthetic sessions.",

@@ -18,6 +18,11 @@ _REFERENCE_DIRECTIVE = re.compile(
     rf"\s+(?:(?:as|for)\s+(?:the |a |an )?)?{_REFERENCE_NOUN}\b",
     re.IGNORECASE,
 )
+# This suffix describes scoring, not fitting on a new subset or combining methods.
+_SCORING_COHORT_SUFFIX = (
+    r"(?: on (?:the )?(?:frozen (?:development (?:cohort|split|cases|observations|data)|observations)"
+    r"|latest (?:[1-9][0-9]?|1[01][0-9]|120) (?:available )?months))?"
+)
 _REFERENCE_MENTION = re.compile(
     rf"\b(?:as (?:the |a |an )?|for (?:the |a |an )?|seasonal |persistence |existing |provided |specified |previous )"
     rf"{_REFERENCE_NOUN}\b",
@@ -82,8 +87,14 @@ def _canonical_training_median(text, targets):
 
 
 def _explicit_targets(text):
-    targets = [match[1] for directive in (_REFERENCE_DIRECTIVE, _ALTERNATE_COMPARISON)
-               for match in directive.finditer(text)]
+    targets = []
+    for directive in (_REFERENCE_DIRECTIVE, _ALTERNATE_COMPARISON):
+        for match in directive.finditer(text):
+            tail = re.split(r"[.!?\n;]", text[match.end():], maxsplit=1)[0].strip()
+            # Keep attached modifiers after "as the baseline"; dropping them
+            # would turn a modified comparator into an unqualified built-in.
+            qualifier = tail if re.match(r"^(?:on|using|over|from|with|by|for|trained|fitted)\b", tail, re.I) else ""
+            targets.append(" ".join(filter(None, (match[1], qualifier))))
     for match in _TARGET_INTRO.finditer(text):
         tail = text[match.end():].lstrip()
         clause = re.split(r"[.!?\n;]", tail, maxsplit=1)[0]
@@ -129,8 +140,7 @@ def generated_reference_intent(objective: str, answers=None, constraints=None, *
         choice = next(
             ((method, period) for target, method, period in allowed
              if (method == POPULARITY) == ranking
-             and re.fullmatch(target + r"(?: (?:on|using|as) (?!.*\b(?:or|versus|vs\.?|against)\b).+)?",
-                              clause.strip(), re.IGNORECASE)),
+             and re.fullmatch(target + _SCORING_COHORT_SUFFIX, clause.strip(), re.IGNORECASE)),
             None,
         )
         if (choice is None and not ranking
@@ -141,8 +151,7 @@ def generated_reference_intent(objective: str, answers=None, constraints=None, *
         if choice is None and not ranking:
             seasonal = re.fullmatch(
                 r"([1-9][0-9]{0,2})[- ]months? seasonal lag"
-                r"(?: (?:on|using|as) (?!.*\b(?:or|versus|vs\.?|against)\b).+)?",
-                clause.strip(), re.I)
+                + _SCORING_COHORT_SUFFIX, clause.strip(), re.I)
             if seasonal is not None:
                 period = int(seasonal.group(1))
                 if period <= _ALLOWED_PERIOD_MAX:

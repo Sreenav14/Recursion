@@ -236,7 +236,8 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
     : cleanupPending ? "Wait for the sandbox cleanup receipt. Earlier verified results remain available." : state === "cancelled" ? "Review the saved stages. No further work is scheduled."
     : setup || (focusStage === prep && prep.state === "blocked") ? prep.detail
       : focusStage?.view ? (current ? "Follow the stage that's active now." : "Inspect the blocked stage before requesting another run.")
-        : comparison ? "Review the measured result and its receipts before drawing conclusions."
+        : comparison ? incompleteRevision ? "Inspect the last verified scores and execution receipts. No new run is needed to view them."
+          : "Review the measured result and its receipts before drawing conclusions."
           : !run && modelBlocked ? "Review the model route requirements before starting."
             : !run && prep.state === "waiting" ? "Review the plan and its setup requirements."
               : prep.state === "active" ? "Check the evaluation review for its decision."
@@ -254,6 +255,10 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
         {finishedReview && <Link className="mt-2 inline-flex items-center gap-2 text-sm font-semibold" to={researchRecordPath(path, "findings")}>
           Open findings <ArrowRight size={15} aria-hidden />
         </Link>}
+        {!interrupted && !focusStage && comparison && <Link to={researchRecordPath(path, "experiments")}
+          className="inline-flex min-h-11 items-center gap-1 text-sm font-medium underline underline-offset-2">
+          {incompleteRevision ? "Review last scored comparison" : "View experiment evidence"}<ArrowRight size={13} aria-hidden="true" />
+        </Link>}
         {focusStage?.view && <Link to={researchRecordPath(path, focusStage.view)}
           className="inline-flex min-h-11 items-center gap-1 text-sm font-medium underline underline-offset-2">
           {focusStage === sandbox && sandbox.state === "blocked" ? "Inspect sandbox requirements" :
@@ -264,7 +269,7 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
     {comparison && <div className="grid min-w-0 gap-2 border-t border-line pt-3">
       <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
         <h3 className="text-sm font-semibold">Latest verified comparison{comparison.iteration !== undefined ? " · Iteration " + comparison.iteration : ""}</h3>
-        <Link to={researchRecordPath(path, "experiments")} className="text-sm font-medium underline underline-offset-2">View experiment evidence</Link>
+        {(interrupted || focusStage) && <Link to={researchRecordPath(path, "experiments")} className="text-sm font-medium underline underline-offset-2">View experiment evidence</Link>}
       </div>
       <p className="text-xs text-muted">{comparison.metric} · {comparison.note}</p>
       <dl aria-label="Latest verified scores" className="grid grid-cols-2 gap-3">

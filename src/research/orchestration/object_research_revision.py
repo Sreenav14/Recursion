@@ -5,14 +5,14 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
-from math import isclose, isfinite
+from math import isfinite
 import re
 from typing import Annotated, Literal, TypedDict
 from uuid import UUID
 
 from pydantic import Field, StringConstraints, TypeAdapter, model_validator
 
-from ..evaluation.research_metrics import ResearchMetricResult, ResearchMetricSpec
+from ..evaluation.research_metrics import ResearchMetricResult, ResearchMetricSpec, valid_metric_comparison
 from ..experiments.workspace import ExperimentalWorkspace, FilePath
 from ..intelligence.gateway import GatewayRequest, PLAN_MAX_OUTPUT_TOKENS
 from ..kernel import Scope, fingerprint
@@ -97,18 +97,13 @@ def _verified_aggregate(result):
     spec = ResearchMetricSpec(result.metric, result.k)
     values = (result.baseline_score, result.candidate_score, result.candidate_minus_baseline, result.improvement)
     if (result.direction != spec.direction or type(result.samples) is not int or not 1 <= result.samples <= 1_000_000
-            or not all(_is_number(value) for value in values)
             or not _is_sha(result.baseline_receipt_sha256) or not _is_sha(result.candidate_receipt_sha256)
             or result.baseline_receipt_sha256 == result.candidate_receipt_sha256):
         raise ValueError("Invalid independently evaluated development aggregate")
     baseline, candidate, delta, improvement = values
-    upper = 1 if spec.metric in ("recall_at_k", "ndcg_at_k") else 10**12
-    computed = candidate - baseline
-    measured = _measured_improvement(result)
-    if (not 0 <= baseline <= upper or not 0 <= candidate <= upper
-            or not isclose(delta, computed)
-            or not isclose(improvement, measured)):
+    if not valid_metric_comparison(spec, baseline, candidate, delta, improvement=improvement):
         raise ValueError("Development score arithmetic does not match its metric")
+    measured = _measured_improvement(result)
     return {
         "metric": spec.metric, "k": spec.k, "direction": spec.direction, "samples": result.samples,
         "baseline_score": baseline, "candidate_score": candidate, "improvement": measured,

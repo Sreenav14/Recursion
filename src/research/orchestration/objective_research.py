@@ -518,7 +518,11 @@ def checkpointed_objective_study(checkpointer, thread_id, *, collect_public=None
     from .checkpoints import invoke_or_resume
 
     plan_id = str(study.get("plan_id", ""))
-    authority = fingerprint([plan_id, plan_sha256 if plan_sha256 is not None else study.get("plan")])
+    authority_inputs = [plan_id, plan_sha256 if plan_sha256 is not None else study.get("plan")]
+    pinned_followup_policy = study.get("select_eligible_durable_followup") is True
+    if pinned_followup_policy:
+        authority_inputs.append("evidence-v2")
+    authority = fingerprint(authority_inputs)
 
     def check_lease():
         if not study["alive"]():
@@ -610,24 +614,37 @@ def checkpointed_objective_study(checkpointer, thread_id, *, collect_public=None
     check_lease()
     config = {"configurable": {"thread_id": thread_id}}
     saved = graph.get_state(config)
-    if saved.metadata:
-        pinned_authority = saved.values.get("plan_authority")
-        if pinned_authority is None:
-            # Old production keys already include the exact plan UUID; unscoped
-            # historical keys cannot establish authority without retained memory.
-            legacy_memory = (saved.values.get("receipt") or {}).get("shared_memory") or {}
-            parts = thread_id.split(":")
-            legacy_scoped = (bool(plan_id) and parts[-1] == plan_id and (
-                (len(parts) == 5 and parts[:2] == ["research-v1", "objective"])
-                or (len(parts) == 2 and parts[0] == "benchmark-d")))
-            if not legacy_scoped and not (plan_id and legacy_memory.get("plan_id") == plan_id):
-                raise ValueError("Unbound objective checkpoint or plan.")
-        elif pinned_authority != authority:
-            raise ValueError("Objective authority does not match the checkpoint or plan.")
-    receipt = invoke_or_resume(graph, config, {
-        "plan_authority": authority, "public_sources": [], "unresolved_references": [],
-    })["receipt"]
+    initial = {"plan_authority": authority, "public_sources": [], "unresolved_references": []}
+    if pinned_followup_policy and saved.metadata and saved.metadata.get("source") == "input":
+        # The raw START checkpoint may not expose a next node yet. Resume
+        # only if the durable input and any materialized values still match.
+        stored = checkpointer.get_tuple(saved.config)
+        raw_input = stored.checkpoint.get("channel_values", {}).get(START) if stored else None
+        if (saved.metadata.get("step") != -1 or raw_input != initial
+                or not all(key in initial and value == initial[key] for key, value in saved.values.items())):
+            raise ValueError("Objective checkpoint inputs changed.")
+        completed = graph.invoke(None, {**config, "max_concurrency": 3}, durability="sync")
+    else:
+        if saved.metadata:
+            pinned_authority = saved.values.get("plan_authority")
+            if pinned_authority is None:
+                if pinned_followup_policy:
+                    raise ValueError("Unbound objective checkpoint or plan.")
+                # Historical scoped keys can establish legacy authority.
+                legacy_memory = (saved.values.get("receipt") or {}).get("shared_memory") or {}
+                parts = thread_id.split(":")
+                legacy_scoped = (bool(plan_id) and parts[-1] == plan_id and (
+                    (len(parts) == 5 and parts[:2] == ["research-v1", "objective"])
+                    or (len(parts) == 2 and parts[0] == "benchmark-d")))
+                if not legacy_scoped and not (plan_id and legacy_memory.get("plan_id") == plan_id):
+                    raise ValueError("Unbound objective checkpoint or plan.")
+            elif pinned_authority != authority:
+                raise ValueError("Objective authority does not match the checkpoint or plan.")
+        completed = invoke_or_resume(graph, config, initial)
     check_lease()
+    if pinned_followup_policy and completed.get("plan_authority") != authority:
+        raise ValueError("Objective authority does not match the checkpoint or plan.")
+    receipt = completed["receipt"]
     memory = receipt.get("shared_memory")
     if study.get("share_findings") or memory is not None:
         if not isinstance(memory, dict):
@@ -740,7 +757,7 @@ def checkpointed_restricted_feedback(
 
 def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budget=None, collect_public=None,
                             acquired=None, analysis_output_policy=None, share_findings=False, validate_memory_sources=None,
-                            evidence_revision=False):
+                            evidence_revision=False, select_eligible_durable_followup=False):
     source_only = bool(_source_only_urls(plan))
     saved_review = plan.get("objective_understanding")
     review = ReviewedObjective.model_validate(saved_review) if saved_review is not None else None
@@ -1504,10 +1521,19 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
         if not gaps:
             break
         parent_id = gaps[0][1]["specialist_id"]
-        followup = next((result.followup for task_id, _, _, result, _ in preceding_round if result.followup
-                         and (not (durable_grants or share_findings) or task_id == parent_id)
-                         and result.followup.profile in runtime.model_profiles
-                         and _specialist_identity(result.followup) not in seen), None)
+        eligible = {task_id: result.followup for task_id, _, _, result, _ in preceding_round if result.followup
+                    and result.followup.profile in runtime.model_profiles
+                    and _specialist_identity(result.followup) not in seen}
+        if durable_grants and select_eligible_durable_followup:
+            # Keep existing material-gap priority among eligible parents. A
+            # parent with no grantable child cannot veto another parent's gap.
+            selected = next((index for index, (_, check) in enumerate(gaps)
+                             if check["specialist_id"] in eligible), None)
+            if selected is not None:
+                gaps.insert(0, gaps.pop(selected))
+                parent_id = gaps[0][1]["specialist_id"]
+        followup = (eligible.get(parent_id) if durable_grants or share_findings
+                    else next(iter(eligible.values()), None))
         if followup is None and durable_grants:
             decisions.append({"status": "deferred_no_durable_parent_proposal",
                               "parent_specialist_id": parent_id, "prior_audit_sha256": fingerprint(audits)})

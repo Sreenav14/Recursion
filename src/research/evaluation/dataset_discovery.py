@@ -311,9 +311,14 @@ _SYNTHETIC_CLAUSE_DENIAL = re.compile(
 _SYNTHETIC_CONDITION = re.compile(
     r"\b(?:if|unless|provided(?: that)?|assuming(?: that)?|in case|subject to|when|only after"
     r"|pending (?:\w+ )?(?:approval|permission|consent)"
+    r"|(?:once|after) (?:(?:i|we|you|the owner) )?(?:confirm(?:s|ation)?|approv(?:e|es|al)|consent(?:s)?)"
+    r"|(?:only )?upon (?:(?:my|our|your|owner) )?(?:approval|confirmation|consent)"
     r"|only with|as (?:a |the )?(?:last resort|fallback)"
     r"|(?:consider|prefer)(?:ing)? (?:to )?(?:use|using|generate|generating|create|creating)"
     r"|(?:might|may|could) (?:use|generate|create|simulate|synthesize))\b"
+)
+_GENERATION_HOLD = re.compile(
+    r"\b(?:wait|hold off|pause)\s+(?:before|on)\s+(?:generating|creating|constructing|synthesizing)\b"
 )
 _SYNTHETIC_QUESTION = re.compile(r"^\s*(?:can|could|should|may|would|do|does|is|are|what|which|whether|how)\b")
 _GENERATION_DENIAL = re.compile(
@@ -367,7 +372,7 @@ def _source_intent(limits, *, authority=None):
     parts = _source_clauses(limits)
     remaining = []
     synthetic_denied = any(_SYNTHETIC_DENIAL.search(part) or _SYNTHETIC_CLAUSE_DENIAL.search(part)
-                           or _GENERATION_DENIAL.search(part) for part in parts)
+                           or _GENERATION_DENIAL.search(part) or _GENERATION_HOLD.search(part) for part in parts)
     for part in parts:
         match = _NON_ACQUISITION_DENIAL.fullmatch(part.strip().rstrip(".!?;"))
         if match:

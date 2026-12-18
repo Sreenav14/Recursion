@@ -43,3 +43,14 @@ it("separates an operational runtime block from an unapproved baseline proposal"
   expect(screen.getByText(/independent evaluator must verify and approve/)).toBeVisible();
   expect(screen.getByText(/does not establish that the objective is unsupported/)).toBeVisible();
 });
+
+it("makes clear the independent evaluator owns a requested package, without implying a user action", () => {
+  render(<SetupReadiness review={{ ...pending, evaluation_package_status: "package_requested" }} checks={[
+    { key: "runtime", state: "ready", detail: "Runtime verified." },
+    { key: "baseline", state: "waiting", detail: "Awaiting independent decision." },
+  ]} />);
+  expect(screen.getByText(/Waiting for the independent evaluator’s decision/)).toBeVisible();
+  expect(screen.getByText(/No action is needed on these checks/)).toBeVisible();
+  expect(screen.queryByText(/Some requirements still need verification before execution/)).not.toBeInTheDocument();
+  expect(screen.queryByRole("button")).not.toBeInTheDocument();
+});

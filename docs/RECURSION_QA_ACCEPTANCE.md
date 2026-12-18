@@ -459,3 +459,19 @@ The lane mapping is the existing six-owner crosswalk above. Schedule independent
 - Science evidence: primary public HTML passage ranking now handles Unicode scientific topic terms within the existing excerpt cap; standalone PDF extraction and full worker PDF acquisition remain separate gates.
 
 - Airfoil setup is blocked before approval: the public catalog path cannot carry the four non-frequency predictors as a grouping key. The existing split utility can enforce a subset, but using its default all-feature key would let a configuration cross partitions at different frequencies. No weakened split or paid attempt.
+
+- [GitHub Actions 50215186834](https://github.com/Sreenav14/Recursion/actions/runs/50215186834) passed on `a1a809a8797f98045fa49500ba783b55ce33c93a`: Python 1,567 run (1,564 passed, 3 skipped), frontend 321 passed, zero failures; build and 0113 migration check passed. The new recovery fix is CI-verified, not live-deployed.
+
+
+### Consolidated execution checkpoint
+
+- Six GPT-6.2 Astra lanes resumed from `a1a809a8797f98045fa49500ba783b55ce33c93a`; 806 tracked paths inventoried, not an every-line audit. Read-only QA readiness: head 0113, no active/leased jobs or unused current start authorizations, six historical fences intact. Existing untracked preflight remains untouched.
+- STAB-030 (A1): exact two-checkpoint topology verified offline with no writes, pending proposal error, and a saved proposal; correct pin recovers once, mismatched pin refused, no resend. The historical Real Estate cause is still unproven.
+- EXP-01 (A4+A1): real evaluator/report/revision fit the same MAE/RMSE aggregate range; ±1e12 raw inputs unchanged, legal 2e12 error handled. Distinct evaluation identity, metric direction and delta signs remain enforced.
+- Orchestration (A2): new admissions pin eligible evidence follow-up selection, older jobs preserve their existing policy. Targeted offline replay and two-order tests; no pilot launch.
+- Intent (A3): approval conditions and generation holds no longer select a synthetic adapter; modified baseline methods no longer become their unqualified built-ins. Forty-eight focused tests passed; no live action.
+- UX-01 (A5): exact archived Real Estate failed revision labels first measurement as prior evidence and offers the observed, read-only comparison shortcut. Live local navigation reached its Experiments tab; both 1280×720 and 390×844 kept the action in view with no page-width overflow. No new campaign or retry. Waiting-state copy tested separately with fixtures; native zoom/speech and before screenshot remain unverified.
+- EVID-01 (A6): Unicode fallback excerpts and mocked PDF page ranking verified offline; real worker-mediated PDF remains open. Old 0087 QA container with historical lease is not suitable for two-round rehearsal. Do not count offline substitutes as PostgreSQL or live acceptance.
+- Earlier 50215186834 CI reports 3 skips; source/runner conditions identify Windows Job Object cleanup, owner-workspace encryption/expiry, and optional Poppler extraction. The normal Ubuntu suite does not establish those platform/deployment gates.
+
+- A6 two-round boundary: actual scorer and revision worker/graph with deterministic model transport, simulated guest predictions, queue/SQL and versioned storage. It recomputed MAE 1.0 baseline vs 2.5 first candidate, then 0.0 child, verified unchanged cohort and distinct analysis receipts, and did not send case IDs/receipt digests to the provider. This is offline integration, not durable production storage or UI/API/report agreement for a new run.

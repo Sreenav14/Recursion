@@ -1,8 +1,9 @@
 """Derive a decision aid from the same scoped evidence as the objective export."""
 from hashlib import sha256
-from math import isfinite, ulp
+from math import isfinite
 import re
 
+from ..evaluation.research_metrics import ResearchMetricSpec, valid_metric_comparison
 from ..kernel.research_contracts import ObjectExecutionScore, RestrictedExecutionResult
 
 
@@ -28,13 +29,13 @@ def _measurement(row):
         return None
     if isinstance(score, RestrictedExecutionResult):
         return "correct predictions", score.cases, score.baseline_correct, score.candidate_correct, "maximize"
-    ranking = score.metric in {"recall_at_k", "ndcg_at_k"}
+    try:
+        spec = ResearchMetricSpec(score.metric, score.k)
+    except ValueError:
+        return None
     baseline, candidate = score.baseline_score, score.candidate_score
     delta = score.candidate_minus_baseline
-    if (ranking != (score.k is not None) or score.direction != ("maximize" if ranking else "minimize")
-            or min(baseline, candidate) < 0 or max(baseline, candidate) > (1 if ranking else 2e12)
-            or (delta > 0) != (candidate > baseline) or (delta < 0) != (candidate < baseline)
-            or abs(delta - (candidate - baseline)) > 8 * ulp(1.0) * max(1, baseline, candidate)):
+    if score.direction != spec.direction or not valid_metric_comparison(spec, baseline, candidate, delta):
         return None
     return score.metric, score.samples, baseline, candidate, score.direction
 

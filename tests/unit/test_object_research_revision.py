@@ -178,6 +178,71 @@ class ObjectResearchRevisionTests(TestCase):
         self.assertEqual(self.propose(), recovered)
         self.call.assert_called_once()
 
+    def test_revision_accepts_the_full_independently_scored_regression_range(self):
+        from research.orchestration.object_research_revision import verify_object_revision_request
+
+        for metric in ("mae", "rmse"):
+            with self.subTest(metric=metric):
+                self.store = new_checkpointer()
+                self.call.reset_mock()
+                losses = replace(self.result, metric=metric, baseline_score=1e12, candidate_score=2e12,
+                                 candidate_minus_baseline=1e12, improvement=-1e12)
+                self.assertIsNotNone(self.propose(result=losses))
+                self.call.assert_called_once()
+                request = self.call.call_args.args[-1]
+                verify_object_revision_request(request)
+                self.assertEqual(json.loads(request.structured_input)["aggregate"]["candidate_score"], 2e12)
+
+    def test_two_checkpoint_recovery_with_empty_error_and_completed_pending_writes(self):
+        from langgraph.checkpoint.memory import InMemorySaver
+        from psycopg.errors import QueryCanceled
+
+        class InterruptedSaver(InMemorySaver):
+            def __init__(self, boundary):
+                super().__init__()
+                self.boundary = boundary
+
+            def put(self, config, checkpoint, metadata, new_versions):
+                step = metadata.get("step")
+                if step == 1 and self.boundary == "pending_output":
+                    self.boundary = None
+                    raise RuntimeError("synthetic loss before completed snapshot")
+                saved = super().put(config, checkpoint, metadata, new_versions)
+                if step == 0 and self.boundary == "no_writes":
+                    self.boundary = None
+                    raise RuntimeError("synthetic loss after proposal checkpoint")
+                return saved
+
+        for boundary, pending in (("no_writes", ()), ("node_error", ("__error__",)),
+                                  ("pending_output", ("proposal",))):
+            with self.subTest(boundary=boundary):
+                self.store = InterruptedSaver(boundary)
+                self.call.reset_mock()
+                liveness_checks = 0
+
+                def alive():
+                    nonlocal liveness_checks
+                    liveness_checks += 1
+                    if boundary == "node_error" and liveness_checks == 2:
+                        raise QueryCanceled("synthetic local query cancellation before dispatch")
+                    return True
+
+                with self.assertRaises(QueryCanceled if boundary == "node_error" else RuntimeError):
+                    self.propose(alive=alive)
+                history = tuple(self.store.list(None))
+                self.assertEqual([(row.metadata["source"], row.metadata["step"]) for row in history],
+                                 [("loop", 0), ("input", -1)])
+                self.assertEqual(tuple(write[1] for write in history[0].pending_writes), pending)
+                prior_calls = int(boundary == "pending_output")
+                self.assertEqual(self.call.call_count, prior_calls)
+                with self.assertRaisesRegex(ValueError, "checkpoint inputs changed"):
+                    self.propose(environment_sha256="f" * 64)
+                self.assertEqual(self.call.call_count, prior_calls)
+                recovered = self.propose()
+                self.assertIsNotNone(recovered)
+                self.assertEqual(self.propose(), recovered)
+                self.call.assert_called_once()
+
     def test_lease_loss_after_gateway_reuses_same_operation_on_resume(self):
         active = [True]
         saved_responses = {}

@@ -71,6 +71,24 @@ class ReferenceManifestTests(unittest.TestCase):
                 self.assertIsNone(generated_reference_intent(wording, ranking=False))
         self.assertIsNone(generated_reference_intent(f"Compare against {clause}.", ranking=True))
 
+    def test_modified_comparator_remains_unresolved_instead_of_selecting_plain_recipe(self):
+        for objective, ranking in (
+            ("Compare against the last observation using exponential smoothing.", False),
+            ("Compare against popularity using the past 30 days.", True),
+            ("Compare against popularity over the past 30 days.", True),
+            ("Use the last observation as the baseline using exponential smoothing.", False),
+            ("Use popularity as the baseline over the past 30 days.", True),
+            ("Compare against a 12-month seasonal lag using only manually curated training data.", False),
+        ):
+            with self.subTest(objective=objective):
+                self.assertIsNone(generated_reference_intent(objective, ranking=ranking))
+                self.assertTrue(requires_selected_reference(objective))
+        self.assertEqual(generated_reference_intent(
+            "Compare against the last training observation on the frozen development cohort.",
+            ranking=False), (PERSISTENCE, None))
+        self.assertEqual(generated_reference_intent(
+            "Compare against training-only item popularity.", ranking=True), (POPULARITY, None))
+
     def test_reporting_mention_keeps_explicit_previous_year_comparator(self):
         objective = (
             "Forecast monthly Mauna Loa atmospheric CO2 using the public NOAA monthly average CO2 dataset. "

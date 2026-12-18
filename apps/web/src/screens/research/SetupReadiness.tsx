@@ -33,14 +33,15 @@ export function SetupReadiness({ checks, review, hasProposedBaseline }: {
         {groups.map(group => group.items.length + " " + group.state).join(" · ")}
       </span>
     </div>
-    <p>{checks.some(item => item.state === "blocked")
-      ? "Address the blocked items below. Independent checks can proceed in parallel."
-      : checks.some(item => item.state === "waiting")
-        ? "Some requirements still need verification. Independent review is pending."
-        : "These checks are ready. Independent approval is still required before execution."}</p>
-    {review?.evaluation_package_status === "unavailable" && <p className="text-muted">
-      Evaluation setup could not be checked. This does not establish that the objective is unsupported.
-    </p>}
+    <p>{review?.evaluation_package_status === "unavailable"
+      ? "Evaluation setup could not be checked. This does not establish that the objective is unsupported."
+      : checks.some(item => item.state === "blocked")
+        ? "Check the blocked items below before trying to start. A ready check does not authorize execution."
+        : review?.evaluation_package_status === "package_requested"
+          ? "Waiting for the independent evaluator’s decision. No action is needed on these checks while review is pending."
+          : checks.some(item => item.state === "waiting")
+            ? "Some requirements still need verification before execution. See the waiting items below."
+            : "These checks are ready. Independent approval is still required before execution."}</p>
     <ul className="grid gap-2">
       {groups.map(({ label, tone, items }) => items.map(item => <li key={item.key}
         className="grid gap-x-3 sm:grid-cols-[6rem_1fr]">
