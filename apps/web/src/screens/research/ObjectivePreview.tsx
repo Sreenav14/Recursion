@@ -148,11 +148,11 @@ export function ObjectivePreview({ scope, input, available, checking, metered, m
         : metered ? "Metered interpretation is unavailable here. A workspace owner can authorize it for an eligible project."
           : "A verified no-cost planner is not available for preview. You can save the objective as pending."}</p>}
     </>}
-    {paidRequest && <Dialog open title="Authorize one metered interpretation" onClose={() => setPaidRequest(undefined)}
-      footer={<>
+    <Dialog open={Boolean(paidRequest)} title="Authorize one metered interpretation" onClose={() => setPaidRequest(undefined)}
+      footer={paidRequest && <>
         <Button onClick={() => setPaidRequest(undefined)}>Cancel</Button>
         <Button variant="primary" disabled={!canSend || !validCap} onClick={() => {
-          if (!canSend || !validCap) return;
+          if (!paidRequest || !canSend || !validCap) return;
           setPaidRequest(undefined);
           mutation.mutate({ key: draftKey, body: paidRequest, paid: true, cap: acceptsTokenCap ? cap ?? undefined : undefined });
         }}>Authorize and interpret</Button>
@@ -165,8 +165,8 @@ export function ObjectivePreview({ scope, input, available, checking, metered, m
       </label>}
       <p className="mb-3 text-sm">The configured provider can charge for this single request. The price is unavailable. {allowanceText}</p>
       <p className="mb-3 text-sm">This sends the objective, constraints, references, selected attachment metadata, answers, and selected method and experiment preferences for interpretation.</p>
-      <p className="whitespace-pre-wrap break-words text-sm">{paidRequest.objective}</p>
-    </Dialog>}
+      <p className="whitespace-pre-wrap break-words text-sm">{paidRequest?.objective}</p>
+    </Dialog>
     {truncated ? <Notice tone="warning">
       <p className="font-medium">The planner’s response was cut short</p>
       <p>Interpretation stopped before dataset preparation. Your draft is still here.

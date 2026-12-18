@@ -494,6 +494,7 @@ def model_stop_reason(error):
 
 
 class ObjectiveGraphState(TypedDict, total=False):
+    plan_authority: str
     project_sources: list
     resource_matches: list
     public_lookup: str
@@ -509,15 +510,39 @@ class ProjectEvidenceState(TypedDict, total=False):
 
 
 def checkpointed_objective_study(checkpointer, thread_id, *, collect_public=None, validate_project_evidence=None,
+                                 plan_sha256=None,
                                  **study):
     """Use durable evidence snapshots with the existing fenced model operation ledger."""
     from langgraph.graph import END, START, StateGraph
 
     from .checkpoints import invoke_or_resume
 
+    plan_id = str(study.get("plan_id", ""))
+    authority = fingerprint([plan_id, plan_sha256 if plan_sha256 is not None else study.get("plan")])
+
     def check_lease():
         if not study["alive"]():
             raise RuntimeError("The objective lease is no longer active.")
+
+    def project_evidence_is_valid(excerpts):
+        # Legacy snapshots may not have a digest. When present, it binds the
+        # exact bounded excerpt, not the enclosing document or parsed artifact.
+        if not isinstance(excerpts, (list, tuple)):
+            return False
+        for source in excerpts:
+            if not isinstance(source, dict):
+                return False
+            if "excerpt_sha256" in source:
+                excerpt = source.get("excerpt")
+                if not isinstance(excerpt, str):
+                    return False
+                try:
+                    digest = sha256(excerpt.encode("utf-8")).hexdigest()
+                except UnicodeEncodeError:
+                    return False
+                if digest != source["excerpt_sha256"]:
+                    return False
+        return validate_project_evidence is not None and validate_project_evidence(excerpts)
 
     def collect(_state):
         check_lease()
@@ -548,7 +573,7 @@ def checkpointed_objective_study(checkpointer, thread_id, *, collect_public=None
         snapshot = invoke_or_resume(evidence_graph, {"configurable": {"thread_id": lookup_id}},
                                     {"assignment": assignment, "question": question})
         excerpts = snapshot["excerpts"]
-        if not validate_project_evidence(excerpts):
+        if not project_evidence_is_valid(excerpts):
             # Do not replay with newly retrieved context under an already used
             # model operation identity, or expose a retired project source.
             raise ProjectEvidenceUnavailable("A pinned project source is no longer available to this research scope.")
@@ -563,10 +588,10 @@ def checkpointed_objective_study(checkpointer, thread_id, *, collect_public=None
 
     def investigate(state):
         check_lease()
-        callbacks = ({"gather": gather, "validate_memory_sources": validate_project_evidence}
+        callbacks = ({"gather": gather, "validate_memory_sources": project_evidence_is_valid}
                      if validate_project_evidence is not None else {})
         if state.get("project_sources") and (
-            validate_project_evidence is None or not validate_project_evidence(state["project_sources"])
+            not project_evidence_is_valid(state["project_sources"])
         ):
             raise ProjectEvidenceUnavailable("A pinned requirement source is no longer active.")
         if "resource_matches" in state:
@@ -584,7 +609,24 @@ def checkpointed_objective_study(checkpointer, thread_id, *, collect_public=None
     graph = builder.compile(checkpointer=checkpointer)
     check_lease()
     config = {"configurable": {"thread_id": thread_id}}
-    receipt = invoke_or_resume(graph, config, {"public_sources": [], "unresolved_references": []})["receipt"]
+    saved = graph.get_state(config)
+    if saved.metadata:
+        pinned_authority = saved.values.get("plan_authority")
+        if pinned_authority is None:
+            # Old production keys already include the exact plan UUID; unscoped
+            # historical keys cannot establish authority without retained memory.
+            legacy_memory = (saved.values.get("receipt") or {}).get("shared_memory") or {}
+            parts = thread_id.split(":")
+            legacy_scoped = (bool(plan_id) and parts[-1] == plan_id and (
+                (len(parts) == 5 and parts[:2] == ["research-v1", "objective"])
+                or (len(parts) == 2 and parts[0] == "benchmark-d")))
+            if not legacy_scoped and not (plan_id and legacy_memory.get("plan_id") == plan_id):
+                raise ValueError("Unbound objective checkpoint or plan.")
+        elif pinned_authority != authority:
+            raise ValueError("Objective authority does not match the checkpoint or plan.")
+    receipt = invoke_or_resume(graph, config, {
+        "plan_authority": authority, "public_sources": [], "unresolved_references": [],
+    })["receipt"]
     check_lease()
     memory = receipt.get("shared_memory")
     if study.get("share_findings") or memory is not None:
@@ -600,8 +642,8 @@ def checkpointed_objective_study(checkpointer, thread_id, *, collect_public=None
     # A terminal replay skips all graph nodes, including the original source checks.
     pinned = [*receipt.get("collected_project_sources", []),
               *(source for row in receipt.get("specialists", []) for source in row.get("evidence", [])
-                if source.get("version_id"))]
-    if pinned and (not validate_project_evidence or not validate_project_evidence(pinned)):
+                if not isinstance(source, dict) or source.get("version_id"))]
+    if pinned and not project_evidence_is_valid(pinned):
         raise ProjectEvidenceUnavailable("A shared project source is no longer available.")
     return receipt
 
@@ -937,6 +979,12 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
                 "and include exactly one concise verdict and reason for every supplied criterion index. "
                 "Keep material caveats and respect all original constraints; return only the complete valid JSON."
             )
+            try:
+                compact = pack_agent_context(compact, max_bytes=72_000, max_text_chars=18_000,
+                    optional_sequences=("citation_audit", "specialist_notes", "evidence"))
+            except ValueError as error:
+                response_retries[operation]["status"] = "context_limit"
+                raise RejectedModelResponse("synthesis_context_limit") from error
         elif kind == "plan":
             compact["task"] += " Assign just one specialist and provide one evaluation criterion."
             if selected_scalar:

@@ -23,6 +23,41 @@ from research.persistence.objective_model_calls import ObjectiveModelCalls
 
 
 class ObjectiveResearchTests(unittest.TestCase):
+    def test_checkpoint_without_shared_memory_requires_exact_plan_authority(self):
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        saver, plan_id = InMemorySaver(), uuid4()
+        params = dict(plan_id=plan_id, plan={"objective": "Review the proof"},
+                      plan_sha256="a" * 64, share_findings=0, alive=lambda: True)
+        with patch("research.orchestration.objective_research.conduct_objective_study",
+                   return_value={"research_status": "reviewed"}) as conduct:
+            first = checkpointed_objective_study(saver, "test-key", **params)
+            self.assertEqual(first, checkpointed_objective_study(saver, "test-key", **params))
+            for changed in ({"plan_id": uuid4()}, {"plan_sha256": "b" * 64}):
+                with self.assertRaisesRegex(ValueError, "checkpoint or plan"):
+                    checkpointed_objective_study(saver, "test-key", **(params | changed))
+            conduct.assert_called_once()
+
+    def test_legacy_terminal_checkpoint_uses_scoped_plan_key_without_rewriting_receipt(self):
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import END, START, StateGraph
+        from research.orchestration.objective_research import ObjectiveGraphState
+
+        saver, plan_id = InMemorySaver(), uuid4()
+        thread = f"research-v1:objective:{uuid4()}:{uuid4()}:{plan_id}"
+        receipt = {"research_status": "reviewed"}
+        graph = StateGraph(ObjectiveGraphState)
+        graph.add_node("investigate", lambda _: {"receipt": receipt})
+        graph.add_edge(START, "investigate").add_edge("investigate", END)
+        graph.compile(checkpointer=saver).invoke(
+            {"public_sources": []}, {"configurable": {"thread_id": thread}})
+        params = dict(plan={"objective": "Review the proof"}, plan_sha256="a" * 64, alive=lambda: True)
+        with patch("research.orchestration.objective_research.conduct_objective_study") as conduct:
+            self.assertEqual(checkpointed_objective_study(saver, thread, plan_id=plan_id, **params), receipt)
+            with self.assertRaisesRegex(ValueError, "checkpoint or plan"):
+                checkpointed_objective_study(saver, thread, plan_id=uuid4(), **params)
+            conduct.assert_not_called()
+
     def test_specialist_identity_ignores_model_whitespace_without_rewriting_assignment(self):
         primary = SimpleNamespace(role="Evidence reviewer", question="Does the proof terminate?", profile="research")
         duplicate = SimpleNamespace(role="EVIDENCE  reviewer", question="Does the proof\nterminate?", profile="research")
@@ -88,6 +123,46 @@ class ObjectiveResearchTests(unittest.TestCase):
         self.assertEqual(seen, [[source], [source]])
         gather.assert_called_once_with("0", "What evidence is in the source?")
         self.assertEqual(validate.call_count, 3)
+
+    def test_corrupted_bounded_checkpoint_excerpt_stops_before_specialist(self):
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        class CorruptibleSaver(InMemorySaver):
+            corruption = None
+
+            def get_tuple(self, config):
+                saved = super().get_tuple(config)
+                if saved and self.corruption and ":evidence:" in config["configurable"]["thread_id"]:
+                    channels = saved.checkpoint["channel_values"]
+                    if channels.get("excerpts"):
+                        channels["excerpts"] = [self.corruption(channels["excerpts"][0])]
+                return saved
+
+        saver = CorruptibleSaver()
+        excerpt = "Exact bounded passage — kept verbatim."
+        source = {"id": "chunk", "version_id": str(uuid4()), "excerpt": excerpt,
+                  "excerpt_sha256": sha256(excerpt.encode("utf-8")).hexdigest()}
+        gather = Mock(return_value=[source])
+        specialist = Mock(side_effect=[RuntimeError("worker interrupted"), {"status": "complete"}])
+
+        def investigate(**kwargs):
+            return specialist(kwargs["gather"]("0", "What is pinned?"))
+
+        kwargs = dict(gather=gather, validate_project_evidence=lambda _: True, alive=lambda: True)
+        with patch("research.orchestration.objective_research.conduct_objective_study", side_effect=investigate):
+            with self.assertRaisesRegex(RuntimeError, "worker interrupted"):
+                checkpointed_objective_study(saver, "scoped-digest", **kwargs)
+            for corrupt in (lambda row: row | {"excerpt": "Altered text"},
+                            lambda row: row | {"excerpt": "\ud800"}, lambda _: "malformed row"):
+                saver.corruption = corrupt
+                with self.assertRaisesRegex(PermissionError, "pinned project source"):
+                    checkpointed_objective_study(saver, "scoped-digest", **kwargs)
+            specialist.assert_called_once_with([source])
+            saver.corruption = None
+            self.assertEqual(checkpointed_objective_study(saver, "scoped-digest", **kwargs), {"status": "complete"})
+            self.assertEqual(checkpointed_objective_study(saver, "scoped-digest", **kwargs), {"status": "complete"})
+        gather.assert_called_once_with("0", "What is pinned?")
+        self.assertEqual(specialist.call_count, 2)
 
     def test_source_only_specialist_does_not_gather_or_receive_project_evidence(self):
         from research.orchestration.objective_research import InvestigationProposal
@@ -323,6 +398,42 @@ class ObjectiveResearchTests(unittest.TestCase):
         self.assertEqual([row["criterion"] for row in prompts[-1]["criteria"]], criteria)
         self.assertGreater(len(prompts[-1]["evidence"]), 0)
         self.assertLess(len(prompts[-1]["evidence"]), 4)
+        self.assertIn("synthesis", receipt)
+
+        from research.agents.resource_allocation import pack_agent_context
+
+        near_limit_attempts = []
+
+        def near_limit_pack(payload, **options):
+            packed = pack_agent_context(payload, **options)
+            if "citation_audit" in payload and "response_instruction" not in payload:
+                # Keep real gathered optional evidence; put the first request just below
+                # the gateway limit without inflating either specialist prompt.
+                padding = 17_950 - len(json.dumps(packed, ensure_ascii=False))
+                packed["task"] += "x" * padding
+            return packed
+
+        def near_limit_synthesis(route, operation, request):
+            if operation in ("synthesis", "synthesis:concise"):
+                near_limit_attempts.append(request.structured_input)
+                if operation == "synthesis":
+                    raise RejectedModelResponse("output_truncated")
+                return reuse(route, "synthesis", request)
+            return reuse(route, operation, request)
+
+        with patch("research.orchestration.objective_research.pack_agent_context", side_effect=near_limit_pack):
+            receipt = conduct_objective_study(
+                plan_id=uuid4(), plan=plan, runtime=runtime, call=near_limit_synthesis,
+                gather=per_specialist_sources, alive=lambda: True,
+                budget=SimpleNamespace(max_calls=5, max_iterations=0))
+        initial, retry = near_limit_attempts
+        self.assertGreater(len(initial), 17_800)
+        self.assertLessEqual(len(retry), 18_000)
+        retry_body = json.loads(retry)
+        old_retry = json.loads(initial) | {"response_instruction": retry_body["response_instruction"]}
+        self.assertGreater(len(json.dumps(old_retry, ensure_ascii=False)), 18_000)
+        for field in ("objective", "constraints", "criteria"):
+            self.assertEqual(retry_body[field], json.loads(initial)[field])
         self.assertIn("synthesis", receipt)
         review["interpretation"]["needs"] = []
 

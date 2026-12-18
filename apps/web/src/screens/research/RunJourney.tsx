@@ -111,7 +111,8 @@ function executionSteps(run?: ResearchRun | null): [Step, Step] {
   const registeredPending = run?.registered_experiment_pending;
   const cleanupPending = run?.registered_experiment_cleanup_pending === true;
   const blocker = status === "blocked" && !latest ? preSandboxBlocker(run) : undefined;
-  const sandbox: Step = { label: "Sandbox run", view: "sandboxes", headline: blocker?.headline,
+  const sandbox: Step = { label: "Sandbox run", view: "sandboxes", headline: blocker?.headline ?? (status === "queued" ? "Sandbox run queued" :
+      status === "reconciling" ? "Checking sandbox run after an interruption" : undefined),
     state: status === "completed" || status === "scoring" ? "done" :
       status === "failed" ? "failed" : status === "blocked" ? "blocked" : status === "cancelled" ? "stopped" :
       status === "running" || status === "queued" || status === "reconciling" ? "active" : "waiting",
@@ -181,14 +182,19 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
     latestRound?.status === "completed" && /^[a-f0-9]{64}$/.test(latestRound.candidate_version_sha256) &&
     run?.registered_experiment_pending !== true &&
     Boolean(latestRound.stopping_reason || latestRound.revision_decision?.action === "stop");
+  const partialReview = !experimentRequested && !current && !failure && !interrupted &&
+    study.state === "done" && run?.investigation.evidence?.research_status === "partial";
+  const incompleteRevision = verifiedStop &&
+    (latestRound?.revision_decision?.reason ?? latestRound?.stopping_reason ?? run?.experiment_history?.stopping_reason) === "revision_request_not_completed";
   const cleanupPending = run?.registered_experiment_cleanup_pending === true;
   const title = cleanupPending ? "Cancellation accepted; sandbox cleanup pending" : state === "cancelled" ? "Run canceled" : state === "paused" ? "Run paused" :
-    current ? current.label + " in progress" : failure ? (failure.state === "failed" ? "Work stopped during " + failure.label.toLowerCase() : failure.headline ?? failure.label + " blocked") :
-    setup?.successor_plan_id ? "Revised plan available" : verifiedStop ? "Experiment complete" :
+    current ? current.headline ?? current.label + " in progress" : failure ? (failure.state === "failed" ? "Work stopped during " + failure.label.toLowerCase() : failure.headline ?? failure.label + " blocked") :
+    setup?.successor_plan_id ? "Revised plan available" : incompleteRevision ? "Revision did not complete" : verifiedStop ? "Experiment complete" :
+    experimentRequested && run?.registered_experiment_pending === true ? "Experiment work pending" :
     run?.stop_reason === "stage_limit" ? "Work stage limit reached" : run?.stop_reason === "wall_time_limit" ? "Run time limit reached" :
     !run && modelBlocked ? "Execution blocked" : !run ? "Not started" :
     score.state === "done" && experimentRequested ? "Independent results available" :
-    study.state === "done" ? "Investigation recorded" : "Waiting for work";
+    partialReview ? "Partial research results" : study.state === "done" ? "Investigation recorded" : "Waiting for work";
   const rounds = run?.experiment_history?.iterations ?? [];
   const verifiedRounds = rounds.filter(round => hasIndependentExperimentResult({ ...round,
     status: round.status === "reconciling" ? "running" : round.status })).length;
@@ -203,7 +209,8 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
   const liveReview = evidence?.review_kind === "live_objective_study";
   const ideas = records(evidence?.hypotheses).length;
   const summary = finishedReview
-    ? liveReview ? ideas ? "Your team proposed " + ideas + (ideas === 1 ? " idea" : " ideas") + ". No experiment was run."
+    ? partialReview ? "The investigation saved partial results. Some findings or the final answer could not be completed."
+      : liveReview ? ideas ? "Your team proposed " + ideas + (ideas === 1 ? " idea" : " ideas") + ". No experiment was run."
       : "Open the findings to see what the team established and what remains uncertain."
       : "The review checked the project's existing records."
     : setup ? "Preparation does not start research or authorize model calls."
@@ -212,13 +219,15 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
     : !run && modelBlocked
     ? "The current model route cannot start under the spending policy. Preparing the evaluation does not run code."
     : !run ? "This is a saved plan, not an execution."
+      : !interrupted && !current && !failure && incompleteRevision
+        ? "The previous comparison has a verified score. No revised candidate was scored."
       : verifiedStop ? "The latest experiment has a verified score and a recorded decision to stop."
         : !current && !interrupted && failure === study && run && modelFailureDetail(run.investigation.error)
           ? study.detail
         : experimentRequested ? "Planning, running code, and independently scoring it are separate steps."
         : "Reviewing criteria is not the same as measuring an experiment.";
   const focusStage = !interrupted ? current ?? failure : undefined;
-  const next = finishedReview ? (liveReview ? "Check which ideas have supporting evidence." : "Review the saved findings before planning more work.")
+  const next = finishedReview ? (partialReview ? "Open findings to review available evidence and what remains unresolved." : liveReview ? "Check which ideas have supporting evidence." : "Review the saved findings before planning more work.")
     : state === "paused" ? "Resume from the run controls when you're ready."
     : cleanupPending ? "Wait for the sandbox cleanup receipt. Earlier verified results remain available." : state === "cancelled" ? "Review the saved stages. No further work is scheduled."
     : setup || (focusStage === prep && prep.state === "blocked") ? prep.detail

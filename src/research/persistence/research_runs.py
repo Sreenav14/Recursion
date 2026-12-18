@@ -939,6 +939,15 @@ def run_fixture_job(connect, scope, owner, lane, *, objective_runtime=None, know
             WHERE (r.workspace_id, r.project_id, r.{job_link}) = (%s, %s, %s) AND p.status = 'active'
         """, (*ids, job.id))
         bound = cursor.fetchone()
+        checkpoint_authority = None
+        if bound and bound[8] and lane == "investigation" and checkpoint_dsn:
+            cursor.execute("""
+                SELECT r.plan_sha256 FROM ar.research_runs r
+                JOIN ar.research_intakes i ON (i.workspace_id, i.project_id, i.id, i.plan_sha256)
+                    = (r.workspace_id, r.project_id, r.plan_id, r.plan_sha256)
+                WHERE (r.workspace_id, r.project_id, r.plan_id, r.investigation_job_id) = (%s, %s, %s, %s)
+            """, (*ids, bound[2], job.id))
+            checkpoint_authority = cursor.fetchone()
         prior = (research_memory(cursor, scope) if bound and bound[8] and lane == "investigation" else [])
         if bound and bound[8] and lane == "investigation" and bound[5].get("python_evaluation_draft") is True:
             from .python_evaluation_packages import public_approved_selector
@@ -1008,10 +1017,12 @@ def run_fixture_job(connect, scope, owner, lane, *, objective_runtime=None, know
                     if checkpoint_dsn:
                         from ..orchestration.checkpoints import postgres_checkpointer
 
+                        if not checkpoint_authority:
+                            raise PolicyDeniedError("The approved objective checkpoint authority is unavailable.")
                         thread_id = f"research-v1:objective:{scope.workspace_id}:{scope.project_id}:{plan_id}"
                         with postgres_checkpointer(checkpoint_dsn) as checkpointer:
                             receipt = checkpointed_objective_study(
-                                checkpointer, thread_id, **study,
+                                checkpointer, thread_id, **study, plan_sha256=checkpoint_authority[0],
                                 validate_project_evidence=active_sources)
                     else:
                         receipt = conduct_objective_study(**study)

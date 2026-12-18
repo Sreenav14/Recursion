@@ -40,6 +40,51 @@ def legacy_keyword_method(objective):
     return "exploratory_research"
 
 
+def python_scope_conflicts(body, *, inference=False):
+    """Explicit authored scope cannot be replaced by the Python lane."""
+    review = body.objective_understanding
+    authored = [body.objective, *body.constraints,
+                *(answer.answer for answer in getattr(review, "clarification_answers", ()))]
+    instructions = [*authored, *(review.interpretation.explicit_constraint_quotes
+                                if review is not None and inference else ())]
+    # Match a prohibited action or resource directly, not any mention later
+    # in the clause (e.g. "no other experimental decision needs clarification").
+    excluded = r"(?:code|coding|experiment\w*|execution"
+    excluded += r"|runtime|dataset\w*|simulation\w*)" if inference else ")"
+    verb = r"(?:writ\w*|generat\w*|produc\w*|run\w*|execut\w*|perform\w*|conduct\w*|us(?:e|ing)|requir\w*)"
+    modifiers = r"(?:(?:any|a|an|the|actual|new|conventional|additional|external|further)\s+)*"
+    resource = r"(?:split|runtime|metric|baseline|dataset|dependency|profile|evaluation contract|experiments?)"
+    decision_note = re.compile(
+        rf"\bno new {resource}(?:(?:\s*,\s*|\s+(?:and|or)\s+){resource})*"
+        r" decision (?:is (?:needed|required)|needs to be made)\b", re.I,
+    )
+    prohibition = re.compile(
+        rf"\b(?:no\s+{modifiers}{excluded}"
+        rf"|(?:not|never|without|avoid|exclude|don't|do not)\s+"
+        rf"(?:{verb}(?:\s*(?:,|\band\b|\bor\b)\s*{verb})*\s+)?{modifiers}{excluded})\b", re.I,
+    )
+    if any(prohibition.search(decision_note.sub("", text)) for text in instructions):
+        return True
+    # A required runtime in the model's needs is advisory, not authority
+    # to replace a user-selected runtime or research-only methodology.
+    alternative = r"(?:r|julia|java(?:script)?|node(?:\.js)?|matlab|rust"
+    alternative += r"|pytorch|tensorflow|scikit[- ]learn|numpy|pandas)" if inference else ")"
+    authored_method = re.compile(
+        rf"(?:^|[.!?;\n]\s*)(?:please\s+)?"
+        rf"(?:(?:(?:use|requires?|run in|implement in|work in|write in)\s+|runtime\s*:\s*){alternative}\b|"
+        rf"(?:build|develop|train|fit|predict|forecast|implement)\s+[^.!?;\n]{{1,120}}?"
+        rf"\b(?:in|using)\s+{alternative}\b|"
+        r"(?:use|rely on)\s+(?:published\s+)?reported results\b)", re.I,
+    )
+    non_python = re.compile(
+        r"\b(?:literature[- ]only|review[- ]only|"
+        r"(?:no|not|never|without|avoid|exclude|don['\u2019]t|do not|refrain from)\s+"
+        r"(?:(?:use|using)\s+)?(?:any\s+|the\s+)?python(?!\s+(?:packages?|dependencies|libraries|setup|installation)\b))\b", re.I,
+    )
+    return any(authored_method.search(text) or non_python.search(text) for text in authored)
+
+
+
 def reviewed_python_draft(body):
     """Propose an existing numerical execution lane from signed semantic needs.
 
@@ -56,40 +101,16 @@ def reviewed_python_draft(body):
                 (body.work_limits.max_stages != 4 or body.work_limits.max_elapsed_seconds > 900))):
         return False
     kinds = {need.kind for need in (review.interpretation.needs or ()) if need.required}
-    # An inferred requirement must never override a user's explicit exclusion.
-    instructions = [body.objective, *body.constraints, *review.interpretation.explicit_constraint_quotes,
-                    *(answer.answer for answer in review.clarification_answers)]
-    # Match a prohibited action or resource directly, not any mention later
-    # in the clause (e.g. "no other experimental decision needs clarification").
-    excluded = r"(?:code|coding|experiment\w*|execution|runtime|dataset\w*|simulation\w*)"
-    verb = r"(?:writ\w*|generat\w*|produc\w*|run\w*|execut\w*|perform\w*|conduct\w*|us(?:e|ing)|requir\w*)"
-    modifiers = r"(?:(?:any|a|an|the|actual|new|conventional|additional|external|further)\s+)*"
-    resource = r"(?:split|runtime|metric|baseline|dataset|dependency|profile|evaluation contract|experiments?)"
-    decision_note = re.compile(
-        rf"\bno new {resource}(?:(?:\s*,\s*|\s+(?:and|or)\s+){resource})*"
-        r" decision (?:is (?:needed|required)|needs to be made)\b", re.I,
-    )
-    prohibition = re.compile(
-        rf"\b(?:no\s+{modifiers}{excluded}"
-        rf"|(?:not|never|without|avoid|exclude|don't|do not)\s+"
-        rf"(?:{verb}(?:\s*(?:,|\band\b|\bor\b)\s*{verb})*\s+)?{modifiers}{excluded})\b", re.I,
-    )
-    if any(prohibition.search(decision_note.sub("", text)) for text in instructions):
+    if python_scope_conflicts(body, inference=True):
         return False
     if not {"development_dataset", "evaluation_data"} <= kinds:
         return False
+    authored = [body.objective, *body.constraints, *(answer.answer for answer in review.clarification_answers)]
+    explicit = " ".join(authored)
     if "runtime" not in kinds:
-        # Reviewed needs are advisory. An explicit user-authored runtime and
-        # measured build can supply intent the model left out of that list;
-        # this does not supply an approved runtime or comparator.
-        authored = [body.objective, *body.constraints, *(answer.answer for answer in review.clarification_answers)]
-        explicit = " ".join(authored)
-        if ("dependency" in kinds or re.search(
-                r"\b(?:literature[- ]only|review[- ]only|reported results|"
-                r"(?:use|in|using|requires?)\s+(?:r|julia|java(?:script)?|node(?:\.js)?|"
-                r"matlab|rust|pytorch|tensorflow|scikit[- ]learn|numpy|pandas)\b|"
-                r"(?:no|not|never|without|avoid|exclude|don['’]t)\s+(?:(?:use|using)\s+)?"
-                r"(?:any\s+|the\s+)?python\b)", explicit, re.I)):
+        # An explicit user-authored runtime and measured build can supply
+        # intent omitted by the model, but cannot provide any approved grants.
+        if "dependency" in kinds:
             return False
         explicit_python_experiment = (
             any(re.search(r"(?:^|[.!?;\n]\s*)(?:please\s+)?(?:use|run in|implement in)\s+"

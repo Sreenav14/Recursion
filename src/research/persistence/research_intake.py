@@ -17,7 +17,7 @@ from ..knowledge.repository_analysis import propose_scope
 from ..knowledge.repository_snapshot import InvalidRepository, inspect_zip, read_source_entry
 from ..orchestration.repository_review import adopt_test_scope
 from ..orchestration.objective_plan import (OBJECTIVE_METHODS, legacy_keyword_method, objective_plan,
-                                            resolve_method, reviewed_python_draft)
+                                            python_scope_conflicts, resolve_method, reviewed_python_draft)
 from .staged_assets import StagedAssets
 from .jobs import PostgresJobs
 from .research_memory import research_memory
@@ -744,6 +744,10 @@ class PostgresResearchIntake:
             identity = (*scoped, plan_id)
             if (saved := self._replay_plan(cursor, identity, request_sha, legacy_request_sha)) is not None:
                 return saved
+            if body.python_evaluation_draft and python_scope_conflicts(body):
+                raise Problem(422, "PYTHON_EVALUATION_DRAFT_CONFLICT", "Conflicting Python evaluation scope",
+                              "The requested Python experiment conflicts with the stated objective or constraints. "
+                              "Choose a compatible scope before saving.")
             if previous is not None:
                 self._check_revision(cursor, scope, previous)
 

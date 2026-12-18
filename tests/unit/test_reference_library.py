@@ -40,6 +40,30 @@ class ReferenceLibraryTests(TestCase):
                 register(completed(sample(), sample() | bad), *self.args)
         self.catalog.content.upload.assert_not_called()
 
+    def test_corrupt_receipts_return_stable_conflict_before_storage(self):
+        baseline = sample()
+        scenarios = (
+            [baseline, None],
+            [baseline, {}],
+            [baseline | {"excerpt": []}],
+            [baseline | {"retrieved_at": 4}],
+            [baseline | {"url": "https://www.postgresql.org:bad/docs"}],
+            [baseline | {"url": "https://www.postgresql.org:99999/docs"}],
+            [baseline | {"url": "https://[www.postgresql.org/docs"}],
+            {"url": baseline["url"]},
+            [baseline] * 4,
+        )
+        for rows in scenarios:
+            with self.subTest(rows=rows):
+                run = completed(baseline)
+                run.investigation.evidence["collected_public_sources"] = rows
+                with self.assertRaises(Problem) as raised:
+                    register(run, *self.args)
+                self.assertEqual((raised.exception.status, raised.exception.code), (409, "INVALID_REFERENCE"))
+        self.catalog.content.upload.assert_not_called()
+        self.catalog.content.freeze.assert_not_called()
+        self.catalog.queue_knowledge_build.assert_not_called()
+
     def test_no_promotion_without_consent_or_on_cancellation_or_hosted_index(self):
         run = completed(sample())
         run.investigation.evidence.pop("save_public_references")

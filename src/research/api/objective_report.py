@@ -229,7 +229,21 @@ def _retained_sources(study):
     sources = [*records(study.get("collected_project_sources")), *records(study.get("collected_public_sources"))]
     for specialist in records(study.get("specialists")):
         sources.extend(records(specialist.get("evidence")))
-    return [source for source in sources if isinstance(source.get("id"), str) and source["id"]]
+    for source in sources:
+        if not isinstance(source.get("id"), str) or not source["id"]:
+            continue
+        # Preserve legacy receipts that did not record a digest. A receipt
+        # that does claim one must retain the exact bytes to count as a source.
+        if "excerpt_sha256" in source:
+            excerpt = source.get("excerpt")
+            if not isinstance(excerpt, str):
+                continue
+            try:
+                if sha256(excerpt.encode("utf-8")).hexdigest() != source["excerpt_sha256"]:
+                    continue
+            except UnicodeEncodeError:
+                continue
+        yield source
 
 
 def revalidate_citation_audit(study):
@@ -242,14 +256,6 @@ def revalidate_citation_audit(study):
     for source in _retained_sources(study):
         excerpt = source.get("excerpt")
         if isinstance(excerpt, str):
-            # Legacy records without a digest can still be checked as text.
-            # A receipt that claims a digest must retain the exact bytes.
-            if "excerpt_sha256" in source:
-                try:
-                    if sha256(excerpt.encode("utf-8")).hexdigest() != source["excerpt_sha256"]:
-                        continue
-                except UnicodeEncodeError:
-                    continue
             excerpts_by_id.setdefault(source["id"], []).append(excerpt)
     audits = []
     for audit in study["citation_audit"]:

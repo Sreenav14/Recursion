@@ -66,6 +66,76 @@ class ReviewedDraftTests(TestCase):
             with self.subTest(changes=changes):
                 self.assertFalse(reviewed_python_draft(body.model_copy(update=changes)))
 
+    def test_a_model_runtime_need_cannot_override_explicit_method_or_runtime(self):
+        needed = [("development_dataset", True), ("evaluation_data", True)]
+        for objective in (
+            "Predict continuous values and evaluate MAE. Use Julia.",
+            "Predict continuous values and evaluate MAE. Requires Julia.",
+            "Predict continuous values and evaluate MAE. Runtime: R.",
+            "Predict continuous values and evaluate MAE. Runtime:Julia.",
+            "Train a regression model in R. Score with MAE.",
+            "Predict continuous values and evaluate MAE. Without Python.",
+            "Compare MAE for forecasting methods. Use published reported results.",
+            "Compare predictors by MAE. Literature-only comparison.",
+        ):
+            for runtime in ([], [("runtime", True)]):
+                with self.subTest(objective=objective, runtime=runtime):
+                    self.assertFalse(reviewed_python_draft(ResearchIntake(
+                        objective=objective, objective_understanding=reviewed(needed + runtime))))
+        review = reviewed(needed + [("runtime", True)])
+        choice = ReviewedObjective.model_validate(review.model_dump(mode="json") | {"clarification_answers": [
+            {"question": "Which runtime?", "answer": "Use Julia."}
+        ]})
+        body = ResearchIntake(objective="Predict continuous values and evaluate MAE.", objective_understanding=choice)
+        self.assertFalse(reviewed_python_draft(body))
+        self.assertTrue(reviewed_python_draft(body.model_copy(update={
+            "objective_understanding": review, "constraints": ["Do not use Julia. Use Python standard library."],
+        })))
+
+    def test_explicit_python_intake_rejects_new_conflicts_but_replays_exact_historical_plan(self):
+        from contextlib import nullcontext
+        from research.kernel import Problem, Scope
+        from research.orchestration.objective_plan import python_scope_conflicts
+
+        store = PostgresResearchIntake(Mock())
+        cursor = Mock()
+        cursor.fetchone.return_value = None
+        scope = Scope.parse(uuid4(), uuid4())
+        who, actor = Mock(), uuid4()
+        store._project = Mock(side_effect=lambda *_args, **_kwargs: nullcontext((cursor, actor)))
+        store._replay_plan = Mock(wraps=store._replay_plan)
+        nominal = ResearchIntake(
+            objective="Predict continuous values and evaluate MAE.", python_evaluation_draft=True,
+            generate_workspace=True, require_objective_completeness=True, experiment_required=True,
+        )
+        for constraint in ("Without Python.", "Requires Julia.", "Runtime: R.", "Do not write code.",
+                           "Use published reported results."):
+            with self.subTest(constraint=constraint):
+                body = nominal.model_copy(update={"constraints": [constraint]})
+                with self.assertRaises(Problem) as caught:
+                    store._save_plan(scope, who, body, "conflicting-scope")
+                self.assertEqual(caught.exception.code, "PYTHON_EVALUATION_DRAFT_CONFLICT")
+                self.assertEqual(caught.exception.status, 422)
+        # Use the real replay implementation and its exact request identity.
+        _, identity, request_sha, _ = store._replay_plan.call_args.args
+        historical = ResearchPlan(
+            id=identity[-1], objective=body.objective, constraints=body.constraints,
+            domain="exploratory_research", next_action="Review", state="plan_ready",
+            plan_sha256="a" * 64, python_evaluation_draft=True, generate_workspace=True,
+            require_objective_completeness=True, experiment_required=True,
+        )
+        cursor.fetchone.return_value = (request_sha, historical.model_dump(mode="json"))
+        self.assertEqual(store._save_plan(scope, who, body, "conflicting-scope"), historical)
+        with self.assertRaises(Problem) as changed:
+            store._save_plan(scope, who, body.model_copy(update={"constraints": ["Different scope."]}),
+                             "conflicting-scope")
+        self.assertEqual(changed.exception.code, "IDEMPOTENCY_MISMATCH")
+        self.assertTrue(all("SELECT request_sha256, plan" in call.args[0]
+                            for call in cursor.execute.call_args_list))
+        for allowed in ("Do not use Julia. Runtime: Python.", "Use NumPy. No Python package installations.",
+                        "Use Python. Do not use any external datasets."):
+            self.assertFalse(python_scope_conflicts(nominal.model_copy(update={"constraints": [allowed]})))
+
     def test_inferred_draft_does_not_survive_changed_objective(self):
         original = ResearchPlan(id=uuid4(), objective="Predict continuous values and evaluate MAE.",
             domain="exploratory_research", requested_domain="auto", next_action="Review",

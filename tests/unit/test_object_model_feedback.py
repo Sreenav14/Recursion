@@ -57,6 +57,69 @@ class ObjectModelFeedbackTests(TestCase):
         queue.finish.assert_called_once_with(job.id, "test-owner", 7, "failed",
                                              error_code="object_revision_incomplete")
 
+    def test_real_worker_graph_and_local_admission_ledger_reach_synthetic_transport(self):
+        from research.intelligence.model_runtime import build_local_objective_runtime
+        from research.kernel import fingerprint
+        from research.orchestration.checkpoints import new_checkpointer
+        from research.orchestration.object_research_revision import OBJECT_REVISION_JOB_TYPE
+        from research.persistence.object_model_feedback import work_object_model_feedback
+
+        response = {"action": "revise", "edits": [{
+            "path": "main.py", "parent_file_sha256": self.manifest["files"][0]["sha256"],
+            "content": "print(2)",
+        }]}
+        transport = Mock(return_value={"model": "exact-model", "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            "choices": [{"message": {"content": json.dumps(response)}}]})
+        runtime = build_local_objective_runtime({"OPENAI_API_KEY": "synthetic-key", **{
+            f"RECURSION_{role}_MODEL": "openai/exact-model" for role in ("PLANNER", "RESEARCH", "REASONING")
+        }}, completion_fn=transport)
+        context = self.context | {
+            "baseline_version": "d" * 64, "environment_sha256": "e" * 64,
+            "approval_sha256": "f" * 64, "baseline_workspace_sha256": "1" * 64,
+        }
+        _, comparison, evaluation, operation, digest, _ = _prepare(self.scope, context, runtime)
+        investigation_payload = {
+            "model_execution": "local_development", "automatic_restricted_execution": True,
+            "python_evaluation_draft": True, "model_budget": {"max_calls": 6, "max_tokens": 24000},
+            "model_runtime_sha256": fingerprint(runtime.config.model_dump(mode="json")),
+        }
+        binding = {"request_sha256": digest, "comparison_id": str(comparison), "evaluation_job_id": str(evaluation),
+                   "iteration": 1, "investigation_payload": investigation_payload}
+        job = Mock(id=uuid4(), fencing_token=7, payload={"plan_id": str(self.plan)}, operation_key=operation,
+                   job_type=OBJECT_REVISION_JOB_TYPE)
+        cursor, queue = Mock(rowcount=1), Mock()
+        queue._transaction.side_effect = lambda: nullcontext(cursor)
+        queue._claim.return_value = job
+        queue.maintain_lease.return_value = nullcontext(lambda: True)
+        checks = []
+
+        def execute(sql, _=None):
+            checks.append(sql)
+            if sql.startswith("SELECT ar.lock_object_model_revision"):
+                cursor.fetchone.return_value = (binding,)
+            elif "SELECT request_sha256, result" in sql:
+                cursor.fetchone.return_value = None
+            elif "SELECT count(*), coalesce(sum" in sql:
+                cursor.fetchone.return_value = (2, 13643, 0)
+            else:
+                cursor.fetchone.return_value = (True,)
+
+        cursor.execute.side_effect = execute
+        module = "research.persistence.object_model_feedback"
+        with (patch(module + ".PostgresJobs", return_value=queue),
+              patch(module + "._context", return_value=context)):
+            self.assertTrue(work_object_model_feedback(Mock(), self.scope, "test-owner",
+                lambda: nullcontext(new_checkpointer()), objective_runtime=runtime, metered_enabled=False))
+        transport.assert_called_once()
+        self.assertNotIn("not-part-of-the-request", str(transport.call_args))
+        self.assertEqual(sum("INSERT INTO ar.objective_model_calls" in sql for sql in checks), 1)
+        sql, args = cursor.execute.call_args.args
+        self.assertIn("finish_object_model_revision", sql)
+        self.assertEqual(args[:6], (self.scope.workspace_id, self.scope.project_id, self.plan, job.id, "test-owner", 7))
+        self.assertEqual(args[-3].obj["parent_sha256"], self.manifest["version_sha256"])
+        self.assertIsNone(args[-1])
+        queue.finish.assert_not_called()
+
     def test_queue_request_is_pinned_to_exact_verified_aggregate_and_curated_source(self):
         runtime = Mock(plan_route_id="existing-route")
         runtime.gateway.operation_digest.return_value = "c" * 64

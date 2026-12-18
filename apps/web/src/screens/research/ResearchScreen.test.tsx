@@ -347,10 +347,19 @@ it.each([undefined, "pending-plan"])("authorizes one metered preview from the ne
 
   const button = await screen.findByRole("button", { name: "Interpret objective" });
   await waitFor(() => expect(button).toBeEnabled());
+  const dialog = document.querySelector<HTMLDialogElement>('dialog[aria-label="Authorize one metered interpretation"]')!;
+  button.focus();
+  dialog.showModal = vi.fn(() => { dialog.open = true; });
+  dialog.close = vi.fn(() => {
+    dialog.open = false;
+    button.focus();
+  });
   fireEvent.click(button);
   expect(screen.getByText(/No preview output token cap is set\./)).toBeInTheDocument();
   expect(client.interpretObjective).not.toHaveBeenCalled();
   fireEvent.click(screen.getByText("Cancel"));
+  expect(dialog.close).toHaveBeenCalledOnce();
+  expect(button).toHaveFocus();
   expect(client.interpretObjective).not.toHaveBeenCalled();
   fireEvent.click(button);
   fireEvent.click(screen.getByText("Authorize and interpret"));

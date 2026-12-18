@@ -136,6 +136,23 @@ class ObjectResearchRevisionTests(TestCase):
         self.assertIsNone(self.propose())
         self.call.assert_called_once()
 
+    def test_checkpoint_refuses_changed_frozen_pins_before_gateway_or_child_validation(self):
+        self.assertIsNotNone(self.propose())
+        self.validate.reset_mock()
+        changes = (
+            {"baseline_version": "f" * 64},
+            {"environment_sha256": "f" * 64},
+            {"evaluation_contract_sha256": "f" * 64},
+            {"result": replace(self.result, baseline_receipt_sha256="f" * 64)},
+            {"result": replace(self.result, candidate_receipt_sha256="f" * 64)},
+        )
+        for changed_pin in changes:
+            with self.subTest(pin=next(iter(changed_pin))):
+                with self.assertRaisesRegex(ValueError, "checkpoint inputs changed"):
+                    self.propose(**changed_pin)
+        self.call.assert_called_once()
+        self.validate.assert_not_called()
+
     def test_lease_loss_after_gateway_reuses_same_operation_on_resume(self):
         active = [True]
         saved_responses = {}

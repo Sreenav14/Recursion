@@ -31,6 +31,43 @@ class ObjectiveReportTests(unittest.TestCase):
         study["citation_audit"] = [{"claims": [{"quote_matched": False, "evidence_id": "missing"}]}]
         self.assertEqual(objective_summary(study, None)["status"], "answer_needs_review")
 
+    def test_changed_required_receipt_reopens_synthesis_without_a_citation(self):
+        from hashlib import sha256
+
+        excerpt = "Measurements supported the finding only for one cohort."
+        source = {"id": "primary", "excerpt": excerpt, "excerpt_sha256": sha256(excerpt.encode()).hexdigest()}
+        study = _conceptual_study("met")
+        study["resource_matches"] = [
+            {"resource": "Required evidence", "required": True, "source_ids": ["primary"], "reviewed_by": ["agent"]},
+        ]
+        study["collected_public_sources"] = [source]
+        self.assertEqual(objective_summary(study, None)["status"], "answer_produced")
+        study["collected_public_sources"] = [source | {"excerpt": excerpt + " Changed text."}]
+        projected = objective_summary(study, None)
+        self.assertEqual(projected["status"], "answer_needs_review")
+        self.assertEqual(projected["missing_required_sources"], ["Required evidence"])
+        self.assertEqual(projected["quotation_checks"], {"matched": 0, "unverified": 0})
+
+    def test_two_verified_quotes_do_not_resolve_recorded_contradictory_evidence(self):
+        passages = {"first": "The full cohort showed a measurable difference.",
+                    "second": "The replication cohort did not show a measurable difference."}
+        study = _conceptual_study("met")
+        study["collected_public_sources"] = [{"id": identifier, "excerpt": excerpt}
+                                             for identifier, excerpt in passages.items()]
+        study["citation_audit"] = [{"claims": [{"evidence_id": identifier, "quote": excerpt, "quote_matched": True}
+                                               for identifier, excerpt in passages.items()]}]
+        study["resource_matches"] = [
+            {"resource": "Comparison studies", "required": True,
+             "source_ids": list(passages), "reviewed_by": ["agent"]},
+        ]
+        study["shared_memory"] = {"conflicts": [{"status": "unresolved", "entry_ids": list(passages)}]}
+        projected = objective_summary(study, None)
+        self.assertEqual(projected["status"], "answer_needs_review")
+        self.assertEqual(projected["unresolved_disagreements"], 1)
+        self.assertFalse(projected["missing_required_sources"])
+        self.assertEqual(projected["quotation_checks"], {"matched": 2, "unverified": 0})
+        self.assertNotIn("comparison", projected)
+
     def test_unmeasured_conceptual_research_does_not_imply_experiment(self):
         summary = objective_summary({"execution_status": "unverified"}, None)
         self.assertEqual(summary["status"], "unverified")

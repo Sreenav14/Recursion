@@ -117,19 +117,25 @@ def _html_passages(text, objective, passage_goals):
 
     width = 2200 // len(goals)
     starts = [*range(0, len(text) - width, max(1, width // 4)), len(text) - width]
-    words = lambda value: set(re.findall(r"[a-z0-9]{3,}", value.casefold()))
+    def tokens(value):
+        return [word for word in re.findall(r"[a-z0-9]{3,}", value.casefold()) if word not in common]
     common = {"and", "the", "for", "with", "from", "that", "this", "are", "can", "how",
               "use", "page", "source", "evidence", "documentation", "research"}
-    windows = [(start, words(text[start:start+width])) for start in starts]
+    windows = []
+    for start in starts:
+        words = tokens(text[start:start+width])
+        windows.append((start, set(words), set(zip(words, words[1:]))))
     chosen = []
     for goal in goals:
-        terms = words(goal) - common
+        goal_tokens = tokens(goal)
+        terms = set(goal_tokens)
+        goal_pairs = set(zip(goal_tokens, goal_tokens[1:]))
         if not terms:
             continue
         offsets = [match.start() for match in re.finditer(r"[a-z0-9]{3,}", text, re.IGNORECASE)
                    if match.group().casefold() in terms]
-        best, rank = None, (0, 0)
-        for start, vocabulary in windows:
+        best, rank = None, (0, 0, 0)
+        for start, vocabulary, pairs in windows:
             overlap = len(terms & vocabulary)
             if not overlap or any(abs(start - prior) < width for prior in chosen):
                 continue
@@ -138,8 +144,10 @@ def _html_passages(text, objective, passage_goals):
                 continue
             # Prefer a whole passage rather than putting match terms against its edge.
             margin = min(offsets[first] - start, start + width - offsets[end - 1])
-            if (overlap, margin) > rank:
-                best, rank = start, (overlap, margin)
+            # Nearby ordered topic terms outrank a bag of scattered matches.
+            quality = (len(goal_pairs & pairs), overlap, margin)
+            if quality > rank:
+                best, rank = start, quality
         if best is not None:
             chosen.append(best)
     if len(chosen) < 2:

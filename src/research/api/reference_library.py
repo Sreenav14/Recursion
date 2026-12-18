@@ -21,17 +21,29 @@ def check_index(index):
 def documents(run):
     lane = run.investigation
     receipt = lane.evidence or {}
+    if type(receipt) is not dict:
+        raise Problem(409, "INVALID_REFERENCE", "Conflict", "The saved passage or its provenance is inconsistent.")
     if (run.control_state == "cancelled" or lane.status != "succeeded"
             or receipt.get("review_kind") != "live_objective_study"
             or receipt.get("save_public_references") is not True):
         raise Problem(409, "REFERENCE_SAVE_UNAVAILABLE", "Conflict", "No approved reference receipt is available.")
-    rows = receipt.get("collected_public_sources") or []
+    rows = receipt.get("collected_public_sources", [])
+    if type(rows) is not list or len(rows) > 3:
+        raise Problem(409, "INVALID_REFERENCE", "Conflict", "The saved passage or its provenance is inconsistent.")
     result = {}
     for item in rows:
-        url = item["url"]
-        parts = urlsplit(url)
-        excerpt = item["excerpt"]
-        digest = sha256(excerpt.encode()).hexdigest()
+        if type(item) is not dict or any(
+            not isinstance(item.get(key), str)
+            for key in ("url", "name", "excerpt", "excerpt_sha256", "id", "retrieved_at")
+        ):
+            raise Problem(409, "INVALID_REFERENCE", "Conflict", "The saved passage or its provenance is inconsistent.")
+        url, excerpt = item["url"], item["excerpt"]
+        try:
+            parts = urlsplit(url)
+            port = parts.port
+            digest = sha256(excerpt.encode()).hexdigest()
+        except (ValueError, UnicodeEncodeError):
+            raise Problem(409, "INVALID_REFERENCE", "Conflict", "The saved passage or its provenance is inconsistent.") from None
         kind = item.get("source_kind")
         name_matches = parts.hostname == item["name"]
         if kind == "publisher_deposited_abstract":
@@ -47,8 +59,8 @@ def documents(run):
                 and re.fullmatch(r"[a-f0-9]{64}", item["document_sha256"]) is not None)
         elif kind is not None:
             name_matches = False
-        if (len(rows) > 3 or parts.scheme != "https" or not parts.hostname or not name_matches
-                or parts.username is not None or parts.password is not None or parts.port not in (None, 443)
+        if (parts.scheme != "https" or not parts.hostname or not name_matches
+                or parts.username is not None or parts.password is not None or port not in (None, 443)
                 or parts.query or parts.fragment or len(url) > 1000 or not item.get("retrieved_at")
                 or not excerpt.strip() or len(excerpt) > 2200 or item["excerpt_sha256"] != digest
                 or item["id"] != f"public:{digest}"):

@@ -187,3 +187,61 @@ it.each([
     expect(screen.queryByText(/Reviewing criteria is not/)).not.toBeInTheDocument();
   }
 });
+
+it("keeps the last verified comparison without presenting an incomplete revision as success", () => {
+  const reason = "revision_request_not_completed";
+  const lane = { status: "succeeded", attempt: 1, evidence: null, error: null } as const;
+  const run: ResearchRun = {
+    plan_id: "test", plan_sha256: "a".repeat(64), control_state: "running", control_revision: 1,
+    investigation: lane, experiment: lane,
+    experiment_history: { stopping_reason: reason, iterations: [{
+      iteration: 1, candidate_version_sha256: "b".repeat(64), status: "completed",
+      result: { cases: 16, baseline_correct: 11, candidate_correct: 9,
+        baseline_receipt_sha256: "c".repeat(64), candidate_receipt_sha256: "d".repeat(64) },
+      stopping_reason: reason, revision_decision: { action: "stop", reason },
+    }] },
+  };
+  render(<RunJourney run={run} path="/research/test" experimentRequested />);
+  expect(screen.getByRole("heading", { name: "Revision did not complete" })).toBeVisible();
+  expect(screen.getByText(/No revised candidate was scored/)).toBeVisible();
+  expect(within(screen.getByLabelText("Latest verified scores")).getByText("11 / 16")).toBeVisible();
+  expect(screen.queryByRole("heading", { name: "Experiment complete" })).not.toBeInTheDocument();
+});
+
+it("announces pending, queued, and reconciling sandbox work without calling it running", () => {
+  const lane = { status: "succeeded", attempt: 1, evidence: null, error: null } as const;
+  const run: ResearchRun = {
+    plan_id: "test", plan_sha256: "a".repeat(64), control_state: "running", control_revision: 1,
+    investigation: lane, experiment: lane, registered_experiment_pending: true,
+  };
+  const { rerender } = render(<RunJourney run={run} path="/research/test" experimentRequested />);
+  const heading = screen.getByRole("heading", { name: "Experiment work pending" });
+  expect(heading).toHaveAttribute("aria-live", "polite");
+  for (const [status, title] of [
+    ["queued", "Sandbox run queued"],
+    ["reconciling", "Checking sandbox run after an interruption"],
+    ["running", "Sandbox run in progress"],
+  ] as const) {
+    rerender(<RunJourney run={{ ...run, experiment_history: { iterations: [
+      { iteration: 1, candidate_version_sha256: "b".repeat(64), status },
+    ] } }} path="/research/test" experimentRequested />);
+    expect(screen.getByRole("heading", { name: title })).toBe(heading);
+    expect(screen.getByRole("list", { name: "Research stages" }).querySelector('[aria-current="step"]')).toHaveTextContent("Sandbox run");
+  }
+});
+
+it.each(["partial", "completed"] as const)("keeps the lane complete while reporting a %s research result", (research_status) => {
+  const lane = { status: "succeeded", attempt: 1, evidence: null, error: null } as const;
+  const run: ResearchRun = {
+    plan_id: "test", plan_sha256: "a".repeat(64), control_state: "running", control_revision: 1,
+    investigation: { ...lane, evidence: { review_kind: "live_objective_study", research_status, hypotheses: [{ id: "one" }] } },
+    experiment: lane,
+  };
+  render(<RunJourney run={run} path="/research/test" experimentRequested={false} />);
+  const partial = research_status === "partial";
+  expect(screen.getByRole("heading", { name: partial ? "Partial research results" : "Investigation recorded" })).toBeVisible();
+  expect(screen.getByText(partial ? /The investigation saved partial results/ : /Your team proposed 1 idea/)).toBeVisible();
+  expect(screen.getByText(partial ? /what remains unresolved/ : /which ideas have supporting evidence/)).toBeVisible();
+  expect(screen.getByRole("link", { name: "Open findings" })).toHaveAttribute("href", "/research/test?view=findings");
+  expect(screen.getByText(/Progress.*3 of 3 stages complete/)).toBeInTheDocument();
+});
