@@ -589,6 +589,74 @@ class ObjectiveResearchTests(unittest.TestCase):
                 if unresolved:
                     self.assertIn("material outstanding", receipt["iteration_history"][0]["reason"])
 
+    def test_methodology_distinguishes_claim_evidence_from_required_measurements(self):
+        note = "The daylighting comparison discusses classroom glare measurements but includes no measured observations."
+        source = {"id": "fixture-publication", "name": "Daylighting comparison publication", "version_id": str(uuid4()),
+                  "excerpt": note, "excerpt_sha256": sha256(note.encode()).hexdigest()}
+        publication = {"resource": "Daylighting comparison publication", "purpose": "Check the glare discussion.",
+                       "kind": "project_knowledge", "required": True}
+        measurement = publication | {"resource": "Classroom glare measurements", "kind": "evaluation_data",
+                                     "purpose": "Independently measure classroom glare."}
+        cases = (
+            ("Prove that the mean of an arithmetic sequence equals its midpoint.", "Pair terms algebraically.", [], "reviewed"),
+            ("Compare the supplied publication's reasoning about classroom glare.", "Compare documented claims.",
+             [publication], "reviewed"),
+            ("Measure which daylighting design has less classroom glare.", "Require independently measured outcomes.",
+             [publication, measurement], "partial"),
+        )
+        for objective, method, needs, status in cases:
+            with self.subTest(method=method):
+                constraint = "Use only supplied materials; do not write code or acquire new inputs."
+                criterion = "Answer only to the degree the available evidence supports."
+                plan = {"objective": objective, "constraints": [constraint], "objective_understanding": {"interpretation": {
+                    "intent": objective, "problem": objective, "expected_outcomes": ["An evidence-limited answer."],
+                    "deliverables": ["Short research brief."], "declared_constraints": [constraint],
+                    "explicit_constraint_quotes": [], "inferred_constraints": [], "assumptions": [],
+                    "unspecified_information": [], "success_criteria": [criterion], "clarifying_questions": [], "needs": needs}}}
+                calls = []
+                gather = Mock(return_value=[source])
+                public = Mock(side_effect=AssertionError("No public acquisition permitted by the objective."))
+
+                def call(route, operation, request):
+                    payload = json.loads(request.structured_input)
+                    calls.append((operation, payload))
+                    if operation == "plan":
+                        return request.structured_contract.model_validate({"title": "Scoped research", "interpretation": objective,
+                            "methodology": method, "questions": [objective], "success_criteria": [criterion],
+                            "specialists": [{"role": "Method reviewer", "question": objective, "profile": "research"}]})
+                    if operation == "synthesis":
+                        return request.structured_contract.model_validate({"answer": "Report only the supported conclusion.",
+                            "reasoning": [method], "limitations": [], "criterion_verdicts": [{"criterion_index": 0,
+                            "verdict": "met", "reason": "The brief addresses the question."}]})
+                    claims = [{"evidence_id": source["id"], "quote": note, "claim": "The publication contains discussion only."}]
+                    return request.structured_contract.model_validate({"open_questions": [], "approaches": [{"title": "Review scope",
+                        "hypothesis": "Use only the evidence available.", "proposed_test": method, "claims": claims if needs else []}]})
+
+                result = conduct_objective_study(plan_id=uuid4(), plan=plan, call=call, gather=gather,
+                    collect_public=public, alive=lambda: True,
+                    budget=SimpleNamespace(max_calls=3, max_iterations=0), share_findings=2, evidence_revision=True,
+                    runtime=SimpleNamespace(plan_route_id="planner", model_profiles={"research": "research"},
+                                            specialist_route_by_logical_model={"research": "specialist"}))
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(calls[1][1]["methodology"], method)
+                self.assertEqual(calls[-1][1]["constraints"], [constraint])
+                self.assertEqual(result["research_status"], status)
+                self.assertEqual(result["execution_status"], "unverified")
+                self.assertEqual(result["synthesis"]["assessment"], "model_self_check")
+                self.assertFalse(result["experimental_workspaces"])
+                public.assert_not_called()
+                if needs:
+                    self.assertEqual(result["resource_matches"][0]["source_ids"], [source["id"]])
+                    self.assertTrue(result["citation_audit"][0]["claims"][0]["quote_matched"])
+                else:
+                    gather.assert_not_called()
+                    self.assertFalse(result["resource_matches"])
+                if len(needs) > 1:
+                    self.assertEqual(result["resource_matches"][1]["status"], "no_match")
+                    self.assertFalse(result["resource_matches"][1]["source_ids"])
+                    self.assertTrue(any("Verify Classroom glare measurements separately" in gap
+                                        for gap in result["resource_gaps"]))
+
     def test_shorter_retry_can_recover_or_skip_without_losing_another_specialist(self):
         runtime = SimpleNamespace(plan_route_id="planner", model_profiles={"research": "research"},
                                   specialist_route_by_logical_model={"research": "specialist"})

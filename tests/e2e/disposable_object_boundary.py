@@ -86,7 +86,7 @@ def rehearse(container_id, nonce, *, run=_run):
         raise PermissionError("Cached PostgreSQL image does not match the approved repository digest.")
     validate_target(item[0], container_id=container_id, nonce=nonce, image_id=image_id)
 
-    psql = (*DOCKER, "exec", "-i", "--user", "postgres", container_id,
+    psql = (*DOCKER, "exec", "-i", "--user", "postgres", "-e", "LC_ALL=C", container_id,
             "psql", "-XqAt", "-U", "recursion_admin", "-d", DATABASE, "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose")
     empty = ("BEGIN READ ONLY; SELECT current_database() = 'recursion_a6_fixture' AND "
              "to_regnamespace('ar') IS NULL AND "
@@ -102,9 +102,20 @@ def rehearse(container_id, nonce, *, run=_run):
     if bootstrap.count(grant) != 1:
         raise ValueError("Unexpected bootstrap database-grant boundary.")
     run(psql, bootstrap.replace(grant, f"GRANT CREATE ON DATABASE {DATABASE} TO recursion_migrator;"))
-    run(psql, rendered, timeout=120)
+    # Fresh-mode mirrors migrations/env.py: schema and SECURITY DEFINER
+    # functions must belong to the non-superuser migrator, not scratch admin.
+    psql_start = psql.index("psql")
+    migrator = (*psql[:psql_start], "sh", "-c",
+                'PGPASSWORD="$RECURSION_MIGRATION_PASSWORD" exec "$@"', "sh",
+                *("recursion_migrator" if arg == "recursion_admin" else arg for arg in psql[psql_start:]))
+    run(migrator, rendered, timeout=120)
     if run(psql, "SELECT version_num FROM migration_meta.alembic_version;") != HEAD:
         raise RuntimeError("Unexpected disposable database head.")
+    ownership = ("SELECT r.rolname = 'recursion_migrator' AND NOT r.rolsuper AND NOT r.rolbypassrls "
+                 "FROM pg_class c JOIN pg_roles r ON r.oid=c.relowner "
+                 "WHERE c.oid='ar.runtime_revisions'::regclass;")
+    if run(psql, ownership) != "t":
+        raise RuntimeError("Scratch runtime tables were not created by the restricted migration owner.")
     for name in ("postgres_jobs.sql", "postgres_durable_v1.sql"):
         print(f"Scratch SQL fixture: {name}", flush=True)
         run(psql, (ROOT / "tests/integration" / name).read_text(encoding="utf-8"))

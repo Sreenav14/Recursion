@@ -182,6 +182,7 @@ class RestrictedNativeWorkerTests(IsolatedAsyncioTestCase):
         options = dict(object_only=True, objects=store, object_store=Mock(),
                        object_readiness=AsyncMock(), object_image_ref="approved-test-digest")
         self.provider.destroy.side_effect = [RuntimeError("transient"), None, None, None, None]
+        object_readiness = options["object_readiness"]
         with self.assertLogs(level="WARNING"):
             self.assertTrue(await sandbox_fixtures.run_restricted_once(
                 store, self.provider, Path("unused"), "native-test", runtime_idle, **options,
@@ -198,6 +199,7 @@ class RestrictedNativeWorkerTests(IsolatedAsyncioTestCase):
         ))
         store.finish_execution_cleanup.assert_called_with(self.job_id, "native-test", 9, destroyed=True)
         self.assertEqual(store.finish_execution_cleanup.call_count, 2)
+        self.assertEqual([call.args for call in object_readiness.publish.await_args_list], [(False,)] * 3)
         approval = RestrictedCandidateApproval(
             store.scope, self.approval.plan_id, self.approval.evaluation_id,
             "", "", (), "", "", "", claim(7)["execution_profile"],
@@ -208,6 +210,24 @@ class RestrictedNativeWorkerTests(IsolatedAsyncioTestCase):
         runtime_idle.assert_not_awaited()
         store.claim_execution.assert_not_called()
         store.handoff_results.assert_not_called()
+        self.provider.run_restricted_workspace.assert_not_awaited()
+
+    async def test_object_only_busy_runner_revokes_scoped_readiness_without_claiming(self):
+        class BusyTransport:
+            scope = self.approval.scope
+            native_busy = Mock(return_value=True)
+            claim_execution = Mock()
+
+        store = BusyTransport()
+        readiness = AsyncMock()
+        runtime_idle = AsyncMock()
+        self.assertFalse(await sandbox_fixtures.run_restricted_once(
+            store, self.provider, Path("unused"), "native-test", runtime_idle, object_only=True,
+            objects=store, object_store=Mock(), object_readiness=readiness, object_image_ref="approved-test-digest",
+        ))
+        readiness.publish.assert_awaited_once_with(False)
+        store.claim_execution.assert_not_called()
+        runtime_idle.assert_not_awaited()
         self.provider.run_restricted_workspace.assert_not_awaited()
 
     async def test_opt_in_transport_bridge_does_not_claim_nonidle_runtime(self):

@@ -214,8 +214,9 @@ async def run_restricted_once(store, provider, home, owner, runtime_idle, *, rea
     if hasattr(type(store), "claim_execution_cleanup"):
         cleanup = await asyncio.to_thread(store.claim_execution_cleanup, owner)
         if cleanup is not None:
-            if readiness is not None:
-                await readiness.publish(False)
+            for reporter in (readiness, object_readiness):
+                if reporter is not None:
+                    await reporter.publish(False)
             approval = RestrictedCandidateApproval(
                 store.scope, UUID(cleanup["plan_id"]), UUID(cleanup["comparison_id"]),
                 "", "", (), "", "", "", cleanup.get("execution_profile", "integer-decision-v1"),
@@ -244,8 +245,9 @@ async def run_restricted_once(store, provider, home, owner, runtime_idle, *, rea
             return True
 
     if hasattr(type(store), "native_busy") and await asyncio.to_thread(store.native_busy):
-        if readiness is not None:
-            await readiness.publish(False)
+        for reporter in (readiness, object_readiness):
+            if reporter is not None:
+                await reporter.publish(False)
         return False
 
     # Do not claim while a trial, another supervisor, or a stale guest is present.

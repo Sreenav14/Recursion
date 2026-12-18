@@ -1374,7 +1374,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
       onChange={next => navigate(researchRecordPath(planPath, next))}>
       {view === "activity" && objectiveReview && <ResearchSynthesis study={study} />}
       {view === "activity" && objectiveReview && run.data !== undefined && !plan.superseded_by_id &&
-        <RunJourney run={run.data} review={pythonReview.isError ? null : pythonReview.data} setupDetail={setupDetail} path={planPath} modelBlocked={pythonEvaluation && !automaticConsentAvailable && automaticPythonModelAvailable === false}
+        <RunJourney run={run.data} stale={run.isError && Boolean(run.data)} review={pythonReview.isError ? null : pythonReview.data} setupDetail={setupDetail} path={planPath} modelBlocked={pythonEvaluation && !automaticConsentAvailable && automaticPythonModelAvailable === false}
           experimentRequested={needsExperimentConsent || pythonEvaluation || Boolean(execution || run.data?.experiment_history || plan.restricted_contract)} />}
       {view === "activity" && (run.data ? <div className="grid gap-4">
         {objectiveReview && <AgentBrief study={study} run={run.data} path={planPath} />}

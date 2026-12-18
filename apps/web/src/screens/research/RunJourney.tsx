@@ -134,8 +134,8 @@ function executionSteps(run?: ResearchRun | null): [Step, Step] {
   return [sandbox, evaluation];
 }
 
-export function RunJourney({ run, review, setupDetail, path, experimentRequested, modelBlocked = false }: {
-  run: ResearchRun | null; review?: PythonPlanReview | null; setupDetail?: string; path: string; experimentRequested: boolean; modelBlocked?: boolean;
+export function RunJourney({ run, review, setupDetail, path, experimentRequested, modelBlocked = false, stale = false }: {
+  run: ResearchRun | null; review?: PythonPlanReview | null; setupDetail?: string; path: string; experimentRequested: boolean; modelBlocked?: boolean; stale?: boolean;
 }) {
   const titleId = useId();
   const prep: Step = { label: "Evaluation setup",
@@ -245,7 +245,10 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
   return <section aria-labelledby={titleId} className="run-journey studio-panel studio-content grid min-w-0 gap-4">
     <header className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,17rem)] sm:items-start">
       <div className="min-w-0">
-        <p className="studio-kicker">Run at a glance</p>
+        <p className="studio-kicker">{stale ? "Last recorded status" : "Run at a glance"}</p>
+        {stale && <p role="status" className="text-sm text-warning">
+          Could not refresh this run. The stage and scores below are from the last successful check.
+        </p>}
         <h2 id={titleId} aria-live="polite" aria-atomic="true" className="break-words text-xl font-semibold">{title}</h2>
         <p className="mt-1 max-w-prose text-sm text-muted">{summary}</p>
       </div>

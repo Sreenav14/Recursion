@@ -259,3 +259,24 @@ it.each(["partial", "completed"] as const)("keeps the lane complete while report
   expect(screen.getByRole("link", { name: "Open findings" })).toHaveAttribute("href", "/research/test?view=findings");
   expect(screen.getByText(/Progress.*3 of 3 stages complete/)).toBeInTheDocument();
 });
+
+it("labels cached stage and verified scores as last recorded when the run refresh fails", () => {
+  const lane = { status: "succeeded", attempt: 1, evidence: null, error: null } as const;
+  const run: ResearchRun = {
+    plan_id: "test", plan_sha256: "a".repeat(64), control_state: "running", control_revision: 1,
+    investigation: lane, experiment: lane,
+    experiment_history: { iterations: [{
+      iteration: 1, candidate_version_sha256: "b".repeat(64), status: "completed",
+      result: { cases: 16, baseline_correct: 11, candidate_correct: 9,
+        baseline_receipt_sha256: "c".repeat(64), candidate_receipt_sha256: "d".repeat(64) },
+    }, { iteration: 2, candidate_version_sha256: "e".repeat(64), status: "running" }] },
+  };
+  const { rerender } = render(<RunJourney run={run} path="/research/test" experimentRequested stale />);
+  expect(screen.getByText("Last recorded status")).toBeVisible();
+  expect(screen.getByRole("status")).toHaveTextContent(/last successful check/);
+  expect(screen.getByRole("heading", { name: "Sandbox run in progress" })).toBeVisible();
+  expect(within(screen.getByLabelText("Latest verified scores")).getByText("11 / 16")).toBeVisible();
+  rerender(<RunJourney run={run} path="/research/test" experimentRequested />);
+  expect(screen.queryByText("Last recorded status")).not.toBeInTheDocument();
+  expect(screen.queryByText(/Could not refresh this run/)).not.toBeInTheDocument();
+});

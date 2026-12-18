@@ -42,7 +42,7 @@ class DisposableObjectBoundaryTest(TestCase):
 
     def test_exact_owner_bindings_apply_after_empty_guard_before_0112(self):
         rendered = f"BEGIN;\n{fixture.BOUNDARY}\nSELECT '%%';\nCOMMIT;"
-        run = Mock(side_effect=[json.dumps([self.inspect()]), self.image(), "t", rendered, "", "", fixture.HEAD, "", ""])
+        run = Mock(side_effect=[json.dumps([self.inspect()]), self.image(), "t", rendered, "", "", fixture.HEAD, "t", "", ""])
         self.assertEqual(fixture.rehearse(self.container, self.nonce, run=run), fixture.HEAD)
         calls = run.call_args_list
         self.assertIn("BEGIN READ ONLY", calls[2].args[1])
@@ -53,6 +53,14 @@ class DisposableObjectBoundaryTest(TestCase):
                         stream.index(fixture.BOUNDARY))
         self.assertIn("SELECT '%';", stream)
         self.assertIn("migration_meta.alembic_version", calls[6].args[1])
+        self.assertIn("recursion_admin", calls[4].args[0])
+        self.assertIn("recursion_migrator", calls[5].args[0])
+        self.assertNotIn("recursion_admin", calls[5].args[0])
+        self.assertIn('PGPASSWORD="$RECURSION_MIGRATION_PASSWORD" exec "$@"', calls[5].args[0])
+        self.assertIn("LC_ALL=C", calls[5].args[0])
+        self.assertIn("CREATE ROLE recursion_migrator LOGIN", calls[4].args[1])
+        self.assertIn("NOT r.rolsuper AND NOT r.rolbypassrls", calls[7].args[1])
+        self.assertIn("recursion_admin", calls[8].args[0])
         for item in calls[4:]:
             self.assertIn(self.container, item.args[0])
             self.assertIn(fixture.DATABASE, item.args[0])
@@ -93,7 +101,7 @@ class DisposableObjectBoundaryTest(TestCase):
         ):
             with self.subTest(first_failure=first_failure):
                 run = Mock(side_effect=[json.dumps([self.inspect()]), self.image(), "t",
-                                         rendered, "", "", fixture.HEAD,
+                                         rendered, "", "", fixture.HEAD, "t",
                                          *([] if first_failure else [""]), RuntimeError("safe failure")])
                 output = StringIO()
                 with redirect_stdout(output), self.assertRaisesRegex(RuntimeError, "safe failure"):
