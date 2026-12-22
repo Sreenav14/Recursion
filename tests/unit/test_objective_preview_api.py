@@ -287,6 +287,84 @@ class ObjectivePreviewAPI(TestCase):
         self.assertTrue(saved.json()["experiment_required"])
         self.catalog.research_runs.approve.assert_not_called()
 
+    def test_metered_preview_project_lock_timeout_precedes_dispatch(self):
+        class LockTimeout(RuntimeError):
+            sqlstate = "55P03"
+
+        completion = Mock()
+        consume = Mock()
+        runtime = build_local_objective_runtime({"RECURSION_PLANNER_MODEL": "test/model",
+            "RECURSION_RESEARCH_MODEL": "test/model", "RECURSION_REASONING_MODEL": "test/model",
+            "TEST_API_KEY": "stub"}, completion_fn=completion)
+        client = self.client_for(runtime)
+        client.app.state.consume_local_objective_preview = consume
+        self.catalog.research.objective_preview_actor.side_effect = LockTimeout("internal SQL detail")
+        result = client.post(self.path, json=self.body | {"accept_metered_usage": True}, headers=self.headers)
+        self.assertEqual(result.status_code, 503, result.text)
+        self.assertEqual(result.json()["code"], "OBJECTIVE_PREVIEW_PROJECT_BUSY")
+        self.assertIn("No model call was made", result.json()["detail"])
+        self.assertNotIn("internal SQL detail", result.text)
+        self.catalog.research.objective_preview_actor.assert_called_once()
+        consume.assert_not_called()
+        completion.assert_not_called()
+
+    def test_scoped_authorization_lock_diagnostic_identifies_sql_step_without_sensitive_data(self):
+        from unittest.mock import MagicMock
+
+        class LockTimeout(RuntimeError):
+            sqlstate = "55P03"
+
+        for phase, clause in (("workspace_lifecycle", "pg_advisory_xact_lock_shared"),
+                              ("membership", "FOR SHARE OF m")):
+            with self.subTest(phase=phase):
+                conn = MagicMock()
+                cursor = conn.__enter__.return_value.cursor.return_value.__enter__.return_value
+                cursor.fetchone.return_value = (uuid4(), "owner")
+                def execute(sql, params=None):
+                    if clause in sql:
+                        error = LockTimeout("private SQL detail")
+                        error.add_note("untrusted private note")
+                        raise error
+                cursor.execute.side_effect = execute
+                cat = PostgresReportCatalog(lambda: conn)
+                self.catalog.research.objective_preview_actor.side_effect = cat.research.objective_preview_actor
+                complete, consume = Mock(), Mock()
+                runtime = build_local_objective_runtime({"RECURSION_PLANNER_MODEL": "test/model",
+                    "RECURSION_RESEARCH_MODEL": "test/model", "RECURSION_REASONING_MODEL": "test/model",
+                    "TEST_API_KEY": "stub"}, completion_fn=complete)
+                client = self.client_for(runtime)
+                client.app.state.consume_local_objective_preview = consume
+                with self.assertLogs("uvicorn.error", level="WARNING") as logs:
+                    response = client.post(self.path, json=self.body | {"accept_metered_usage": True},
+                                           headers=self.headers)
+                self.assertEqual(response.status_code, 503, response.text)
+                self.assertIn(f"stage=initial phase={phase}", logs.output[0])
+                self.assertNotIn("private", response.text + logs.output[0])
+                consume.assert_not_called()
+                complete.assert_not_called()
+
+    def test_admission_lock_timeout_never_consumes_or_dispatches(self):
+        completion, consume = Mock(), Mock()
+        runtime = build_local_objective_runtime({"RECURSION_PLANNER_MODEL": "test/model",
+            "RECURSION_RESEARCH_MODEL": "test/model", "RECURSION_REASONING_MODEL": "test/model",
+            "TEST_API_KEY": "stub"}, completion_fn=completion)
+        client = self.client_for(runtime)
+        client.app.state.consume_local_objective_preview = consume
+        actor = self.catalog.research.objective_preview_actor
+        actor.side_effect = [uuid4(), Problem(503, "PROJECT_TEMPORARILY_BUSY", "Busy", "private detail")]
+        with self.assertLogs("uvicorn.error", level="WARNING") as logs:
+            result = client.post(self.path, json=self.body | {"accept_metered_usage": True}, headers=self.headers)
+        self.assertIn("stage=admission phase=project_row", logs.output[0])
+        self.assertIn(result.json()["request_id"], logs.output[0])
+        self.assertNotIn("private detail", logs.output[0])
+        self.assertEqual(result.status_code, 503, result.text)
+        self.assertEqual(result.json()["code"], "OBJECTIVE_PREVIEW_PROJECT_BUSY")
+        self.assertNotIn("private detail", result.text)
+        self.assertEqual([c.kwargs for c in actor.call_args_list], [
+            {"require_owner": True, "lock_project": False}, {"require_owner": True, "lock_project": True}])
+        consume.assert_not_called()
+        completion.assert_not_called()
+
     def test_metered_unconfigured_or_unscoped_is_blocked_before_dispatch(self):
         fake = Mock()
         local = build_local_objective_runtime({"RECURSION_PLANNER_MODEL": "test/model",
@@ -331,6 +409,7 @@ class ObjectivePreviewAPI(TestCase):
             directory.mkdir(parents=True)
             client = new_client(directory)
             cap = client.get(capabilities, headers=self.headers).json()
+            self.assertFalse(self.catalog.research.objective_preview_actor.call_args.kwargs["lock_project"])
             self.assertTrue(cap["objective_preview_available"])
             self.assertTrue(cap["objective_preview_accepts_token_cap"])
             self.assertGreater(cap["objective_preview_max_output_tokens"], 2400)
@@ -344,12 +423,28 @@ class ObjectivePreviewAPI(TestCase):
                 self.assertIsNone(dev_cap["objective_preview_max_output_tokens"])
                 self.assertEqual(client.post(self.path, json=approved, headers=self.headers).status_code, 403)
                 self.catalog.research.objective_preview_actor.side_effect = None
+            replay = self.path + "/replay"
+            missing = client.post(replay, json=approved, headers=self.headers)
+            self.assertEqual(missing.json()["code"], "OBJECTIVE_PREVIEW_UNCERTAIN")
             self.assertEqual(list(directory.iterdir()), [])
             self.assertEqual(self.transport_input, [])
             result = client.post(self.path, json=approved, headers=self.headers)
             self.assertEqual(result.status_code, 200, result.text)
             self.assertRegex(result.json()["receipt"], r"^[a-f0-9]{64}$")
             self.assertEqual(client.post(self.path, json=approved, headers=self.headers).json(), result.json())
+            self.assertEqual(client.post(replay, json=approved, headers=self.headers).json(), result.json())
+            foreign = replay.replace(str(self.scope.project_id), str(uuid4()))
+            self.assertEqual(client.post(foreign, json=approved, headers=self.headers).status_code, 404)
+            original_actor = self.catalog.research.objective_preview_actor.return_value
+            self.catalog.research.objective_preview_actor.return_value = uuid4()
+            self.assertEqual(client.post(replay, json=approved, headers=self.headers)
+                             .json()["code"], "OBJECTIVE_PREVIEW_UNCERTAIN")
+            self.catalog.research.objective_preview_actor.return_value = original_actor
+
+            self.assertEqual(client.post(replay, json=approved | {"draft_code": False},
+                                         headers=self.headers).json()["code"], "OBJECTIVE_PREVIEW_UNCERTAIN")
+            self.assertEqual(new_client(directory).post(replay, json=approved, headers=self.headers)
+                             .json()["code"], "OBJECTIVE_PREVIEW_UNCERTAIN")
             changed = client.post(self.path, json=approved | {"draft_code": False}, headers=self.headers)
             self.assertEqual(changed.json()["code"], "OBJECTIVE_PREVIEW_ALREADY_DISPATCHED")
             restarted = new_client(directory).post(self.path, json=approved, headers=self.headers)

@@ -32,6 +32,10 @@ class ObjectStorageError(RuntimeError):
     """An object could not be stored or verified."""
 
 
+class ObjectReadDenied(ObjectStorageError):
+    """The local storage policy rejected a read before dispatch."""
+
+
 @dataclass(frozen=True)
 class ObjectRef:
     bucket: str

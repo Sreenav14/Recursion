@@ -107,7 +107,7 @@ class ObjectExecutionDiagnosticsTest(TestCase):
                     )))
                 self.assertEqual(logs.output, [
                     "WARNING:workers.execution.object_research:Object comparison lane failed: "
-                    f"lane={failing_lane} phase={phase}"
+                    f"job={job} fence=7 lane={failing_lane} phase={phase}"
                 ])
                 provider.destroy.assert_has_awaits([call(approval.attempt_id("baseline")),
                                                    call(approval.attempt_id("candidate"))])

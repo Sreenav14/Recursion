@@ -77,9 +77,11 @@ def main() -> None:
             except ClientError as create_error:
                 if create_error.response["Error"]["Code"] != "BucketAlreadyOwnedByYou":
                     raise
-        if client.get_bucket_versioning(Bucket=bucket).get("Status") != "Enabled":
+        status = client.get_bucket_versioning(Bucket=bucket).get("Status")
+        if status != "Enabled":
             client.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status": "Enabled"})
-        if client.get_bucket_versioning(Bucket=bucket).get("Status") != "Enabled":
+            status = client.get_bucket_versioning(Bucket=bucket).get("Status")
+        if status != "Enabled":
             raise RuntimeError(f"versioning could not be verified for {bucket}")
         print(f"Verified S3 access and versioning for {bucket}")
     init_api_identity(endpoint, access, secret,

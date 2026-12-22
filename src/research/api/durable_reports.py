@@ -293,12 +293,20 @@ class PostgresReportCatalog:
                 return
             cursor.execute("SET LOCAL ROLE ar_control")
             if write:
-                cursor.execute("SELECT pg_advisory_xact_lock_shared(hashtextextended(%s, 0))",
-                               (f"workspace-lifecycle:{workspace_id}",))
-                cursor.execute("""
-                    SELECT m.role FROM ar.memberships m JOIN ar.workspaces w ON w.id = m.workspace_id
-                    WHERE (m.workspace_id, m.user_id) = (%s, %s) AND w.status = 'active' FOR SHARE OF m
-                """, (workspace_id, membership[0]))
+                # Attach only a fixed operation label; do not collect SQL, parameters or blocker identity.
+                phase = "workspace_lifecycle"
+                try:
+                    cursor.execute("SELECT pg_advisory_xact_lock_shared(hashtextextended(%s, 0))",
+                                   (f"workspace-lifecycle:{workspace_id}",))
+                    phase = "membership"
+                    cursor.execute("""
+                        SELECT m.role FROM ar.memberships m JOIN ar.workspaces w ON w.id = m.workspace_id
+                        WHERE (m.workspace_id, m.user_id) = (%s, %s) AND w.status = 'active' FOR SHARE OF m
+                    """, (workspace_id, membership[0]))
+                except Exception as exc:
+                    if getattr(exc, "sqlstate", None) == "55P03":
+                        exc.add_note("recursion.lock." + phase)
+                    raise
                 if cursor.fetchone() not in (("owner",), ("developer",)):
                     yield None
                     return

@@ -6,6 +6,22 @@ from research.knowledge.public_references import _html_passages, _passage, colle
 
 
 class PublicPassageRankingTests(TestCase):
+    def test_discovery_follows_relevant_non_latin_link_on_approved_host_only(self):
+        topic = "\u03c4\u03c1\u03bf\u03c7\u03b9\u03b1"
+        root = "https://papers.example/"
+        article = root + "article"
+        def fetch(url, hosts, *, objective):
+            if url == root:
+                return "Index", [("https://other.example/article", topic),
+                                 ("/other", "Unrelated"), ("/article", topic.upper())]
+            self.assertEqual(url, article)
+            return "Relevant orbital observations", []
+        with patch("research.knowledge.public_references._fetch", side_effect=fetch) as transport:
+            sources, issues = collect_public_references([], {"papers.example"}, objective=topic, read_limit=2)
+        self.assertEqual(issues, [])
+        self.assertEqual([c.args[0] for c in transport.call_args_list], [root, article])
+        self.assertEqual(sources[-1]["url"], article)
+
     def test_coherent_topic_outranks_scattered_words_without_changing_source(self):
         filler = " neutral prose " * 100
         decoy = "Thermal in another context, conductivity in a list, and variability without a finding."

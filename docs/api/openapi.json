@@ -7162,6 +7162,22 @@
             ],
             "title": "Snapshot Id"
           },
+          "source_version_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "maxItems": 12,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Version Ids"
+          },
           "work_limits": {
             "anyOf": [
               {
@@ -15021,6 +15037,66 @@
           }
         },
         "summary": "Run Approved Local Interpretations"
+      }
+    },
+    "/api/v1/workspaces/{workspace_id}/projects/{project_id}/research/objective-interpretation/replay": {
+      "post": {
+        "operationId": "replay_objective_interpretation_api_v1_workspaces__workspace_id__projects__project_id__research_objective_interpretation_replay_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "workspace_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Workspace Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ObjectivePreviewSubmission"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ObjectivePreviewReceipt"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Replay Objective Interpretation"
       }
     },
     "/api/v1/workspaces/{workspace_id}/projects/{project_id}/research/repositories": {

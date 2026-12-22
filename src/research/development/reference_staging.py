@@ -63,3 +63,25 @@ def build_reference_staging_writer(env, client_factory):
         return _ReferenceStagingWriter(_scoped_client("reference-stage-writer", scope, pair, client_factory))
     except (KeyError, TypeError, ValueError, PermissionError):
         return None
+
+
+
+def build_reference_download_reader(env, scope, client_factory):
+    """Use only the read-only role delivered for the exact staged scope."""
+    from .scoped_lab_python import _scoped_store
+
+    if type(scope) is not Scope or scope != configured_reference_scope(env):
+        return None
+    try:
+        hot = hot_python_role_environment(env, "api")
+        source = env if hot is None else hot
+        pairs = json.loads(source["RECURSION_REFERENCE_DOWNLOAD_KEYS"])
+        key = import_scope_key(scope)
+        if type(pairs) is not dict or set(pairs) != {key}:
+            return None
+        pair = pairs[key]
+        if type(pair) is not list or len(pair) != 2 or not all(isinstance(item, str) and item for item in pair):
+            return None
+        return _scoped_store("reference-stage-reader", scope, pair, client_factory)
+    except (KeyError, TypeError, ValueError, PermissionError):
+        return None

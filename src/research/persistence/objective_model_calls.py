@@ -8,7 +8,7 @@ from uuid import UUID, uuid5
 
 from ..agents.resource_allocation import AgentResources
 from ..intelligence.gateway_errors import (
-    ObjectiveModelBudgetExceeded, OperationMismatchError, OperationUncertainError, PolicyDeniedError,
+    ObjectiveBudgetGate, ObjectiveModelBudgetExceeded, OperationMismatchError, OperationUncertainError, PolicyDeniedError,
     ProviderRateLimit, RejectedModelResponse, RETRYABLE_RESPONSE_REASONS, RouteIneligibleError,
 )
 from ..intelligence.litellm_adapter import LiteLLMRequestError
@@ -54,10 +54,29 @@ def _validate_aggregate_request_budget(limits, payload, *, local, metered, regis
         and limits.specialist_budget is None and not registered_revision
     ):
         raise PolicyDeniedError("This model operation has no exact local opt-out authorization.")
-    if (not limits.disable_aggregate_call_cap and limits.max_calls is not None and count >= limits.max_calls) or (
-        not limits.disable_aggregate_token_cap and tokens + estimated_tokens > limits.max_tokens
-    ):
-        raise ObjectiveModelBudgetExceeded("The objective model request or token budget is exhausted.")
+    if not limits.disable_aggregate_call_cap and limits.max_calls is not None and count >= limits.max_calls:
+        raise ObjectiveModelBudgetExceeded("The objective model request or token budget is exhausted.",
+                                           gate=ObjectiveBudgetGate.AGGREGATE_CALLS)
+    if not limits.disable_aggregate_token_cap and tokens + estimated_tokens > limits.max_tokens:
+        raise ObjectiveModelBudgetExceeded("The objective model request or token budget is exhausted.",
+                                           gate=ObjectiveBudgetGate.AGGREGATE_TOKENS,
+                                           token_reservation=(tokens, estimated_tokens, limits.max_tokens))
+
+
+def _builder_json_diagnostic(error):
+    """Project only bounded parser metadata into the existing durable receipt."""
+    raw = error.json_diagnostic if isinstance(error, LiteLLMRequestError) and error.reason == "invalid_json" else None
+    if type(raw) is not dict or raw.get("category") != "json_syntax":
+        return None
+    bounds = {"position": 0, "line": 1, "column": 1}
+    if any(type(raw.get(key)) is not int or not minimum <= raw[key] <= 1_048_576
+           for key, minimum in bounds.items()):
+        return None
+    mode, finish = raw.get("structured_output"), raw.get("finish_reason")
+    return {"category": "json_syntax", **{key: raw[key] for key in bounds},
+            **({"structured_output": mode} if mode in ("schema", "json", "prompt") else {}),
+            **({"finish_reason": finish} if finish in (
+                "stop", "length", "content_filter", "tool_calls", "function_call") else {})}
 
 
 class ObjectiveModelCalls:
@@ -362,10 +381,13 @@ class ObjectiveModelCalls:
                 context_size = measure(route_id, request)
                 if (type(context_size) is not int or context_size < len(context.encode("utf-8"))
                         or (policy.max_context_bytes is not None and context_size > policy.max_context_bytes)):
-                    raise ObjectiveModelBudgetExceeded("The objective specialist request exceeds its approved context limit.")
+                    raise ObjectiveModelBudgetExceeded("The objective specialist request exceeds its approved context limit.",
+                                                       gate=ObjectiveBudgetGate.SPECIALIST_CONTEXT)
 
-        def receipt(output, reason=None):
+        def receipt(output, reason=None, json_diagnostic=None):
             value = {"assignment": assignment, "output": output, "failure_reason": reason} if assignment or reason else output
+            if json_diagnostic is not None:
+                value["json_diagnostic"] = json_diagnostic
             if policy_sha256 is not None:
                 value["specialist_budget_sha256"] = policy_sha256
             if grant_sha256 is not None:
@@ -444,12 +466,14 @@ class ObjectiveModelCalls:
                     rate, max_input = require_metered_objective_rate(cursor, route, card.route(route_id), card.version)
                     maximum_tokens = max_input + request.output_allowance
                     if estimated_tokens > maximum_tokens or tokens + maximum_tokens > limits.max_tokens:
-                        raise ObjectiveModelBudgetExceeded("The provider's approved input bound exceeds the run token budget.")
+                        raise ObjectiveModelBudgetExceeded("The provider's approved input bound exceeds the run token budget.",
+                                                           gate=ObjectiveBudgetGate.PROVIDER_INPUT_BOUND)
                     estimated_tokens = maximum_tokens
                     reserved_micros = price_quote(card, route_id, SimpleNamespace(
                         prompt_tokens=max_input, completion_tokens=request.output_allowance), at=now)
                     if reserved_micros < quoted_micros or spent + reserved_micros > limits.max_spend_micros:
-                        raise ObjectiveModelBudgetExceeded("The model's reserved cost exceeds the remaining authorized budget.")
+                        raise ObjectiveModelBudgetExceeded("The model's reserved cost exceeds the remaining authorized budget.",
+                                                           gate=ObjectiveBudgetGate.SPEND)
                 else:
                     if quoted_micros != 0:
                         raise PolicyDeniedError("A verified-free objective route must quote zero.")
@@ -467,7 +491,8 @@ class ObjectiveModelCalls:
                             cursor, limits, assignment, route_id, allow_insert=True,
                         )
                         if context_size > grant.context_bytes:
-                            raise ObjectiveModelBudgetExceeded("Specialist context exceeds its durable reasoning grant.")
+                            raise ObjectiveModelBudgetExceeded("Specialist context exceeds its durable reasoning grant.",
+                                                               gate=ObjectiveBudgetGate.SPECIALIST_CONTEXT)
                         if operation == f"{assignment_id}:concise":
                             cursor.execute("""
                                 SELECT result->>'failure_reason'
@@ -491,7 +516,8 @@ class ObjectiveModelCalls:
                                     AND result->'assignment'->>'id' <> %s
                             """, (*self.key, assignment_id))
                             if cursor.fetchone()[0] >= policy.max_active:
-                                raise ObjectiveModelBudgetExceeded("The objective has no durable active specialist slots.")
+                                raise ObjectiveModelBudgetExceeded("The objective has no durable active specialist slots.",
+                                                                       gate=ObjectiveBudgetGate.SPECIALIST_SLOTS)
                     # This run row is already locked. Pending/unknown calls are
                     # charged at least their full reservations, and a concise
                     # retry is a new operation charged to the same assignment.
@@ -506,8 +532,12 @@ class ObjectiveModelCalls:
                     agent_count, agent_tokens = cursor.fetchone()
                     cap_calls = grant.model_calls if grant is not None else policy.max_calls
                     cap_tokens = grant.model_tokens if grant is not None else policy.max_tokens
-                    if agent_count >= cap_calls or agent_tokens + estimated_tokens > cap_tokens:
-                        raise ObjectiveModelBudgetExceeded("The objective specialist call or token budget is exhausted.")
+                    if agent_count >= cap_calls:
+                        raise ObjectiveModelBudgetExceeded("The objective specialist call or token budget is exhausted.",
+                                                           gate=ObjectiveBudgetGate.SPECIALIST_CALLS)
+                    if agent_tokens + estimated_tokens > cap_tokens:
+                        raise ObjectiveModelBudgetExceeded("The objective specialist call or token budget is exhausted.",
+                                                           gate=ObjectiveBudgetGate.SPECIALIST_TOKENS)
                 reservations = () if local else lock_request_token_windows(cursor, route.provider, estimated_tokens)
                 cursor.execute("""
                     INSERT INTO ar.objective_model_calls
@@ -529,6 +559,7 @@ class ObjectiveModelCalls:
         with self.runtime.ledger.capture() as usage:
             result = None
             failure_reason = None
+            json_diagnostic = None
             rate_limited = False
             try:
                 if self._revision_diagnostic is not None:
@@ -544,6 +575,7 @@ class ObjectiveModelCalls:
                 cause = error.__cause__
                 if isinstance(cause, LiteLLMRequestError):
                     failure_reason = cause.reason
+                    json_diagnostic = _builder_json_diagnostic(cause)
                 raise
             finally:
                 if windows is not None and (usage or rate_limited):
@@ -580,7 +612,7 @@ class ObjectiveModelCalls:
                         """, (tokens, reported, accounted, "provider" if measured else "declined" if rate_limited else "reserved",
                               sum(estimates) if estimates else None,
                               receipt(result.result.model_dump(mode="json") if result and not overage else None,
-                                      failure_reason), *identity))
+                                      failure_reason, json_diagnostic), *identity))
                         if cursor.rowcount != 1:
                             raise OperationUncertainError("The objective model receipt could not be settled.")
                         if overage:

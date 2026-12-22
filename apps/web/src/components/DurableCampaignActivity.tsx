@@ -63,7 +63,8 @@ export function DurableCampaignActivity({ scope, live, section }: {
       {section === "agents" && (agents.length ? <ul className="grid gap-2">
         {agents.map(agent => <li key={agent.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line p-3">
           <div className="min-w-0"><h3 className="break-words font-semibold">{agent.role}</h3>
-            <p className="break-words text-muted">{agent.objective}</p></div>
+            <p className="break-words text-muted">{agent.objective}</p>
+            <p className="break-words text-xs text-muted">Status: {agent.status.replaceAll("_", " ")}</p></div>
           <Button onClick={event => {
             inspectorTrigger.current = event.currentTarget;
             setSelected(agent.id);

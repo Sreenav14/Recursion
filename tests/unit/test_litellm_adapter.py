@@ -248,10 +248,19 @@ class OutputRejectionTests(unittest.TestCase):
                 self.assertEqual(models.ledger.total_tokens, 18)
 
     def test_invalid_json_is_rejected_after_usage_is_recorded(self):
-        completion = FakeCompletion(object_response("not json at all"))
-        models = make_models(completion)
-        with self.assertRaises(LiteLLMRequestError):
+        response = object_response("sensitive-invalid-json")
+        response.choices[0].finish_reason = "stop"
+        models = make_models(FakeCompletion(response))
+        with self.assertRaises(LiteLLMRequestError) as caught:
             models.plan("Improve retrieval", BASELINE)
+        self.assertEqual(caught.exception.reason, "invalid_json")
+        self.assertEqual(str(caught.exception), "provider content is not valid JSON")
+        self.assertIsNone(caught.exception.__context__)
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertEqual(caught.exception.json_diagnostic, {
+            "category": "json_syntax", "position": 0, "line": 1, "column": 1,
+            "structured_output": "schema", "finish_reason": "stop",
+        })
         self.assertEqual(len(models.ledger.records), 1)
         self.assertEqual(models.ledger.records[0].prompt_tokens, 11)
 

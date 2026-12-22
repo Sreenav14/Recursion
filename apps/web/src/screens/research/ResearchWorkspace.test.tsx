@@ -198,6 +198,29 @@ it("reviews and approves an objective-only plan without a repository", async () 
   expect(client.approveResearchPlan).toHaveBeenCalledWith(scope, plan);
 });
 
+it("does not repeat approval when the response is lost and status is inconclusive", async () => {
+  const scope = { workspaceId: "w", projectId: "p" };
+  const plan: ResearchPlan = {
+    id: "uncertain-approval", revision: 2, domain: "exploratory_research", objective: "Compare designs",
+    snapshot_id: null, scope: [], findings: [], hypothesis: null, next_action: "Review", state: "plan_ready",
+    plan_sha256: "a".repeat(64),
+  };
+  client.getResearchRun.mockResolvedValue(null);
+  const approvals = client.approveResearchPlan.mock.calls.length;
+  window.history.replaceState(null, "", "/w/w/p/p/research/" + plan.id);
+  client.approveResearchPlan.mockRejectedValueOnce(new TypeError("response lost"));
+  render(<QueryClientProvider client={new QueryClient()}><ResearchWorkspace scope={scope} plan={plan} canApprove /></QueryClientProvider>);
+  const start = await screen.findByRole("button", { name: "Start offline review" });
+  fireEvent.click(start);
+  fireEvent.click(start);
+  const check = await screen.findByRole("button", { name: "Check plan status" });
+  const reads = client.getResearchRun.mock.calls.length;
+  fireEvent.click(check);
+  await waitFor(() => expect(client.getResearchRun.mock.calls.length).toBeGreaterThan(reads));
+  expect(screen.getByRole("button", { name: "Start offline review" })).toBeDisabled();
+  expect(client.approveResearchPlan).toHaveBeenCalledTimes(approvals + 1);
+});
+
 it("recovers the existing run after a conflicting approval without resubmitting", async () => {
   const scope = { workspaceId: "w", projectId: "p" };
   const plan: ResearchPlan = {
@@ -423,18 +446,18 @@ it("offers guidance or keeps saved findings when a specialist is skipped at a mo
   expect(within(dialog).getByLabelText("Add a constraint or investigation request")).toHaveValue("Focus on the remaining research questions and ask for concise responses.");
 });
 
-it("does not announce a missing approach while an experiment record is loading", async () => {
+it.each([["experiments", "Experiments"], ["agents", "Agents"], ["code", "Outputs"]])("shows pending instead of empty content on %s", async (view, label) => {
   const plan: ResearchPlan = {
     id: "pending-experiment", revision: 1, domain: "greenfield_engineering", objective: "Compare local checks",
     snapshot_id: null, scope: [], findings: [], hypothesis: null, next_action: "Review", state: "plan_ready",
     plan_sha256: "a".repeat(64),
   };
   client.getResearchRun.mockImplementationOnce(() => new Promise<null>(() => {}));
-  window.history.replaceState(null, "", "/w/w/p/p/research/" + plan.id + "?view=experiments");
+  window.history.replaceState(null, "", "/w/w/p/p/research/" + plan.id + "?view=" + view);
   render(<QueryClientProvider client={new QueryClient()}><ResearchWorkspace scope={{workspaceId: "w", projectId: "p"}}
     plan={plan} canApprove={false} /></QueryClientProvider>);
   expect(screen.getByText("Loading research run status…")).toBeVisible();
-  expect(screen.getByRole("tab", {name: "Experiments"})).toHaveAttribute("aria-selected", "true");
+  expect(screen.getByRole("tab", {name: label})).toHaveAttribute("aria-selected", "true");
   expect(screen.queryByText("No candidate approaches recorded")).toBeNull();
 });
 
@@ -1921,7 +1944,7 @@ it("shows active and completed generated sandbox rounds with recorded receipts a
   expect(runs.queryByRole("table")).not.toBeInTheDocument();
 });
 
-it("lets a read-only viewer request the exact saved report and refuses an unverified download", async () => {
+it("lets a read-only viewer retry an unavailable report but refuses an unverified download", async () => {
   const scope = { workspaceId: "viewer-workspace", projectId: "viewer-project" };
   const digest = "a".repeat(64);
   const plan: ResearchPlan = {
@@ -1933,7 +1956,10 @@ it("lets a read-only viewer request the exact saved report and refuses an unveri
     plan_id: plan.id, plan_sha256: digest, mode: "objective_review", control_state: "running", control_revision: 0,
     investigation: { ...lane, evidence: { review_kind: "live_objective_study", research_status: "completed" } }, experiment: lane,
   } satisfies ResearchRun);
-  client.downloadObjectiveReport.mockResolvedValueOnce({
+  client.downloadObjectiveReport.mockRejectedValueOnce(new ApiError({
+    type: "about:blank", status: 404, title: "Report unavailable",
+    detail: "This saved report is not available yet.", code: "NOT_FOUND", request_id: "report-404",
+  })).mockResolvedValueOnce({
     blob: new Blob(["synthetic report"]), sha256: null, filename: "research-viewer-report.json",
   });
   const approvalCount = client.approveResearchPlan.mock.calls.length;
@@ -1942,8 +1968,40 @@ it("lets a read-only viewer request the exact saved report and refuses an unveri
   render(<QueryClientProvider client={new QueryClient()}><ResearchWorkspace scope={scope} plan={plan} canApprove={false} canControl={false} /></QueryClientProvider>);
   expect(screen.queryByRole("button", { name: /Approve|Start experimentation|Cancel run/i })).not.toBeInTheDocument();
   fireEvent.click(await screen.findByRole("button", { name: /^Research report$/ }));
+  expect(await screen.findByText("This saved report is not available yet.")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: /^Research report$/ }));
   expect(await screen.findByText(/could not be verified against the server's SHA-256/)).toBeVisible();
   expect(client.downloadObjectiveReport).toHaveBeenLastCalledWith(scope, plan.id);
   expect(client.approveResearchPlan.mock.calls).toHaveLength(approvalCount);
   expect(client.startResearchExecution.mock.calls).toHaveLength(executionCount);
+});
+
+it.each([503, 403])("handles an armed plan review read returning %i without resubmitting approval", async status => {
+  const scope = { workspaceId: "w", projectId: "p" };
+  const plan: ResearchPlan = { id: "armed-status-" + status, revision: 1, domain: "greenfield_engineering",
+    objective: "Compare approaches", snapshot_id: null, scope: [], findings: [], hypothesis: null,
+    next_action: "Review", state: "plan_ready", plan_sha256: "a".repeat(64), python_evaluation_draft: true };
+  const key = ["python-plan-review", scope.workspaceId, scope.projectId, plan.id];
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const armed = { status: "pending", automatic_start: "authorized" };
+  cache.setQueryData(key, armed);
+  client.getResearchRun.mockResolvedValueOnce(null);
+  client.getPythonPlanReview.mockRejectedValueOnce(scopedReadFailure(status));
+  const writes = [client.requestPythonPlanReview, client.approveResearchPlan, client.startResearchExecution];
+  const counts = writes.map(fn => fn.mock.calls.length);
+  window.history.replaceState(null, "", "/w/w/p/p/research/" + plan.id);
+  render(<QueryClientProvider client={cache}><ResearchWorkspace scope={scope} plan={plan}
+    canApprove canAuthorizeBudget automaticPythonModelAvailable={false} /></QueryClientProvider>);
+  if (status === 503) {
+    const retry = await screen.findByRole("button", { name: "Retry review status" });
+    expect(screen.getByText(/Automatic start is authorized for this exact revision/)).toBeVisible();
+    expect(screen.getByText("Last recorded status")).toBeVisible();
+    client.getPythonPlanReview.mockResolvedValueOnce({ ...armed, automatic_start: "expired" });
+    fireEvent.click(retry);
+    expect(await screen.findByText(/Automatic start authorization expired/)).toBeVisible();
+  } else {
+    expect(await screen.findByRole("region", { name: "Research run unavailable" })).toBeVisible();
+    expect(screen.queryByText(/Automatic start is authorized for this exact revision/)).not.toBeInTheDocument();
+  }
+  expect(writes.map(fn => fn.mock.calls.length)).toEqual(counts);
 });

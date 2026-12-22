@@ -65,6 +65,24 @@ class IsolatedTwoRoundEvidenceTests(TestCase):
         with self.assertRaisesRegex(ValueError, "candidate lineage"):
             self.verify(self.second, parent="f" * 64)
 
+    def test_both_rounds_require_an_actual_case_version(self):
+        for version in ("", "   ", " null "):
+            def unversioned(record):
+                return replace(record, claim=record.claim | {"case_object": record.claim["case_object"] | {"version_id": version}})
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "immutable development case object"):
+                verify_two_rounds(self.fixture.scope, self.plan, unversioned(self.first), unversioned(self.second),
+                                  parent_version="b" * 64)
+
+    def test_numeric_equality_cannot_hide_malformed_case_count(self):
+        with self.assertRaisesRegex(ValueError, "score does not match"):
+            self.verify(replace(self.second, claim=self.second.claim | {"case_count": 2.0}))
+
+    def test_successor_cannot_change_frozen_baseline_score(self):
+        # Each round is internally consistent, but the reference score changed.
+        result = replace(self.second.result, baseline_score=2.0, candidate_minus_baseline=-2.0, improvement=2.0)
+        with self.assertRaisesRegex(ValueError, "frozen comparison"):
+            self.verify(replace(self.second, result=result))
+
     def test_successor_cannot_reuse_parent_score_or_attempt(self):
         with self.assertRaisesRegex(ValueError, "score does not match"):
             self.verify(replace(self.second, result=self.first.result))

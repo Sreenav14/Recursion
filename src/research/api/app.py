@@ -90,7 +90,7 @@ from .contracts import (
     ProjectView, ProtocolCreate, ProtocolView, RoleAssignment, SourceVersionView, SplitSummary,
     UserView, WorkerCapabilitiesView, WorkspaceCreate, WorkspaceLifecycle, WorkspaceView,
 )
-from .object_storage import MemoryObjectStorage, ObjectRef, ObjectStorageError, sha256_hex
+from .object_storage import MemoryObjectStorage, ObjectReadDenied, ObjectRef, ObjectStorageError, baseline_source_metadata_eligible, sha256_hex
 from .durable_reports import PostgresReportCatalog
 from .runtime_mode import ApiMode
 from .store import CorpusRecord, MembershipRecord, ProjectRecord, Store, report_bytes
@@ -849,14 +849,12 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
             if not callable(getattr(app.state, "consume_local_objective_preview", None)):
                 return False
             try:
-                catalog.objective_preview_actor(scope, who, require_owner=True)
+                catalog.objective_preview_actor(scope, who, require_owner=True, lock_project=False)
             except Problem:
                 return False
         return True
 
-    @app.post(P + "/research/objective-interpretation", response_model=ObjectivePreviewReceipt)
-    def preview_objective_interpretation(request: Request, submission: ObjectivePreviewSubmission,
-                                         proj=Depends(content_project), who: Principal = Depends(principal)):
+    def _preview_objective_interpretation(request, submission, proj, who, *, replay_only=False):
         from ..intelligence.gateway_errors import GatewayError, PolicyDeniedError
 
         key = creation_key(request)
@@ -868,6 +866,9 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         if route is None:
             raise Problem(409, "OBJECTIVE_PREVIEW_REQUIRES_VERIFIED_FREE", "Preview unavailable",
                           "No verified no-cost planner is available for interpretation. No model call was made.")
+        if replay_only and route.charge_class != "metered":
+            raise Problem(409, "OBJECTIVE_PREVIEW_REPLAY_UNAVAILABLE", "Preview unavailable",
+                          "Replay only applies to an owner-approved metered preview. No model call was made.")
         body = ObjectiveInterpretationInput.model_validate(
             submission.model_dump(exclude={"accept_metered_usage", "approved_max_output_tokens"}))
         admit = None
@@ -877,7 +878,27 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
             if not callable(consume):
                 raise Problem(409, "OBJECTIVE_PREVIEW_GRANT_UNAVAILABLE", "Preview unavailable",
                               "Metered interpretation is unavailable in this deployment.")
-            actor = catalog.objective_preview_actor(scope, who, require_owner=True)
+            def checked_owner(*, lock_project):
+                try:
+                    return catalog.objective_preview_actor(scope, who, require_owner=True, lock_project=lock_project)
+                except Exception as exc:
+                    if not (getattr(exc, "sqlstate", None) == "55P03" or
+                            isinstance(exc, Problem) and exc.code == "PROJECT_TEMPORARILY_BUSY"):
+                        raise
+                    if isinstance(exc, Problem):
+                        phase = "project_row"
+                    else:
+                        notes = getattr(exc, "__notes__", ())
+                        phase = next((p for p in ("workspace_lifecycle", "membership")
+                                      if "recursion.lock." + p in notes), "unclassified")
+                    logging.getLogger("uvicorn.error").warning(
+                        "Objective preview lock timeout request_id=%s stage=%s phase=%s",
+                        request.state.request_id, "admission" if lock_project else "initial", phase)
+                    raise Problem(503, "OBJECTIVE_PREVIEW_PROJECT_BUSY", "Project temporarily busy",
+                                  "Project authorization is temporarily busy. No model call was made by this request.") from None
+
+            # Build the request using an authorized read; repeat the locked owner check at dispatch.
+            actor = checked_owner(lock_project=False)
             if not submission.accept_metered_usage:
                 raise Problem(409, "OBJECTIVE_PREVIEW_CONSENT_REQUIRED", "Approval required",
                               "Approve one metered interpretation to send this objective to the planner.")
@@ -888,7 +909,7 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
             def admit(selected, card, now, _tokens, _quote):
                 if (card is not None or selected.route_id != route.route_id or selected.model != route.model
                         or selected.charge_class != "metered"
-                        or catalog.objective_preview_actor(scope, who, require_owner=True) != actor):
+                        or checked_owner(lock_project=True) != actor):
                     raise PolicyDeniedError("The local interpretation approval does not cover this dispatch.")
                 try:
                     consume(scope=scope, owner=actor, key=key, now=now,
@@ -915,7 +936,7 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         try:
             result = interpret_objective(objective_model_runtime, route, body, scope=scope,
                                          operation_key=operation_key, admit_operation=admit, project_context=context,
-                                         approved_max_output_tokens=submission.approved_max_output_tokens)
+                                         approved_max_output_tokens=submission.approved_max_output_tokens, replay_only=replay_only)
             return ObjectivePreviewReceipt(**result.model_dump(), receipt=preview_receipt(scope, who, body, result))
         except GatewayError as error:
             from .preview_errors import preview_problem
@@ -927,6 +948,16 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                               str(error) + " No automatic retry was made.") from None
             raise Problem(502, "OBJECTIVE_PREVIEW_INVALID", "Invalid planner result",
                           "The planner response did not keep constraints and clarification information separate.") from None
+
+    @app.post(P + "/research/objective-interpretation", response_model=ObjectivePreviewReceipt)
+    def preview_objective_interpretation(request: Request, submission: ObjectivePreviewSubmission,
+                                         proj=Depends(content_project), who: Principal = Depends(principal)):
+        return _preview_objective_interpretation(request, submission, proj, who)
+
+    @app.post(P + "/research/objective-interpretation/replay", response_model=ObjectivePreviewReceipt)
+    def replay_objective_interpretation(request: Request, submission: ObjectivePreviewSubmission,
+                                         proj=Depends(content_project), who: Principal = Depends(principal)):
+        return _preview_objective_interpretation(request, submission, proj, who, replay_only=True)
 
     @app.post(P + "/research/objective-interpretation/local-test")
     def run_approved_local_interpretations(proj=Depends(content_project), who: Principal = Depends(principal)):
@@ -1054,7 +1085,12 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
         packages = getattr(report_catalog, "python_evaluation_packages", None)
         if packages is None:
             return review
-        discovery = packages.discover(scope, who, plan_id)
+        from psycopg.errors import LockNotAvailable
+        try:
+            discovery = packages.discover(scope, who, plan_id)
+        except LockNotAvailable:
+            raise Problem(503, "PROJECT_TEMPORARILY_BUSY", "Project temporarily busy",
+                          "Another operation is updating this project. Try again shortly.") from None
         from ..persistence.python_plan_review import SetupCheck
         checks = discovery.setup_checks() if hasattr(type(discovery), "setup_checks") else []
         candidate = None
@@ -2972,16 +3008,30 @@ def create_app(verifier: TokenVerifier, store: Store | None = None,
                                        prepare=lambda: store.write_blob("ar-artifacts", proj.workspace_id, proj.id, content))
 
     @app.get(P + "/artifacts/{artifact_id}/download")
-    def download_artifact(artifact_id: UUID, proj=Depends(content_project), who: Principal = Depends(principal)):
+    def download_artifact(artifact_id: UUID, request: Request, proj=Depends(content_project), who: Principal = Depends(principal)):
+        def read_download(ref):
+            try:
+                return store.objects.read(ref)
+            except ObjectReadDenied as error:
+                raise Problem(403, "OBJECT_READ_NOT_AUTHORIZED", "Forbidden", str(error)) from error
+
         if isinstance(proj, ProjectView):
             rows = report_catalog.content.artifacts(content_scope(proj), who, artifact=artifact_id, limit=1)
             if not rows:
                 raise _not_found("Artifact")
             view, ref = rows[0]
-            return attachment(store.objects.read(ref), view.name, view.media_type, ref.sha256)
+            scope = content_scope(proj)
+            resolve = getattr(request.app.state, "reference_download_reader", None)
+            staged_key = f"{scope.workspace_id}/{scope.project_id}/reference-workspaces/{ref.sha256}"
+            if (resolve is not None and ref.bucket == "ar-artifacts" and ref.key == staged_key
+                    and baseline_source_metadata_eligible(scope.workspace_id, scope.project_id, ref, view.media_type)):
+                reader = resolve(scope)
+                if reader is not None:
+                    return attachment(reader.read(ref), view.name, view.media_type, ref.sha256)
+            return attachment(read_download(ref), view.name, view.media_type, ref.sha256)
         record = store.artifacts.get(artifact_id)
         if record is None or (record.workspace_id, record.project_id) != (proj.workspace_id, proj.id):
             raise _not_found("Artifact")
-        return attachment(store.objects.read(record.blob), record.name, record.media_type, record.blob.sha256)
+        return attachment(read_download(record.blob), record.name, record.media_type, record.blob.sha256)
 
     return app

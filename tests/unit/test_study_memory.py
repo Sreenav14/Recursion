@@ -65,6 +65,77 @@ class StudyMemoryTests(TestCase):
         self.assertEqual(memory, conduct_objective_study(**self.params)["shared_memory"])
         self.assertNotEqual(memory, conduct_objective_study(**(self.params | {"plan_id": uuid4()}))["shared_memory"])
 
+    def test_unseen_studies_retain_distinct_handoffs_under_utf8_context_cap(self):
+        from research.agents.resource_allocation import pack_agent_context
+
+        saver = InMemorySaver()
+        cases = (
+            ("math", "Compare two proof strategies for a finite lattice identity.",
+             "Do not write code; preserve the symbol λ.", ("Order theorist", "Proof critic"),
+             "The lattice argument is complete.", "The lattice argument is not complete."),
+            ("operations", "Compare two nondestructive ways to inventory a paper archive.",
+             "Do not move records; preserve the identifier 棚.", ("Archive analyst", "Records conservator"),
+             "The archive sampling plan is sufficient.", "The archive sampling plan is not sufficient."),
+        )
+        foreign_roles = {case[0]: set(cases[1 - index][3]) for index, case in enumerate(cases)}
+
+        for key, objective, constraint, roles, positive, negative in cases:
+            with self.subTest(study=key):
+                requests = []
+                source = {"id": "source", "version_id": str(uuid4()), "excerpt": f"Recorded {key} example."}
+
+                def call(route, operation, request):
+                    payload = json.loads(request.structured_input)
+                    if route == "planner":
+                        return ObjectiveProposal.model_validate({
+                            "title": key, "interpretation": objective, "questions": [objective],
+                            "success_criteria": [constraint],
+                            "specialists": [{"profile": "research", "role": role, "question": objective}
+                                            for role in roles],
+                        })
+                    requests.append(payload)
+                    role = payload["specialist"]["role"]
+                    return SpecialistResult.model_validate({
+                        "approaches": [{"title": role, "hypothesis": negative if role == roles[1] else positive,
+                                        "claims": [{"evidence_id": "source", "quote": source["excerpt"],
+                                                    "claim": "A recorded example."}],
+                                        "proposed_test": "Compare both arguments."}],
+                        "open_questions": ["What is missing?"],
+                    })
+
+                params = self.params | {"plan_id": uuid4(), "call": call,
+                    "plan": {"objective": objective, "constraints": [constraint]},
+                    "gather": lambda *_: [source]}
+                result = checkpointed_objective_study(saver, key, **params, validate_project_evidence=lambda _: True)
+                self.assertEqual(len(requests), 3)
+                initial = {row["specialist"]["role"] for row in requests[:-1]}
+                self.assertEqual(initial, set(roles))
+                self.assertTrue(all("shared_memory" not in row for row in requests[:-1]))
+                prompt = requests[-1]
+                memory = prompt["shared_memory"]
+                self.assertEqual({entry["role"] for entry in memory}, set(roles))
+                self.assertTrue({entry["role"] for entry in memory}.isdisjoint(foreign_roles[key]))
+                self.assertEqual({pin["version_id"] for entry in memory for pin in entry["matched_sources"]},
+                                 {source["version_id"]})
+                self.assertEqual(prompt["objective"], objective)
+                self.assertEqual(prompt["constraints"], [constraint])
+
+                cap_payload = {"objective": prompt["objective"], "constraints": prompt["constraints"],
+                               "shared_memory": memory[:1]}
+                cap = len(json.dumps(cap_payload, ensure_ascii=False).encode("utf-8"))
+                long_payload = cap_payload | {"shared_memory": memory + [{"excerpt": "界" * 7000}]}
+                self.assertGreater(len(json.dumps(long_payload, ensure_ascii=False).encode("utf-8")), cap)
+                packed = pack_agent_context(long_payload, max_bytes=cap, optional_sequences=("shared_memory",))
+                self.assertEqual(packed, cap_payload)
+                self.assertTrue(packed["shared_memory"][0]["disputed"])
+                self.assertEqual(len(long_payload["shared_memory"]), len(memory) + 1)
+                with self.assertRaises(ValueError):
+                    pack_agent_context(long_payload, max_bytes=16, optional_sequences=("shared_memory",))
+
+                replay = checkpointed_objective_study(saver, key, **params, validate_project_evidence=lambda _: True)
+                self.assertEqual(replay["shared_memory"], result["shared_memory"])
+                self.assertEqual(len(requests), 3)
+
     def test_directional_conflicts_require_the_same_context(self):
         self.assertTrue(_opposes("Caching increases latency.", "Caching reduces latency."))
         self.assertFalse(_opposes("Caching increases latency.", "Caching reduces cost."))
@@ -305,6 +376,8 @@ class StudyMemoryTests(TestCase):
                 with self.assertRaisesRegex(ValueError, "authority does not match"):
                     checkpointed_objective_study(checkpointer, key, **(options | {
                         "select_eligible_durable_followup": not new_policy}))
+                with self.assertRaisesRegex(ValueError, "authority does not match"):
+                    checkpointed_objective_study(checkpointer, key, **(options | {"rank_distinct_passages": True}))
                 self.assertEqual(len(requests), len(expected))
 
     def test_retirement_between_attempts_prevents_retry(self):

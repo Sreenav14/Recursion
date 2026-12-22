@@ -92,14 +92,50 @@ class SpecialistModelBudgetTests(TestCase):
         self.transport.assert_called_once()
 
     def test_cap_denials_happen_before_provider_dispatch(self):
-        for row in ((2, 100), (1, 701)):
+        for row, gate in (((2, 100), "specialist_calls"), ((1, 701), "specialist_tokens")):
             with self.subTest(row=row):
                 self.returned_rows(row)
-                with self.assertRaisesRegex(ObjectiveModelBudgetExceeded, "specialist call or token"):
+                with self.assertRaisesRegex(ObjectiveModelBudgetExceeded, "specialist call or token") as caught:
                     self.run_metered(self.id + ":concise")
+                self.assertEqual(caught.exception.gate.value, gate)
         self.transport.assert_not_called()
         self.assertFalse(any("INSERT INTO ar.objective_model_calls" in q.args[0]
                              for q in self.cursor.execute.call_args_list))
+
+    def test_malformed_response_settles_safe_metadata_and_exact_replay_does_not_dispatch(self):
+        from research.intelligence.gateway_errors import RejectedModelResponse
+        from research.intelligence.litellm_adapter import LiteLLMResearchModels, LiteLLMRequestError
+        from research.orchestration.objective_research import WorkspaceSpecialistResult
+
+        initial_invoke = self.gateway.invoke.side_effect
+
+        def rejected(*args, **kwargs):
+            initial_invoke(*args, **kwargs)
+            try:
+                LiteLLMResearchModels._parse('{"approaches": ["private-code"\n', WorkspaceSpecialistResult)
+            except LiteLLMRequestError as error:
+                raise RejectedModelResponse(error.reason) from error
+
+        self.gateway.invoke.side_effect = rejected
+        self.returned_rows((0, 0))
+        with self.assertRaises(RejectedModelResponse) as first:
+            self.run_metered(self.id)
+        self.assertEqual(first.exception.reason, "invalid_json")
+        settle = next(q.args[1] for q in self.cursor.execute.call_args_list
+                      if "UPDATE ar.objective_model_calls SET actual_tokens" in q.args[0])
+        self.assertEqual(settle[:4], (146, 35, 80, "provider"))
+        receipt = json.loads(settle[5])
+        self.assertIsNone(receipt["output"])
+        self.assertEqual(receipt["failure_reason"], "invalid_json")
+        self.assertEqual(receipt["json_diagnostic"]["category"], "json_syntax")
+        self.assertNotIn("private-code", settle[5])
+
+        self.returned_rows(saved=("a" * 64, receipt))
+        with self.assertRaises(RejectedModelResponse) as replay:
+            self.run_metered(self.id)
+        self.assertEqual(replay.exception.reason, "invalid_json")
+        self.gateway.invoke.assert_called_once()
+        self.transport.assert_called_once()
 
     def test_replay_pins_assignment_budget_and_request(self):
         output = {"summary": "saved"}

@@ -1,6 +1,6 @@
 """Adapt a versioned object comparison to the existing fenced guest lifecycle."""
 
-from datetime import datetime, timezone
+from datetime import datetime
 import logging
 from types import SimpleNamespace
 from uuid import UUID
@@ -72,8 +72,8 @@ async def work_object_execution(transport, provider, store, *, owner, claim, hos
                 if lanes[lane].input_sha256!=claim["input_sha256"]:
                     raise ValueError("Runner and durable input bundle hashes differ")
             except Exception:
-                # Both fields are fixed literals, never guest output or exception text.
-                logger.warning("Object comparison lane failed: lane=%s phase=%s", lane, phase)
+                # Correlate with the fenced claim; never log guest output or exception text.
+                logger.warning("Object comparison lane failed: job=%s fence=%d lane=%s phase=%s", job_id, fence, lane, phase)
                 raise
         return SimpleNamespace(**lanes)
 

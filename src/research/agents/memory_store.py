@@ -66,7 +66,7 @@ class InMemoryResearchTasks:
     def complete_task(self, task: TaskSpec, finding: SpecialistFinding) -> None:
         with self._lock:
             state = self._states.get(self._task_key(task))
-            if state is None or state[0] != "running":
+            if state is None or state[0] != "running" or self._registered(task) != task:
                 raise TaskUnavailable("specialist task no longer has a running claim")
             state[0] = "succeeded"
             state[1] = finding
@@ -79,7 +79,7 @@ class InMemoryResearchTasks:
         """
         with self._lock:
             state = self._states.get(self._task_key(task))
-            if state is None or state[0] != "running":
+            if state is None or state[0] != "running" or self._registered(task) != task:
                 raise TaskUnavailable("only an interrupted running task can be reconciled")
             state[0] = "pending" if retry else "failed"
 

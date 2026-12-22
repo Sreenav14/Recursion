@@ -472,6 +472,7 @@ class ResearchPlan(StudyAttachments):
 
 
 class ResearchRevision(Contract):
+    source_version_ids: list[Annotated[UUID, Field(strict=False)]] | None = Field(default=None, max_length=12)
     clear_python_evaluation: bool = False
     dataset_version_id: Annotated[UUID, Field(strict=False)] | None = None
     objective: Objective

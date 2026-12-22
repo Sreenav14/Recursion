@@ -87,6 +87,29 @@ it("sends a metered approval with the exact cap shown in the preview dialog", as
   expect(JSON.parse(calls[0]?.body ?? "{}")).toMatchObject({ accept_metered_usage: true, approved_max_output_tokens: 3500 });
 });
 
+it("checks a paid preview only on the non-dispatching replay endpoint with original authorization bytes", async () => {
+  const calls = stubFetch({});
+  const client = new ApiClient("dev-token");
+  const input = { objective: "Forecast demand.", constraints: [], requested_method: "auto" as const, draft_code: false, require_experiment: false };
+  await client.interpretObjective(scope, input, "original", true, 3500);
+  await client.interpretObjective(scope, input, "original", true, 3500, true);
+  expect(calls[1]?.url).toBe("/api/v1/workspaces/w1/projects/p1/research/objective-interpretation/replay");
+  expect(calls[1]?.body).toBe(calls[0]?.body);
+  expect(calls[1]?.headers.get("Idempotency-Key")).toBe("original");
+});
+
+it("binds prepared evaluation inputs with a revision PATCH, not interpretation or approval", async () => {
+  const calls = stubFetch({});
+  const client = new ApiClient("dev-token");
+  await client.reviseResearchPlan(scope, { id: "plan", plan_sha256: "current-sha" } as Parameters<ApiClient["reviseResearchPlan"]>[1],
+    "Same objective", "attach-key", "same-snapshot", false,
+    { dataset_version_id: "dataset-version", reference_baseline_artifact_id: "baseline-version" });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]?.url).toBe("/api/v1/workspaces/w1/projects/p1/research/intakes/plan");
+  expect(JSON.parse(calls[0]?.body ?? "{}")).toEqual({ objective: "Same objective", plan_sha256: "current-sha",
+    snapshot_id: "same-snapshot", dataset_version_id: "dataset-version", reference_baseline_artifact_id: "baseline-version" });
+});
+
 it("uses the scoped recoverable workspace lifecycle endpoint", async () => {
   const calls = stubFetch(null);
   const client = new ApiClient("dev-token");

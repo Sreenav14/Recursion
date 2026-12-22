@@ -141,6 +141,19 @@ class TaskStoreParity(unittest.TestCase):
         with self.assertRaises(TaskUnavailable):
             self.store.claim_task(altered)
 
+    def test_altered_running_spec_cannot_complete_or_reconcile(self):
+        self.store.register_tasks(self.scope, self.run_id, self.tasks)
+        task = self.tasks[0]
+        self.assertIsNone(self.store.claim_task(task))
+        altered = task.model_copy(update={"model_id": "other-model"})
+        finding = SpecialistFinding(summary="Only the registered task can settle")
+        with self.assertRaises(TaskUnavailable):
+            self.store.reconcile_task(altered, retry=True)
+        with self.assertRaises(TaskUnavailable):
+            self.store.complete_task(altered, finding)
+        self.store.complete_task(task, finding)
+        self.assertEqual(self.store.claim_task(task), finding)
+
     def test_complete_requires_a_running_claim(self):
         self.store.register_tasks(self.scope, self.run_id, self.tasks)
         with self.assertRaises(TaskUnavailable):

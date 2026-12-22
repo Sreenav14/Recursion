@@ -199,14 +199,20 @@ class PostgresResearchIntake:
         self._source_store = source_store
 
     @contextmanager
-    def _project(self, scope, who, *, write=False):
+    def _project(self, scope, who, *, write=False, lock_project=True):
         with self._authorize(scope.workspace_id, who, write=write) as authorized:
             if authorized is None:
                 raise Problem(404, "RESOURCE_NOT_FOUND", "Not Found", "Project not found.")
             cursor, actor = authorized
-            lock = " FOR UPDATE" if write else ""
-            cursor.execute("SELECT status FROM ar.projects WHERE (workspace_id, id) = (%s, %s)" + lock,
-                           (scope.workspace_id, scope.project_id))
+            lock = " FOR UPDATE" if write and lock_project else ""
+            try:
+                cursor.execute("SELECT status FROM ar.projects WHERE (workspace_id, id) = (%s, %s)" + lock,
+                               (scope.workspace_id, scope.project_id))
+            except Exception as exc:
+                if not lock or getattr(exc, "sqlstate", None) != "55P03":
+                    raise
+                raise Problem(503, "PROJECT_TEMPORARILY_BUSY", "Project temporarily busy",
+                              "Another operation is updating this project. Try again shortly.") from None
             row = cursor.fetchone()
             if row is None or row[0] not in ("active", "archived"):
                 raise Problem(404, "RESOURCE_NOT_FOUND", "Not Found", "Project not found.")
@@ -272,8 +278,10 @@ class PostgresResearchIntake:
     def create(self, scope, who, body, key, *, require_python_plan_review=False):
         return self._save_plan(scope, who, body, key, require_python_plan_review=require_python_plan_review)
 
-    def objective_preview_actor(self, scope, who, *, require_owner=False):
-        with self._project(scope, who, write=True) as (cursor, actor):
+    def objective_preview_actor(self, scope, who, *, require_owner=False, lock_project=True):
+        # The capability probe is advisory; require an active project and write authorization
+        # without taking the dispatch path's project row lock.
+        with self._project(scope, who, write=True, lock_project=lock_project) as (cursor, actor):
             if require_owner:
                 cursor.execute("SELECT role FROM ar.memberships WHERE (workspace_id, user_id) = (%s, %s)",
                                (scope.workspace_id, actor))
@@ -503,6 +511,15 @@ class PostgresResearchIntake:
         previous = self.read(scope, who, plan_id)
         if previous.plan_sha256 != revision.plan_sha256:
             raise Problem(409, "PLAN_CHANGED", "Conflict", "Review the current plan before revising it.")
+        prior_documents = getattr(previous, "source_version_ids", [])
+        documents = revision.source_version_ids
+        changing_documents = documents is not None and documents != prior_documents
+        if documents is not None and (not previous.objective_review_pending
+                or len(set(documents)) != len(documents) or not set(documents).issubset(prior_documents)
+                or revision.budget_authorization is not None or verify_objective_review is not None
+                or revision.clear_python_evaluation or revision.adopt_specialist_scope):
+            raise Problem(422, "RESEARCH_DOCUMENT_REVISION_INVALID", "Cannot change draft documents",
+                          "Only remove documents already attached to this pending objective, without a new approval or interpretation.")
         clear_python = revision.clear_python_evaluation
         if clear_python and (not previous.objective_review_pending or not previous.python_evaluation_draft
                 or previous.inferred_python_draft or verify_objective_review is not None or dataset_setup
@@ -535,7 +552,7 @@ class PostgresResearchIntake:
                           "Use the same objective and snapshot when adopting discovered tests.")
         refresh_setup = False
         refresh_resources = False
-        if (same_inputs and not clear_python and verify_objective_review is None and not revision.adopt_specialist_scope and work_limits == previous.work_limits
+        if (same_inputs and not changing_documents and not clear_python and verify_objective_review is None and not revision.adopt_specialist_scope and work_limits == previous.work_limits
             and references == previous.external_references and constraints == previous.constraints
             and generate_workspace == previous.generate_workspace
             and require_completeness == previous.require_objective_completeness and reference_id == prior_reference_id
@@ -557,7 +574,7 @@ class PostgresResearchIntake:
             domain = "auto"
         same_objective_inputs = (previous.objective == revision.objective and previous.snapshot_id == snapshot_id
                                  and references == previous.external_references and constraints == previous.constraints
-                                 and previous.generate_workspace == generate_workspace)
+                                 and previous.generate_workspace == generate_workspace and not changing_documents)
         # Inferred execution is a property of the reviewed objective, not a
         # permanent user preference. Do not carry it or its inputs into a new
         # objective or changed guidance. Resource-only revisions keep the lane.
@@ -583,7 +600,7 @@ class PostgresResearchIntake:
                               reference_baseline_artifact_id=reference_id, python_execution_resources=resources,
                               dataset_version_id=dataset_id,
                               snapshot_id=snapshot_id, work_limits=work_limits,
-                              source_version_ids=getattr(previous, "source_version_ids", []),
+                              source_version_ids=prior_documents if documents is None else documents,
                               repo_context_id=getattr(previous, "repo_context_id", None),
                               external_references=references,
                               constraints=constraints,
@@ -595,14 +612,14 @@ class PostgresResearchIntake:
                               generate_workspace=generate_workspace,
                               require_objective_completeness=require_completeness,
                               attachments_note=previous.attachments_note,
-                              budget_authorization=None if clear_python else revision.budget_authorization or previous.budget_authorization)
+                              budget_authorization=None if clear_python or changing_documents else revision.budget_authorization or previous.budget_authorization)
         if verify_objective_review is not None:
             verify_objective_review(body)
         return self._save_plan(scope, who, body, key, previous=previous,
                                objective_changed=not same_objective_inputs, dataset_setup=dataset_setup, refresh_setup=refresh_setup, refresh_resources=refresh_resources,
                                adopt_scope=revision.adopt_specialist_scope,
                                require_python_plan_review=previous.python_plan_review_required and not clear_execution,
-                               clear_python_evaluation=clear_python)
+                               clear_python_evaluation=clear_python, removing_draft_documents=changing_documents)
 
     @staticmethod
     def _check_revision(cursor, scope, previous):
@@ -660,7 +677,7 @@ class PostgresResearchIntake:
 
     def _save_plan(self, scope, who, body, key, *, previous=None, adopt_scope=False,
                    require_python_plan_review=False, objective_changed=False, dataset_setup=False, refresh_setup=False,
-                   refresh_resources=False, clear_python_evaluation=False):
+                   refresh_resources=False, clear_python_evaluation=False, removing_draft_documents=False):
         review_pending = (body.objective_understanding is None and body.fixture is None and
                           (previous is None or previous.objective_review_pending or objective_changed))
         requested_limits = body.work_limits
@@ -991,6 +1008,9 @@ class PostgresResearchIntake:
                 if (saved := self._replay_plan(cursor, identity, request_sha, legacy_request_sha)) is not None:
                     return saved
                 self._check_revision(cursor, scope, previous)
+                if removing_draft_documents and not self._unstarted_plan(cursor, scope, previous.id):
+                    raise Problem(409, "RESEARCH_PLAN_ALREADY_STARTED", "Conflict",
+                                  "Documents cannot be removed after research has started.")
                 if (refresh_setup or clear_python_evaluation) and not self._unstarted_plan(cursor, scope, previous.id):
                     raise Problem(409, "RESEARCH_PLAN_ALREADY_STARTED", "Conflict",
                                   ("Python evaluation cannot be cleared after research has started." if clear_python_evaluation

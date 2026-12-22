@@ -333,3 +333,18 @@ it("distinguishes linked development data from evaluator-only cases", () => {
   expect(screen.getByText(/Development dataset Field records .* version immutable-v2/)).toBeVisible();
   expect(screen.queryByText(/reserved for the evaluator|only to the evaluator/)).toBeNull();
 });
+
+it.each([
+  ["budget_denied", "aggregate_calls", "Model response recovery was blocked before dispatch. The run had no approved model calls remaining."],
+  ["budget_denied", "specialist_tokens", "Model response recovery was blocked before dispatch. The specialist’s approved token budget was insufficient."],
+  ["budget_denied", "spend", "Model response recovery was blocked before dispatch. The approved spending budget was insufficient."],
+  ["budget_denied", "route_context", "Model response recovery was blocked before dispatch. The request exceeded the model route’s context allowance."],
+  ["budget_denied", "unknown_gate", "Model response recovery was blocked before dispatch. The approved model budget did not permit recovery."],
+  ["attempted", undefined, "Recovery was attempted for an interrupted assignment; model dispatch is not confirmed."],
+  ["succeeded", undefined, "A shorter model response recovered an interrupted assignment."],
+])("displays recorded recovery status %s (%s) without overclaiming dispatch", (status, budget_gate, message) => {
+  render(<ObjectiveOverview run={run} study={{ response_retries: [{ operation_id: "retry", status, budget_gate }] }} />);
+  expect(screen.getByText(message)).toBeVisible();
+  expect(screen.queryByText(/a shorter response was requested/i)).toBeNull();
+  expect(screen.queryByText("unknown_gate")).toBeNull();
+});

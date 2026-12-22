@@ -105,10 +105,12 @@ class ObjectModelFeedbackTests(TestCase):
         queue._claim.return_value = job
         cursor.fetchone.side_effect = [(True,), (self.context,), ({"request_sha256": digest},), (self.context,)]
 
+        queue.finish.return_value = True
         pending = {"version_sha256": self.context["prior_version"], "operation": "python_syntax", "status": "queued"}
         module = "research.persistence.object_model_feedback"
         with (patch(module + ".PostgresJobs", return_value=queue),
               patch(module + ".WorkspaceGuestChecks.read", side_effect=[[], [pending]]) as checks,
+              self.assertLogs(module, "WARNING") as logs,
               patch(module + ".ObjectiveModelCalls") as calls):
             self.assertTrue(work_object_model_feedback(Mock(), self.scope, "test-owner", checkpoint, objective_runtime=runtime))
 
@@ -120,6 +122,9 @@ class ObjectModelFeedbackTests(TestCase):
         runtime.gateway.operation_digest.assert_called_once()
         queue.finish.assert_called_once_with(job.id, "test-owner", 7, "cancelled",
                                              error_code="object_revision_late_diagnostics")
+        self.assertRegex(logs.records[0].getMessage(),
+                         r"^Object model feedback cancelled before dispatch: reason=object_revision_late_diagnostics job_ref=[a-f0-9]{24} fence=7$")
+        self.assertEqual(len(logs.records), 1)
         calls.assert_not_called()
         checkpoint.assert_not_called()
         queue.maintain_lease.assert_not_called()
@@ -139,11 +144,13 @@ class ObjectModelFeedbackTests(TestCase):
         queue._transaction.side_effect = lambda: nullcontext(cursor)
         queue._claim.return_value = job
         cursor.fetchone.side_effect = [(True,), (self.context,), ({"request_sha256": original_digest},), (self.context,)]
+        queue.finish.return_value = False
         settled = {"version_sha256": self.context["prior_version"], "operation": "python_syntax",
                    "status": "succeeded", "receipt": {"status": "passed"}}
         module = "research.persistence.object_model_feedback"
         with (patch(module + ".PostgresJobs", return_value=queue),
               patch(module + ".WorkspaceGuestChecks.read", side_effect=[[], [settled]]),
+              self.assertNoLogs(module, "WARNING"),
               patch(module + ".ObjectiveModelCalls") as calls):
             self.assertTrue(work_object_model_feedback(Mock(), self.scope, "test-owner", checkpoint,
                                                        objective_runtime=runtime))

@@ -2,7 +2,7 @@
 
 from threading import Event
 from unittest import TestCase
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 from uuid import uuid4
 
 from research.kernel import Scope
@@ -44,6 +44,56 @@ class ResearchNotificationRecoveryTests(TestCase):
         self.assertEqual(broker.call_args_list[0], broker.call_args_list[1])
         self.assertEqual(self.cursor.execute.call_args.args[1],
                          ("published", 4.0, "published", *self.ids, self.event, "second", 8))
+
+    def test_publication_receipt_requires_fenced_postcommit_and_broker_ack(self):
+        for affected, outage, committed in ((1, False, True), (0, False, False), (1, True, False)):
+            with self.subTest(affected=affected, outage=outage), patch("builtins.print") as emit:
+                self.cursor.fetchone.side_effect = [(self.event, self.plan, 3, 11, 1)]
+                self.cursor.rowcount = affected
+                publish_research_initiation(self.connect, self.scope, "worker", Mock(
+                    side_effect=TimeoutError() if outage else None))
+                if committed:
+                    emit.assert_called_once_with(
+                        f"Kafka research publication settled: event={self.event} plan={self.plan} revision=3",
+                        flush=True)
+                else:
+                    emit.assert_not_called()
+
+    def test_publication_receipt_is_withheld_when_settlement_commit_fails(self):
+        self.cursor.fetchone.side_effect = [(self.event, self.plan, 3, 11, 1)]
+        self.cursor.rowcount = 1
+        connection = self.connect.return_value.__enter__.return_value
+        # Commit the lease, then fail as the fenced settlement transaction exits.
+        connection.transaction.return_value.__exit__.side_effect = [
+            False, ConnectionError("settlement commit failed"),
+        ]
+        broker = Mock()
+        with patch("builtins.print") as emit:
+            with self.assertRaisesRegex(ConnectionError, "settlement commit failed"):
+                publish_research_initiation(self.connect, self.scope, "worker", broker)
+            emit.assert_not_called()
+        broker.assert_called_once()
+        self.assertEqual(self.cursor.execute.call_args.args[1],
+                         ("published", 2.0, "published", *self.ids, self.event, "worker", 11))
+
+    def test_worker_claim_receipt_only_after_commit_without_payload(self):
+        job = Mock(id=uuid4(), attempt_count=2, fencing_token=7, payload={})
+        connection = self.connect.return_value.__enter__.return_value
+        for committed, sink_error in ((False, None), (True, None), (True, BrokenPipeError())):
+            with self.subTest(committed=committed, sink_error=sink_error), patch("builtins.print", side_effect=sink_error) as emit, patch(
+                    "research.persistence.jobs.PostgresJobs._claim", return_value=job):
+                self.cursor.fetchone.side_effect = [("active",), None, RuntimeError("after claim")]
+                connection.transaction.return_value.__exit__.side_effect = (
+                    [False, False] if committed else [ConnectionError("claim commit failed")])
+                with self.assertRaisesRegex((RuntimeError, ConnectionError),
+                                            "after claim" if committed else "claim commit failed"):
+                    run_fixture_job(self.connect, self.scope, "worker", "investigation")
+                if committed:
+                    emit.assert_called_once_with(
+                        f"Research worker lease committed: workspace={self.ids[0]} project={self.ids[1]} "
+                        f"job={job.id} attempt=2 fence=7", flush=True)
+                else:
+                    emit.assert_not_called()
 
     def test_lost_database_ack_republishes_identical_event_under_new_fence(self):
         self.cursor.fetchone.side_effect = [(self.event, self.plan, 3, 11, 1),

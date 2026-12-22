@@ -56,8 +56,12 @@ def publish_research_initiation(connect, scope, owner, publish):
             WHERE (workspace_id, project_id, id) = (%s, %s, %s) AND status = 'publishing'
                 AND lease_owner = %s AND fencing_token = %s AND lease_until > clock_timestamp()
         """, (outcome, float(2 ** min(attempts, 6)), outcome, *ids, event, owner, fence))
+        settled = cursor.rowcount == 1
+    if settled and outcome == "published":
+        # Link the durable plan/revision to the consumer receipt by event UUID.
+        # Emit only after the fenced transaction committed, never its payload.
+        print(f"Kafka research publication settled: event={event} plan={plan} revision={revision}", flush=True)
     return True
-
 
 
 def poll_research_notifications_once(connect, scopes, owner, publish, receive, stop):

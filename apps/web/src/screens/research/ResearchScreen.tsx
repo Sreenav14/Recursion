@@ -514,9 +514,9 @@ function PendingObjective({ scope, plan, available, checking, metered, maxOutput
   const inputKey = JSON.stringify(input);
   const current = review?.key === inputKey ? review : undefined;
   const save = useMutation({
-    mutationFn: (clearPython: boolean) => actions.run(
-      `review-objective:${scope.workspaceId}:${scope.projectId}:${plan.id}:${inputKey}:${clearPython ? "clear-python" : current?.receipt ?? ""}`,
-      key => client.reviseResearchPlan(scope, plan, input.objective, key, undefined, false, clearPython ? { clear_python_evaluation: true } : current && {
+    mutationFn: (clearPython: boolean | string[]) => actions.run(
+      `review-objective:${scope.workspaceId}:${scope.projectId}:${plan.id}:${inputKey}:${Array.isArray(clearPython) ? `documents:${clearPython.join(",")}` : clearPython ? "clear-python" : current?.receipt ?? ""}`,
+      key => client.reviseResearchPlan(scope, plan, input.objective, key, undefined, false, Array.isArray(clearPython) ? { source_version_ids: clearPython } : clearPython ? { clear_python_evaluation: true } : current && {
         objective_understanding: current.value, interpretation_receipt: current.receipt,
       }),
     ),
@@ -543,6 +543,11 @@ function PendingObjective({ scope, plan, available, checking, metered, maxOutput
       A newer revision replaced this draft. Its objective and saved inputs stay available here as history.{" "}
       <a className="font-semibold underline underline-offset-4" href={researchPath(scope, plan.superseded_by_id)}>Open revised plan</a>
     </Notice> : !editable ? <Notice tone="info">An editor with access to the active project can interpret this draft.</Notice> : <>
+        {(plan.source_version_ids ?? []).map((id, index, versions) => <Button key={id} type="button" className="w-fit"
+          disabled={!input.objective || objectiveTooLong || save.isPending || interpreting}
+          onClick={() => save.mutate(versions.filter(version => version !== id))}>
+          Remove document {index + 1} and save draft
+        </Button>)}
         <Field label="Research objective" htmlFor="pending-research-objective"
           error={objectiveTooLong ? "Shorten the objective to 1,000 characters to continue. Your full text is still here." : undefined}>
           <Textarea id="pending-research-objective" value={objective} rows={4} disabled={save.isPending || interpreting}

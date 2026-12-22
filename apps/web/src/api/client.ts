@@ -178,8 +178,8 @@ export class ApiClient {
     return (await this.request<RepositoryUpload>(`${projectBase(scope)}/research/repository-uploads/${encodeURIComponent(jobId)}`, { signal })).body;
   }
 
-  async interpretObjective(scope: ProjectScope, input: ObjectiveInterpretationInput, key: string, acceptMeteredUsage = false, approvedMaxOutputTokens?: number): Promise<ObjectiveInterpretation> {
-    return (await this.request<ObjectiveInterpretation>(`${projectBase(scope)}/research/objective-interpretation`, {
+  async interpretObjective(scope: ProjectScope, input: ObjectiveInterpretationInput, key: string, acceptMeteredUsage = false, approvedMaxOutputTokens?: number, replayOnly = false): Promise<ObjectiveInterpretation> {
+    return (await this.request<ObjectiveInterpretation>(`${projectBase(scope)}/research/objective-interpretation${replayOnly ? "/replay" : ""}`, {
       method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key },
       body: JSON.stringify(acceptMeteredUsage ? {
         ...input, accept_metered_usage: true, approved_max_output_tokens: approvedMaxOutputTokens,
@@ -208,8 +208,8 @@ export class ApiClient {
 
   async reviseResearchPlan(scope: ProjectScope, plan: ResearchPlan, objective: string, key: string,
     snapshotId?: string, adoptSpecialistScope = false,
-    guidance?: Pick<ResearchIntakeInput, "dataset_version_id" | "constraints" | "external_references" |
-      "generate_workspace" | "objective_understanding" | "interpretation_receipt"> & { clear_python_evaluation?: true }): Promise<ResearchPlan> {
+    guidance?: Pick<ResearchIntakeInput, "dataset_version_id" | "reference_baseline_artifact_id" | "constraints" | "external_references" |
+      "generate_workspace" | "objective_understanding" | "interpretation_receipt" | "source_version_ids"> & { clear_python_evaluation?: true }): Promise<ResearchPlan> {
     return (await this.request<ResearchPlan>(`${projectBase(scope)}/research/intakes/${encodeURIComponent(plan.id)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json", "Idempotency-Key": key },

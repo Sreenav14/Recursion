@@ -93,6 +93,7 @@ class PythonStorageStartup:
     _review_feature_credentials: dict = field(default_factory=dict, repr=False)
     commissioned_scopes: tuple[str, ...] = ()
     _reference_staging_credentials: dict = field(default_factory=dict, repr=False)
+    _deliver_reference_download_reader: bool = False
 
     def owner_baseline_writer(self, scope):
         """Only the existing owner supervisor receives this setup-only credential."""
@@ -142,6 +143,11 @@ class PythonStorageStartup:
                     project: roles["reference-stage-writer"]
                     for project, roles in self._reference_staging_credentials.items()
                 })
+                if self._deliver_reference_download_reader:
+                    result["RECURSION_REFERENCE_DOWNLOAD_KEYS"] = json.dumps({
+                        project: roles["reference-stage-reader"]
+                        for project, roles in self._reference_staging_credentials.items()
+                    })
             return result
         if lane not in ("runner", "evaluation", "research"):
             raise PermissionError("Only the existing scoped worker lanes receive storage identities")
@@ -418,7 +424,12 @@ def prepare_python_storage_startup(*, root, owner_home, settings, environ, dsn,
                                      _baseline_credentials=baseline, _review_case_credentials=review_cases,
                                      _review_feature_credentials=review_features,
                                      commissioned_scopes=tuple(sorted(commissioned_scopes)),
-                                     _reference_staging_credentials=staging_credentials)
+                                     _reference_staging_credentials=staging_credentials,
+                                     _deliver_reference_download_reader=(
+                                         staging_scope is not None
+                                         and environ.get("RECURSION_REFERENCE_DOWNLOAD_PROJECT_SCOPE")
+                                         == f"{staging_scope.workspace_id}/{staging_scope.project_id}"
+                                     ))
         if environ.get("RECURSION_ENABLE_PYTHON_HOT_STORAGE") == "1":
             from .python_storage_live import publish_owner_python_roles
 

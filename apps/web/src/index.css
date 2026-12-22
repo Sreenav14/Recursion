@@ -3,7 +3,7 @@
 @tailwind utilities;
 
 :root {
-  --railw: clamp(218px, 18vw, 248px);
+  --railw: clamp(228px, 18vw, 260px);
   --inspectw: 326px;
   --radius: .5rem;
   --surface-radius: .625rem;
@@ -12,8 +12,8 @@
   --display: clamp(1.35rem, 1.75vw, 1.625rem);
   --section: 1.0625rem;
   --control-height: 2.25rem;
-  --focus: var(--accent);
-  --reference-series: var(--muted);
+  --focus: var(--focus-ink);
+  --reference-series: var(--baseline);
   --candidate-series: var(--accent);
   --card-shadow: none;
   --feedback: 120ms;
@@ -21,54 +21,62 @@
 
 :root, [data-theme="light"] {
   color-scheme: light;
-  --bg: #f4f6f5;
-  --rail: #ebefed;
+  --focus-ink: #6244be;
+  --baseline: #7962c2;
+  --lilac: #ede8fc;
+  --lime: #def575;
+  --bg: #ffffff;
+  --rail: #f7f7f5;
   --panel: #ffffff;
-  --lift: #f0f3f2;
-  --hover: #e2eae7;
-  --border: #d4ddda;
-  --control: #74817d;
-  --ink: #172825;
-  --muted: #465b56;
-  --sub: #526661;
-  --accent: #006758;
-  --primary: #006758;
-  --primary-hover: #005245;
+  --lift: #f7f7f5;
+  --hover: #efefec;
+  --border: #e9e9e6;
+  --control: #747471;
+  --ink: #131313;
+  --muted: #626261;
+  --sub: #626261;
+  --accent: #121212;
+  --primary: #121212;
+  --primary-hover: #353535;
   --on: #ffffff;
   --good: #206640;
   --warn: #895000;
   --bad: #ad3036;
   --blue: #285d99;
-  --select: #d4ebe5;
-  --teal-soft: #e1f2e8;
-  --coral-soft: #f9ebe1;
+  --select: #efefec;
+  --teal-soft: #def4e9;
+  --coral-soft: #ffe8d9;
   --coral: #90411f;
-  --shadow: 0 12px 48px #15292326;
+  --shadow: 0 12px 48px #17171726;
 }
 
 [data-theme="dark"] {
   color-scheme: dark;
-  --bg: #111716;
-  --rail: #151e1c;
-  --panel: #192321;
-  --lift: #212f2c;
-  --hover: #293b37;
-  --border: #354642;
-  --control: #81958f;
-  --ink: #edf5f2;
-  --muted: #b5c8c2;
-  --sub: #a0b6af;
-  --accent: #76d9c1;
-  --primary: #76d9c1;
-  --primary-hover: #93e5d1;
-  --on: #0e2621;
+  --focus-ink: #beaaff;
+  --baseline: #beaaff;
+  --lilac: #30284a;
+  --lime: #405020;
+  --bg: #171717;
+  --rail: #232323;
+  --panel: #171717;
+  --lift: #232323;
+  --hover: #2c2c2c;
+  --border: #353535;
+  --control: #949494;
+  --ink: #fafafa;
+  --muted: #b7b7b7;
+  --sub: #b7b7b7;
+  --accent: #fafafa;
+  --primary: #fafafa;
+  --primary-hover: #dddddd;
+  --on: #171717;
   --good: #94d99b;
   --warn: #f1c076;
   --bad: #ffa399;
   --blue: #99c3ff;
-  --select: #20453d;
-  --teal-soft: #1e392c;
-  --coral-soft: #422e24;
+  --select: #353535;
+  --teal-soft: #16382e;
+  --coral-soft: #442919;
   --coral: #ffb990;
   --shadow: 0 12px 48px #0006;
 }
@@ -240,7 +248,6 @@ summary { cursor: pointer; }
 .studio-toolbar input { flex: 1 1 13rem; min-width: 0; }
 .studio-select { min-height: 36px; max-width: 100%; border: 1px solid var(--control); border-radius: 6px; background: var(--panel); padding: 5px 8px; font-size: .82rem; }
 .studio-inset { padding: 10px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); overflow-wrap: anywhere; }
-.studio-badge { border: 1px solid var(--border); border-radius: 5px; padding: 3px 8px; color: var(--muted); font-size: .75rem; }
 .studio-empty { padding: 16px; color: var(--muted); font-size: .85rem; }
 
 @media (min-width: 700px) {
@@ -266,6 +273,14 @@ summary { cursor: pointer; }
 }
 .table-scroll:focus-visible { outline-offset: -2px; }
 
+@media (forced-colors: active) {
+  :root { --focus: Highlight; }
+  :focus-visible { outline-color: Highlight; }
+  .rail-link[aria-current], .studio-tabs > button[aria-selected="true"] {
+    text-decoration: underline;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -274,3 +289,6 @@ summary { cursor: pointer; }
     animation: none !important;
   }
 }
+
+/* Shell controls use the full touch target even when the shared button is compact. */
+header button.shell-touch-control { min-block-size: 2.75rem; min-inline-size: 2.75rem; }

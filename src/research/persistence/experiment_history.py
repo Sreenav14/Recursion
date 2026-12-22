@@ -70,6 +70,18 @@ def _specific_revision_failure_reason(cursor, scope, plan_id, comparison, numeri
     baseline, candidate = numeric["baseline_receipt_sha256"], numeric["candidate_receipt_sha256"]
     if not all(type(digest) is str and re.fullmatch(r"[a-f0-9]{64}", digest) for digest in (baseline, candidate)):
         return None
+    # The scoped feedback projection already provides a truthful generic reason.
+    # Only refine it for readers authorized to read every protected join column.
+    cursor.execute("""
+        SELECT bool_and(has_column_privilege(
+            current_user, 'ar.restricted_execution_receipts', column_name, 'SELECT'))
+        FROM unnest(ARRAY['workspace_id', 'project_id', 'execution_job_id',
+                         'execution_fence', 'evaluation_job_id', 'baseline_receipt_sha256',
+                         'candidate_receipt_sha256']) AS required(column_name)
+    """)
+    privilege = cursor.fetchone()
+    if not privilege or privilege[0] is not True:
+        return None
     cursor.execute("""
         SELECT receipt.evaluation_job_id
         FROM ar.restricted_execution_phases phase

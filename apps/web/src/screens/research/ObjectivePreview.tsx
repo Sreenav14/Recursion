@@ -72,16 +72,31 @@ export function ObjectivePreview({ scope, input, available, checking, metered, m
   const [attempt, setAttempt] = useState(0);
   const [answers, setAnswers] = useState(() => new Map<string, string>());
   const [paidRequest, setPaidRequest] = useState<ObjectiveInterpretationInput>();
+  type Sent = { key: string; body: ObjectiveInterpretationInput; paid?: true; cap?: number; replayKey?: string; newAuthorization?: string };
+  const [uncertain, setUncertain] = useState<Sent>();
+  const pendingReceipt = uncertain?.key === draftKey ? uncertain : undefined;
   const preview = last?.key === draftKey ? last.value : undefined;
   const priorAnswers = last?.key === draftKey ? last.answers : [];
   const mutation = useMutation({
     mutationKey: ["objective-preview", scope.workspaceId, scope.projectId],
     networkMode: "always",
     retry: false,
-    mutationFn: ({ body, paid, cap }: { key: string; body: ObjectiveInterpretationInput; paid?: true; cap?: number }) => idempotency.run(
-      `objective-interpretation:${scope.workspaceId}:${scope.projectId}:${attempt}:${paid ? "metered" : "preview"}:${cap ?? "default"}:${JSON.stringify(body)}`,
-      key => paid && cap != null ? client.interpretObjective(scope, body, key, true, cap)
-        : paid ? client.interpretObjective(scope, body, key, true) : client.interpretObjective(scope, body, key),
+    mutationFn: ({ key: draft, body, paid, cap, replayKey, newAuthorization }: Sent) => replayKey
+      ? client.interpretObjective(scope, body, replayKey, paid, cap, true)
+      : idempotency.run(
+      `objective-interpretation:${scope.workspaceId}:${scope.projectId}:${newAuthorization ?? attempt}:${paid ? "metered" : "preview"}:${cap ?? "default"}:${JSON.stringify(body)}`,
+      async key => {
+        try {
+          return await (paid && cap != null ? client.interpretObjective(scope, body, key, true, cap)
+            : paid ? client.interpretObjective(scope, body, key, true) : client.interpretObjective(scope, body, key));
+        } catch (error) {
+          if (paid && (!(error instanceof ApiError) || error.status === 0 || (error.status >= 500 && !["OBJECTIVE_PREVIEW_OUTPUT_TRUNCATED", "OBJECTIVE_PREVIEW_PROJECT_BUSY"].includes(error.code)) ||
+            ["NETWORK_ERROR", "OBJECTIVE_PREVIEW_TIMEOUT", "OBJECTIVE_PREVIEW_ALREADY_DISPATCHED", "OBJECTIVE_PREVIEW_OUTCOME_UNKNOWN"].includes(error.code))) {
+            setUncertain({ key: draft, body, paid, cap, replayKey: key });
+          }
+          throw error;
+        }
+      },
     ),
     onError: (error, { key }) => {
       if (error instanceof ApiError && error.status >= 400) {
@@ -90,6 +105,7 @@ export function ObjectivePreview({ scope, input, available, checking, metered, m
       onUnavailable?.(key);
     },
     onSuccess: (value, { key, body }) => {
+      setUncertain(undefined);
       setLast({ key, value, answers: body.clarification_answers ?? [] });
       onReviewed(key, value, body.clarification_answers ?? []);
       setAnswers(new Map());
@@ -139,9 +155,14 @@ export function ObjectivePreview({ scope, input, available, checking, metered, m
   return <div id="objective-preview" tabIndex={-1} className="research-preview grid min-w-0 scroll-mt-24 gap-2" aria-busy={mutation.isPending}>
     {mutation.isPending && <PreviewProgress />}
     {!mutation.isPending && <>
-    {!preview && <Button type="button" variant={available ? "primary" : "default"} className="w-fit" disabled={!canSend}
+    {pendingReceipt && <Notice tone="warning">
+      <p>The previous request may already have been billed. Check for its saved result without starting another model call.</p>
+      <Button type="button" onClick={() => mutation.mutate(pendingReceipt)} disabled={disabled}>Check previous result</Button>
+      <Button type="button" onClick={() => setPaidRequest(pendingReceipt.body)} disabled={!canSend}>Request a new paid interpretation</Button>
+    </Notice>}
+    {!preview && !pendingReceipt && <Button type="button" variant={available ? "primary" : "default"} className="w-fit" disabled={!canSend}
       onClick={() => requestInterpretation(input)}><Sparkles size={16} aria-hidden />{truncated ? "Retry interpretation" : "Interpret objective"}</Button>}
-    {!preview && !truncated && <p className="text-sm text-muted">{available
+    {!preview && !pendingReceipt && !truncated && <p className="text-sm text-muted">{available
       ? metered ? "The configured planner is metered. You can approve one interpretation before sending the objective."
         : "Sends this draft, your answers, supplied references, and scoped attachment metadata to the no-cost planner. It does not send attachment contents or start research."
       : checking ? "Checking planner availability."
@@ -154,7 +175,9 @@ export function ObjectivePreview({ scope, input, available, checking, metered, m
         <Button variant="primary" disabled={!canSend || !validCap} onClick={() => {
           if (!paidRequest || !canSend || !validCap) return;
           setPaidRequest(undefined);
-          mutation.mutate({ key: draftKey, body: paidRequest, paid: true, cap: acceptsTokenCap ? cap ?? undefined : undefined });
+          if (pendingReceipt) setUncertain(undefined);
+          mutation.mutate({ key: draftKey, body: paidRequest, paid: true, cap: acceptsTokenCap ? cap ?? undefined : undefined,
+            newAuthorization: pendingReceipt ? crypto.randomUUID() : undefined });
         }}>Authorize and interpret</Button>
       </>}>
       {adjustable && <label className="mb-3 block text-sm">Preview output tokens

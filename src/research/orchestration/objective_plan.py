@@ -273,7 +273,7 @@ def _offered_span(quote, spans):
 
 
 def interpret_objective(runtime, route, body, *, scope, operation_key, admit_operation=None, project_context=None,
-                        approved_max_output_tokens=None):
+                        approved_max_output_tokens=None, replay_only=False):
     from ..intelligence.gateway import GatewayRequest
     from ..kernel.research_contracts import OBJECTIVE_QUOTE_LIMIT
 
@@ -339,9 +339,10 @@ def interpret_objective(runtime, route, body, *, scope, operation_key, admit_ope
             "input": body.model_dump(mode="json", exclude=excluded, exclude_defaults=True),
             "project_context": project_context or {},
         }, ensure_ascii=False))
+    replay_options = {"replay_only": True} if replay_only else {}
     result = ObjectiveInterpretation.model_validate(
         runtime.gateway.invoke(route.route_id, request, scope=scope, operation_key=operation_key,
-                               admit_operation=admit_operation).result)
+                               admit_operation=admit_operation, **replay_options).result)
     declared = list(dict.fromkeys(body.constraints))
     sources = (body.objective, *declared, *(item.answer for item in body.clarification_answers))
     quotes = []

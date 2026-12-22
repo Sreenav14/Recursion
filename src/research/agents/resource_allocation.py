@@ -111,8 +111,17 @@ def allocate_agent_resources(*, campaign, per_agent, already_reserved, max_activ
     return AgentAllocation(grants,tuple(deferred),min(max_active,len(active)))
 
 
+class AgentContextTooLarge(ValueError):
+    """The final context cannot fit, with no payload content attached."""
+
+    def __init__(self, required_chars, limit_chars):
+        super().__init__("Indispensable specialist context exceeds the approved cap")
+        self.required_chars = required_chars
+        self.limit_chars = limit_chars
+
+
 def pack_agent_context(payload, *, max_bytes, optional_sequences=("evidence", "earlier_audit"),
-                       measure_bytes=None, max_text_chars=None):
+                       measure_bytes=None, max_text_chars=None, compact_json=False):
     """Fit an exact UTF-8 structured payload without altering required instructions.
 
     A supplied trusted measurer can include provider messages and the
@@ -127,8 +136,11 @@ def pack_agent_context(payload, *, max_bytes, optional_sequences=("evidence", "e
     for key in optional_sequences:
         if isinstance(packed.get(key), (tuple, list)):
             packed[key] = list(packed[key])
+    text = ""
+
     def fits():
-        text = json.dumps(packed, ensure_ascii=False)
+        nonlocal text
+        text = json.dumps(packed, ensure_ascii=False, separators=(",", ":") if compact_json else None)
         raw_size = len(text.encode("utf-8"))
         if raw_size > max_bytes or (max_text_chars is not None and len(text) > max_text_chars):
             return False
@@ -145,4 +157,4 @@ def pack_agent_context(payload, *, max_bytes, optional_sequences=("evidence", "e
             packed[key].pop()
             if fits():
                 return packed
-    raise ValueError("Indispensable specialist context exceeds the approved cap")
+    raise AgentContextTooLarge(len(text), max_text_chars)

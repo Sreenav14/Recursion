@@ -91,6 +91,26 @@ class DisposableUIIdentityTest(TestCase):
                 guard.validate_ui_target(item, container_id=self.identity, nonce=self.nonce,
                                          image_id=self.image, port=self.port)
 
+    def test_missing_effective_binding_is_distinct_from_config_and_redacts_metadata(self):
+        item = self.item()
+        network_id = "d" * 64
+        name = f"recursion-a6-net-{self.nonce}"
+        private = {"Id": network_id, "Name": name, "Internal": True, "Ingress": False,
+                   "EnableIPv6": False, "Driver": "bridge", "Scope": "local",
+                   "Labels": {LABEL: self.nonce}, "Containers": {self.identity: {}}}
+        item["HostConfig"]["NetworkMode"] = network_id
+        item["NetworkSettings"]["Networks"] = {name: {"NetworkID": network_id}}
+        args = dict(container_id=self.identity, nonce=self.nonce, image_id=self.image,
+                    port=self.port, private_network=private, network_id=network_id)
+        guard.validate_ui_target(item, **args)
+
+        item["NetworkSettings"]["Ports"] = {"5432/tcp": None}
+        item["Config"]["Env"] = ["POSTGRES_PASSWORD=never-disclose"]
+        with self.assertRaises(PermissionError) as failure:
+            guard.validate_ui_target(item, **args)
+        self.assertEqual(str(failure.exception),
+                         "Expected only the exact disposable loopback binding: effective_port_binding")
+
     def test_only_empty_or_exact_restricted_schema_can_pass(self):
         facts = self.ready()
         empty = facts | {"has_app_schema": False, "has_migration_schema": False,

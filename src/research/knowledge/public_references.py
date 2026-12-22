@@ -233,13 +233,13 @@ class _PinnedConnection(HTTPSConnection):
 
 def _same_host_links(source_url, links, objective):
     source_host = urlsplit(source_url).hostname
-    terms = set(re.findall(r"[a-z0-9]{4,}", objective.lower()))
+    terms = set(re.findall(r"[^\W_]{4,}", objective.casefold()))
     candidates = []
     for href, label in links:
         try:
             url = urljoin(source_url, href)
             parsed = urlsplit(url)
-            words = set(re.findall(r"[a-z0-9]{4,}", (label + " " + parsed.path).lower()))
+            words = set(re.findall(r"[^\W_]{4,}", (label + " " + parsed.path).casefold()))
             match = len(words & terms)
             if (match and parsed.scheme == "https" and parsed.hostname == source_host
                 and not (parsed.username or parsed.password or parsed.query or parsed.fragment)):

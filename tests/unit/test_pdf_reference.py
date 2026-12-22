@@ -66,6 +66,9 @@ class PDFReferenceTests(TestCase):
         self.assertEqual(sources[0]["page_number"], 2)
         self.assertEqual(sources[0]["extracted_pages"], 2)
         self.assertEqual(sources[0]["document_sha256"], sha256(body).hexdigest())
+        expected_passage = "Orbital stability follows from the stated perturbation assumptions."
+        self.assertEqual(sources[0]["excerpt"], expected_passage)
+        self.assertEqual(sources[0]["excerpt_sha256"], sha256(expected_passage.encode("utf-8")).hexdigest())
         self.assertEqual(sources[0]["source_kind"], "pdf_extracted_passage")
         response.read.assert_called_once_with(MAX_PDF_BYTES + 1)
         extract.assert_called_once_with(body, Path("/approved/pdftotext"))

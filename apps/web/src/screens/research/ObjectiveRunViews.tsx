@@ -232,9 +232,9 @@ function RecordPage<T>({ items, label, children }: {
   return <>
     {children(items.slice(start, start + pageSize))}
     {items.length > pageSize && <div className="flex flex-wrap items-center gap-2" role="group" aria-label={`${label} pages`}>
-      <p aria-live="polite" className="grow text-xs text-muted">{start + 1}–{Math.min(start + pageSize, items.length)} of {items.length}</p>
-      <Button disabled={page === 0} onClick={() => setRequested(page - 1)}>Previous</Button>
-      <Button disabled={start + pageSize >= items.length} onClick={() => setRequested(page + 1)}>Next</Button>
+      <p role="status" className="grow text-xs text-muted">{start + 1}–{Math.min(start + pageSize, items.length)} of {items.length}</p>
+      <Button aria-disabled={page === 0} className="aria-disabled:cursor-not-allowed aria-disabled:opacity-50" onClick={() => { if (page > 0) setRequested(page - 1); }}>Previous</Button>
+      <Button aria-disabled={start + pageSize >= items.length} className="aria-disabled:cursor-not-allowed aria-disabled:opacity-50" onClick={() => { if (start + pageSize < items.length) setRequested(page + 1); }}>Next</Button>
     </div>}
   </>;
 }
@@ -483,10 +483,11 @@ export function ObjectiveEvidence({ study, recordId, path }: {
           {references.get(source.id)?.href && <a className="inline-flex w-fit items-center gap-1 py-1 text-xs text-brand hover:underline"
             href={references.get(source.id)?.href} target="_blank" rel="noreferrer">Open source<span className="sr-only">: {references.get(source.id)?.title} (new tab)</span> <ExternalLink size={13} aria-hidden /></a>}
           {!source.url && text(source.version_id) && <p className="break-all text-xs text-muted">Retrieved document version <code>{text(source.version_id)}</code></p>}
-          {text(source.excerpt) && <details open={Boolean(recordId)} className="text-sm text-muted">
+          {source.source_kind === "publisher_deposited_abstract" && <p className="text-xs text-muted">Abstract only. This receipt does not verify the full text.</p>}
+          {text(source.excerpt)?.trim() ? <details open={Boolean(recordId)} className="text-sm text-muted">
             <summary className="cursor-pointer py-1 text-xs font-medium">Recorded excerpt</summary>
             <p className="mt-1 max-w-prose break-words border-l-2 border-line pl-3 leading-relaxed">{text(source.excerpt)}</p>
-          </details>}
+          </details> : <p className="text-xs text-muted">No excerpt is available in this receipt.</p>}
         </article>,
       )}</RecordPage>
     </section>
@@ -522,6 +523,25 @@ function requestedPublicSourceRetrieved(requirement: unknown, study: Record<stri
     source.url === urls[0] && Boolean(text(source.excerpt)?.trim()) &&
     /^[a-f0-9]{64}$/.test(text(source.excerpt_sha256) ?? "") &&
     Number.isFinite(Date.parse(text(source.retrieved_at) ?? "")));
+}
+
+function responseRecoveryMessage(item: Record<string, unknown>) {
+  if (item.status === "succeeded") return "A shorter model response recovered an interrupted assignment.";
+  if (item.status !== "budget_denied") return "Recovery was attempted for an interrupted assignment; model dispatch is not confirmed.";
+  const prefix = "Model response recovery was blocked before dispatch.";
+  switch (item.budget_gate) {
+    case "aggregate_calls": return prefix + " The run had no approved model calls remaining.";
+    case "specialist_calls": return prefix + " The specialist had no approved model calls remaining.";
+    case "aggregate_tokens": return prefix + " The run’s approved token budget was insufficient.";
+    case "specialist_tokens": return prefix + " The specialist’s approved token budget was insufficient.";
+    case "spend": return prefix + " The approved spending budget was insufficient.";
+    case "provider_input_bound": return prefix + " The input could not be kept within the provider’s approved input bound.";
+    case "specialist_context": return prefix + " The request exceeded the specialist’s context allowance.";
+    case "route_context": return prefix + " The request exceeded the model route’s context allowance.";
+    case "specialist_slots": return prefix + " No approved specialist slots were available.";
+    case "synthesis_reserve": return prefix + " The remaining budget was reserved for synthesis.";
+    default: return prefix + " The approved model budget did not permit recovery.";
+  }
 }
 
 export function ObjectiveOverview({ run, study }: { run: ResearchRun; study: Record<string, unknown> | null }) {
@@ -575,7 +595,7 @@ export function ObjectiveOverview({ run, study }: { run: ResearchRun; study: Rec
     </div>}
     {references.length > 0 && <p className="text-sm">{references.length} source {references.length === 1 ? "receipt" : "receipts"} recorded.</p>}
     {records(study?.response_retries).map(item => <p key={text(item.operation_id)} className="text-sm text-muted">
-      {item.status === "succeeded" ? "A shorter model response recovered an interrupted assignment." : "A shorter response was requested for an interrupted assignment."}
+      {responseRecoveryMessage(item)}
     </p>)}
     {hypotheses.length > 0 && <p className="text-sm">{hypotheses.length} prioritized hypotheses. Open Findings for the proposed tests.</p>}
     {records(study?.public_reference_issues).map((issue, index) => <p key={index} className="break-words text-sm text-muted">

@@ -156,6 +156,31 @@ class ReviewedDraftTests(TestCase):
         self.assertFalse(body.require_objective_completeness)
         self.assertFalse(catalog._save_plan.call_args.kwargs["require_python_plan_review"])
 
+    def test_remove_last_saved_document_only_from_pending_successor(self):
+        from research.kernel import Problem
+
+        source = uuid4()
+        original = ResearchPlan(id=uuid4(), objective="Compare recovery methods.",
+            domain="auto", next_action="Interpret", state="needs_input",
+            plan_sha256="a" * 64, objective_review_pending=True, source_version_ids=[source])
+        catalog = Mock()
+        catalog.read.return_value = original
+        fields = dict(objective=original.objective, plan_sha256=original.plan_sha256)
+        revision = ResearchRevision(**fields, source_version_ids=[])
+        PostgresResearchIntake.revise(catalog, Mock(), Mock(), original.id, revision, "detach")
+        body = catalog._save_plan.call_args.args[2]
+        self.assertEqual(body.source_version_ids, [])
+        self.assertEqual(original.source_version_ids, [source])
+        self.assertEqual(body.objective, original.objective)
+        self.assertIsNone(body.budget_authorization)
+        self.assertTrue(catalog._save_plan.call_args.kwargs["removing_draft_documents"])
+        with self.assertRaises(Problem):
+            PostgresResearchIntake.revise(catalog, Mock(), Mock(), original.id,
+                ResearchRevision(**fields, source_version_ids=[uuid4()]), "foreign-doc")
+        catalog.read.return_value = original.model_copy(update={"objective_review_pending": False})
+        with self.assertRaises(Problem):
+            PostgresResearchIntake.revise(catalog, Mock(), Mock(), original.id, revision, "not-pending")
+
     def test_clearing_explicit_pending_python_preserves_guidance_and_drops_execution_scope(self):
         from research.kernel import Problem
 
@@ -267,16 +292,56 @@ class ReviewedDraftTests(TestCase):
             objective_understanding=reviewed([("development_dataset", True), ("evaluation_data", True), ("runtime", True)]))
         catalog = Mock()
         catalog.read.return_value = original
-        dataset = uuid4()
+        dataset, ridge_reference = uuid4(), uuid4()
         PostgresResearchIntake.revise(catalog, Mock(), Mock(), original.id,
             ResearchRevision(objective=original.objective, plan_sha256=original.plan_sha256,
-                             dataset_version_id=dataset), "attach")
+                             dataset_version_id=dataset, reference_baseline_artifact_id=ridge_reference), "attach")
         body = catalog._save_plan.call_args.args[2]
         self.assertEqual(body.dataset_version_id, dataset)
+        self.assertEqual(body.reference_baseline_artifact_id, ridge_reference)
         self.assertEqual(body.objective_understanding, original.objective_understanding)
         self.assertTrue(body.python_evaluation_draft)
         self.assertTrue(catalog._save_plan.call_args.kwargs["require_python_plan_review"])
         self.assertFalse(catalog._save_plan.call_args.kwargs["objective_changed"])
+
+    def test_resource_revision_rejects_inputs_outside_current_project(self):
+        from contextlib import nullcontext
+        from research.kernel import Problem, Scope
+
+        scope = Scope.parse(uuid4(), uuid4())
+        dataset_id, reference_id, actor = uuid4(), uuid4(), uuid4()
+        body = ResearchIntake(
+            objective="Fit a regression model and compare independent MAE on CPU.",
+            domain="greenfield_engineering", dataset_version_id=dataset_id,
+            reference_baseline_artifact_id=reference_id, python_evaluation_draft=True,
+            generate_workspace=True, require_objective_completeness=True,
+            experiment_required=True, objective_understanding=reviewed([]),
+        )
+        original = ResearchPlan(
+            id=uuid4(), objective=body.objective, domain=body.domain, state="plan_ready",
+            next_action="Review", plan_sha256="a" * 64,
+        )
+        dataset = (uuid4(), dataset_id, "Prepared development data", "b" * 64)
+        for rows, code, resource in (
+            ([None], "DATASET_VERSION_NOT_AVAILABLE", dataset_id),
+            ([dataset, None], "REFERENCE_BASELINE_UNAVAILABLE", reference_id),
+        ):
+            with self.subTest(code=code):
+                cursor = Mock()
+                cursor.fetchone.side_effect = rows
+                catalog = PostgresResearchIntake(Mock())
+                catalog._project = Mock(return_value=nullcontext((cursor, actor)))
+                catalog._replay_plan = Mock(return_value=None)
+                catalog._check_revision = Mock()
+                with self.assertRaises(Problem) as denied:
+                    catalog._save_plan(scope, Mock(), body, "attach", previous=original,
+                                       require_python_plan_review=True)
+                self.assertEqual(denied.exception.code, code)
+                self.assertEqual(cursor.execute.call_args.args[1],
+                                 (scope.workspace_id, scope.project_id, resource))
+                self.assertTrue(all("INSERT" not in call.args[0] and "UPDATE" not in call.args[0]
+                                    for call in cursor.execute.call_args_list))
+
 
     def test_reviewed_cpu_comparison_can_propose_draft_without_runtime_need(self):
         needs = [(kind, True) for kind in ("development_dataset", "evaluation_data", "baseline", "public_reference", "literature")]

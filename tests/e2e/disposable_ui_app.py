@@ -50,6 +50,25 @@ def _validate_binding(binding):
     validate_requested_port(binding.port, ())
 
 
+class DisposableSessionError(PermissionError):
+    """Only fixed stage and verifier condition names, never observed values."""
+
+
+def _sql_reason(error):
+    return {"42501": "insufficient_privilege", "28P01": "authentication_failed",
+            "57014": "statement_timeout", "42P01": "missing_relation",
+            "42703": "missing_column", "42883": "missing_function"}.get(error.sqlstate, "database_error")
+
+
+def _require_metadata(actual, expected, *, stage, fields):
+    if type(actual) is not tuple or len(actual) != len(expected):
+        raise DisposableSessionError(f"{stage}:unexpected_shape")
+    mismatch = [label for label, observed, wanted in zip(fields, actual, expected, strict=True)
+                if observed != wanted]
+    if mismatch:
+        raise DisposableSessionError(f"{stage}:mismatch:" + ",".join(mismatch))
+
+
 def _scratch_connector(binding, *, password):
     _validate_binding(binding)
     if (type(password) is not str or not re.fullmatch(r"[0-9a-f]{64}", password)
@@ -66,8 +85,9 @@ def _scratch_connector(binding, *, password):
                 password=password, autocommit=True, connect_timeout=3, sslmode="disable", gssencmode="disable",
                 options="-c default_transaction_read_only=on -c statement_timeout=3000 -c lock_timeout=1000",
             )
-        except psycopg.Error:
-            raise PermissionError("Could not open the disposable UI session.") from None
+        except psycopg.Error as error:
+            raise DisposableSessionError("connect:" + _sql_reason(error)) from None
+        stage = "role_query"
         try:
             actual = connection.execute("""
                 SELECT current_database(), session_user, current_setting('transaction_read_only'),
@@ -82,24 +102,32 @@ def _scratch_connector(binding, *, password):
                           FROM pg_catalog.pg_auth_members WHERE member=login_role.oid)
                 FROM pg_catalog.pg_roles login_role WHERE login_role.rolname=session_user
             """).fetchone()
-            if actual != (binding.database, user, "on", binding.system_identifier,
-                          False, True, True, ["ar_control", "ar_identity"], True):
-                raise PermissionError("Disposable UI database session did not match the bound restricted role.")
+            _require_metadata(
+                actual, (binding.database, user, "on", binding.system_identifier,
+                         False, True, True, ["ar_control", "ar_identity"], True),
+                stage="role_metadata", fields=("database", "principal", "read_only", "cluster_identity",
+                                               "role_privileges", "control_membership", "identity_membership",
+                                               "role_set", "membership_options"),
+            )
             # Reattest head and the actual runtime revisions table owner before
             # the caller can read anything, not merely the cached bind facts.
+            stage = "schema_query"
             schema = connection.execute("""
                 SELECT ARRAY(SELECT version_num::text FROM migration_meta.alembic_version ORDER BY version_num),
                        owner.rolname::text, owner.rolsuper, owner.rolbypassrls
                 FROM pg_catalog.pg_class runtime_catalog
                 JOIN pg_catalog.pg_roles owner ON owner.oid=runtime_catalog.relowner
-                WHERE runtime_catalog.oid=pg_catalog.to_regclass('ar.runtime_revisions')
+                JOIN pg_catalog.pg_namespace runtime_schema ON runtime_schema.oid=runtime_catalog.relnamespace
+                WHERE runtime_schema.nspname='ar' AND runtime_catalog.relname='runtime_revisions'
                   AND runtime_catalog.relkind='r'
             """).fetchone()
-            if schema != ([binding.schema], binding.runtime_owner, False, False):
-                raise PermissionError("Disposable UI schema or runtime owner drifted.")
-        except psycopg.Error:
+            _require_metadata(
+                schema, ([binding.schema], binding.runtime_owner, False, False), stage="schema_metadata",
+                fields=("migration_head", "runtime_owner", "owner_superuser", "owner_bypass_rls"),
+            )
+        except psycopg.Error as error:
             connection.close()
-            raise PermissionError("Could not verify the disposable UI session.") from None
+            raise DisposableSessionError(f"{stage}:" + _sql_reason(error)) from None
         except BaseException:
             connection.close()
             raise
@@ -153,7 +181,7 @@ def assemble_disposable_read_only_ui(binding, *, scope: Scope, plan_id: UUID, pa
     workspace_path = f"/api/v1/workspaces/{scope.workspace_id}"
     project_path = f"{workspace_path}/projects/{scope.project_id}"
     plan_path = f"{project_path}/research/intakes/{plan_id}"
-    allowed = frozenset({"/health/live", "/api/v1/users/me", "/api/v1/workspaces",
+    allowed = frozenset({"/health/live", "/health/ready", "/api/v1/users/me", "/api/v1/workspaces",
                          workspace_path, workspace_path + "/projects", project_path, plan_path,
                          project_path + "/research/capabilities", project_path + "/worker-capabilities",
                          plan_path + "/run", plan_path + "/activity", plan_path + "/python-review",

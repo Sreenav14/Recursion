@@ -5,38 +5,30 @@ import { experimentExecutionLabel, hasIndependentExperimentResult, hasVerifiedNu
 const executionDigest = /^[a-f0-9]{64}$/;
 const scoreFormat = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 7, useGrouping: false });
 
+function signedDifference(delta: number) {
+  return (delta > 0 ? "+" : "") + scoreFormat.format(delta === 0 ? 0 : delta);
+}
+
 type ComparisonRow = {
   label: "Baseline" | "Candidate";
-  value: number;
   text: string;
 };
 
-function ScoreComparison({ metric, rows, scale, scaleLabel }: {
-  metric: string; rows: readonly ComparisonRow[]; scale: number; scaleLabel: string;
-}) {
-  return <figure className="grid min-w-0 gap-2">
-    <div className="table-scroll" tabIndex={0} role="region" aria-label="Iteration score comparison">
-      <table className="w-full min-w-64 text-left text-sm">
-        <caption className="sr-only">{metric} score comparison</caption>
-        <thead className="border-b border-line text-muted">
-          <tr><th scope="col" className="py-2 pr-3">Run</th><th scope="col">Score</th><th scope="col"><span className="sr-only">Relative bar</span></th></tr>
-        </thead>
-        <tbody>
-          {rows.map(({ label, value, text }) => <tr key={label}>
-            <th scope="row" className="py-2 pr-3 font-medium">{label}</th>
-            <td className="pr-4 font-mono tabular-nums">{text}</td>
-            <td className="w-1/2">
-              <div aria-hidden="true" className="h-2 overflow-hidden rounded-full bg-raised">
-                <div className={"h-full " + (label === "Candidate" ? "bg-[var(--candidate-series)]" : "bg-[var(--reference-series)]")}
-                  style={{ width: (scale === 0 ? 0 : value / scale * 100) + "%" }} />
-              </div>
-            </td>
-          </tr>)}
-        </tbody>
-      </table>
-    </div>
-    <figcaption className="text-xs text-muted">{scaleLabel}</figcaption>
-  </figure>;
+function ScoreComparison({ metric, rows }: { metric: string; rows: readonly ComparisonRow[] }) {
+  return <div className="table-scroll" tabIndex={0} role="region" aria-label="Iteration score comparison">
+    <table className="w-full text-left text-sm">
+      <caption className="sr-only">{metric} score comparison</caption>
+      <thead className="border-b border-line text-muted">
+        <tr><th scope="col" className="py-2 pr-3">Run</th><th scope="col">Score</th></tr>
+      </thead>
+      <tbody>
+        {rows.map(({ label, text }) => <tr key={label}>
+          <th scope="row" className="py-2 pr-3 font-medium">{label}</th>
+          <td className="font-mono tabular-nums">{text}</td>
+        </tr>)}
+      </tbody>
+    </table>
+  </div>;
 }
 
 function VerifiedReceipts({ baseline, candidate }: { baseline?: string; candidate?: string }) {
@@ -59,21 +51,17 @@ export function NumericExecutionResult({ result, summary = false }: {
   const maximize = direction === "maximize";
   const label = metric === "mae" ? "MAE" : metric === "rmse" ? "RMSE" : metric === "recall_at_k" ? "Recall@" + k : "NDCG@" + k;
   const improvement = maximize ? delta : -delta;
-  const scale = maximize ? 1 : Math.max(baseline, candidate);
-  return <div className={summary ? "score-summary" : "grid min-w-0 gap-2"} aria-label="Independent numeric evaluation">
+  return <div className={summary ? "score-summary" : "grid min-w-0 gap-2"} role="group" aria-label="Independent numeric evaluation">
     <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
       <p className="font-semibold">Independent evaluation: {label} on {samples} {samples === 1 ? "sample" : "samples"}.</p>
       {!summary && <span className="text-xs text-muted">{maximize ? "Higher" : "Lower"} is better</span>}
     </div>
     {summary && <p className="text-sm tabular-nums">Baseline: {scoreFormat.format(baseline)}; candidate: {scoreFormat.format(candidate)} ({maximize ? "higher" : "lower"} is better).</p>}
-    {!summary && <ScoreComparison metric={label} scale={scale}
-      scaleLabel={maximize ? "Bars use the full 0–1 score range." : scale > 0
-        ? "Bars start at zero and use this comparison’s largest observed error as the scale."
-        : "Both observed errors are zero."}
-      rows={[{ label: "Baseline", value: baseline, text: scoreFormat.format(baseline) },
-        { label: "Candidate", value: candidate, text: scoreFormat.format(candidate) }]} />}
+    {!summary && <ScoreComparison metric={label}
+      rows={[{ label: "Baseline", text: scoreFormat.format(baseline) },
+        { label: "Candidate", text: scoreFormat.format(candidate) }]} />}
     <p className={"text-sm font-medium " + (improvement > 0 ? "text-positive" : improvement < 0 ? "text-failure" : "text-muted")}>
-      Candidate minus baseline: {delta > 0 ? "+" : ""}{scoreFormat.format(delta === 0 ? 0 : delta)}. {improvement > 0
+      Candidate minus baseline: {signedDifference(delta)}. {improvement > 0
         ? "Candidate performed better." : improvement < 0 ? "Candidate performed worse." : "Scores tied."}
     </p>
     <VerifiedReceipts baseline={baselineReceipt} candidate={candidateReceipt} />
@@ -148,12 +136,13 @@ function ExperimentIteration({ iteration, anchor, nextRevision, historyReason }:
       </span>
     </div>
     {!measured && <p className="rounded-md bg-raised p-2 text-muted">No independently verified score for this iteration.</p>}
-    {verifiedDecision && <div className="grid min-w-0 gap-2 rounded-lg border border-line bg-bg p-3" aria-label="Independent decision evaluation">
+    {verifiedDecision && <div className="grid min-w-0 gap-2 rounded-lg border border-line bg-bg p-3" role="group" aria-label="Independent decision evaluation">
       <p className="font-semibold">Independent evaluation: baseline {result.baseline_correct}/{result.cases}; candidate {result.candidate_correct}/{result.cases}.</p>
-      <ScoreComparison metric="Correct decisions" scale={result.cases!}
-        scaleLabel={"Bars show correct decisions out of " + result.cases + " recorded cases. Higher is better."}
-        rows={[{ label: "Baseline", value: result.baseline_correct!, text: result.baseline_correct + "/" + result.cases },
-          { label: "Candidate", value: result.candidate_correct!, text: result.candidate_correct + "/" + result.cases }]} />
+      <ScoreComparison metric="Correct decisions"
+        rows={[{ label: "Baseline", text: result.baseline_correct + "/" + result.cases },
+          { label: "Candidate", text: result.candidate_correct + "/" + result.cases }]} />
+      <p className="text-xs text-muted">Higher is better.</p>
+      <p>Candidate minus baseline: {signedDifference(result.candidate_correct! - result.baseline_correct!)} correct decisions.</p>
       <VerifiedReceipts baseline={result.baseline_receipt_sha256} candidate={result.candidate_receipt_sha256} />
     </div>}
     {verifiedNumeric && <NumericExecutionResult result={numeric} />}

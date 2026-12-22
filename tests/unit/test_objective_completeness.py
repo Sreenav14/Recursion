@@ -196,6 +196,7 @@ class ObjectiveCompletenessTest(TestCase):
         def call(_route, _key, request):
             payload = json.loads(request.structured_input)
             observed.append(payload)
+
             if request.kind == "plan":
                 raw = {"title": "Study record conversion", "interpretation": "Convert entries",
                        "questions": ["What should the program convert?"], "success_criteria": ["Match known values"],
@@ -257,7 +258,8 @@ class ObjectiveCompletenessTest(TestCase):
         def study(extra=(), source="def convert(records): return records", *, fits=True, truncates=False,
                   scalar_metric=None, invalid_scalar=False, metered=False, mixed_routes=False,
                   disable_aggregate_token_cap=False, max_calls=None, omit_empty_prerequisites=False,
-                  planner_error=None, objective="Design an auditable conversion", custom_scalar=False):
+                  planner_error=None, objective="Design an auditable conversion", custom_scalar=False, builder_invalid=False, boundary=False,
+                  initial_context_denial=False, reviewed_boundary=False, overlong_criterion=False, compact_case=None):
             runtime.config = SimpleNamespace(routes=(
                 SimpleNamespace(charge_class="metered" if metered else "verified_zero",
                                 route_id="route", model="example/model", feature="plan"),
@@ -265,6 +267,14 @@ class ObjectiveCompletenessTest(TestCase):
                                    feature="plan"),) if mixed_routes else ())))
             approved = selector | {"metric": scalar_metric} if scalar_metric else selector
             custom_plan = {}
+            if scalar_metric:
+                custom_plan["python_execution_resources"] = dict(
+                    vcpus=1, memory_bytes=256*1024**2, overlay_bytes=128*1024**2,
+                    wall_seconds=37, command_seconds=9, cpu_seconds=3, address_space_bytes=128*1024**2,
+                    open_files=32, processes=16, max_file_bytes=8192, max_dataset_bytes=4096,
+                    max_prediction_bytes=512, max_artifact_bytes=0, max_artifacts=0,
+                    artifact_retention_seconds=0, max_log_bytes=512, max_evaluation_samples=4,
+                    max_candidates_per_sample=1, max_evaluation_bytes=4096)
             if custom_scalar:
                 version, artifact = uuid4(), uuid4()
                 approved = approved | {"dataset": "dataset-" + version.hex,
@@ -276,6 +286,17 @@ class ObjectiveCompletenessTest(TestCase):
                     "verified_input_schema": {"features": ["length", "width"], "target": "area",
                                               "units": ["m", "m", "m2"], "group_indices": [0]},
                 }
+            reviewed_criteria = ["Keep this independently approved criterion in the workspace."]
+            if overlong_criterion:
+                reviewed_criteria = ["Validate training-only fitting and untouched development labels. " * 4 + "Record ordered predictions."]
+            if reviewed_boundary or overlong_criterion or compact_case:
+                custom_plan["objective_understanding"] = {"interpretation": {
+                    "intent": "Design an auditable conversion", "problem": "Specify a reproducible conversion",
+                    "expected_outcomes": ["Correct output"], "deliverables": ["Python source"],
+                    "declared_constraints": [], "explicit_constraint_quotes": [], "inferred_constraints": [],
+                    "assumptions": [], "unspecified_information": [], "success_criteria": reviewed_criteria,
+                    "clarifying_questions": [],
+                }}
             grants = approved_python_resource_requirements(approved)
             reference = ({
                 "format": "supervised-scalar-development-v1",
@@ -301,6 +322,9 @@ class ObjectiveCompletenessTest(TestCase):
                 self.assertEqual(request.max_output_tokens, expected)
                 payload = json.loads(request.structured_input)
                 observed.append(payload)
+                if compact_case and request.kind == "specialist":
+                    self.assertEqual(request.structured_input, json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+                    self.assertEqual(payload["objective_understanding"]["interpretation"]["success_criteria"], reviewed_criteria)
                 if request.kind == "plan":
                     self.assertEqual(request.output_allowance, request.max_output_tokens)
                     if custom_scalar:
@@ -308,6 +332,14 @@ class ObjectiveCompletenessTest(TestCase):
                         self.assertIs(request.structured_contract, ApprovedSelectedScalarWorkspacePlan)
                         self.assertIn("max_characters_per_field", payload)
                     schema = request.structured_contract.model_json_schema()
+                    question_limit = schema["properties"]["questions"]["items"]["maxLength"]
+                    self.assertEqual(payload["max_characters_per_field"]["questions[]"], question_limit)
+                    self.assertIn(f"Each entry in questions must be at most {question_limit} characters", payload["task"])
+                    self.assertIn("Keep the objective and constraints authoritative", payload["task"])
+                    criteria_limit = schema["properties"]["success_criteria"]["items"]["maxLength"]
+                    self.assertIn(f"Each entry in success_criteria must be at most {criteria_limit} characters",
+                                  payload["task"])
+                    self.assertIn("these labels do not replace the full saved success criteria", payload["task"])
                     self.assertLess(len(json.dumps(schema)), len(json.dumps(ObjectivePythonDraftProposal.model_json_schema())))
                     self.assertNotIn("python_evaluation_proposal", schema["properties"])
                     if truncates and key == "plan":
@@ -333,14 +365,82 @@ class ObjectiveCompletenessTest(TestCase):
                            "no_dependency_reason": REQUIREMENTS["no_dependency_reason"]}
                     if omit_empty_prerequisites:
                         raw.pop("extra_requirements")
+                    if overlong_criterion:
+                        self.assertEqual(criteria_limit, 240)
+                        if key.endswith(":concise"):
+                            self.assertIn("provide one evaluation criterion", payload["task"])
+                            raw["success_criteria"] = ["Check fitting boundaries and prediction order."]
+                        else:
+                            from pydantic import ValidationError
+                            from research.intelligence.litellm_adapter import LiteLLMResearchModels, LiteLLMRequestError
+
+                            raw["success_criteria"] = reviewed_criteria
+                            with self.assertRaises(LiteLLMRequestError) as rejected:
+                                LiteLLMResearchModels._parse(json.dumps(raw), request.structured_contract)
+                            self.assertEqual(rejected.exception.reason, "invalid_structure")
+                            cause = rejected.exception.__cause__
+                            self.assertIsInstance(cause, ValidationError)
+                            error, = cause.errors(include_input=False)
+                            self.assertEqual((error["loc"], error["type"]),
+                                             (("success_criteria", 0), "string_too_long"))
+                            raise RejectedModelResponse("invalid_structure") from rejected.exception
                 else:
+                    if builder_invalid:
+                        if not key.endswith(":concise"):
+                            from research.intelligence.litellm_adapter import LiteLLMResearchModels, LiteLLMRequestError
+
+                            with self.assertRaises(LiteLLMRequestError) as malformed:
+                                LiteLLMResearchModels._parse('{"approaches":[', request.structured_contract)
+                            raise RejectedModelResponse(malformed.exception.reason)
+                        self.assertIn("previous response was not valid JSON", payload["response_instruction"])
+                        self.assertEqual(payload["approved_python_package_selector"], approved)
+                        self.assertIn("escape line breaks", payload["workspace_request"])
+                        self.assertEqual(payload["workspace_request"], observed[-2]["workspace_request"])
                     raw = {"approaches": [{"title": "Candidate", "hypothesis": "A transform",
                                            "proposed_test": "Compare outputs", "claims": [],
                                            "workspace": workspace(source)}], "open_questions": []}
                 return request.structured_contract.model_validate(raw)
 
-            result = conduct_objective_study(
-                plan_id=uuid4(), plan={"objective": objective,
+            from contextlib import nullcontext
+            from unittest.mock import patch
+
+            from research.agents.resource_allocation import pack_agent_context
+
+            context_cap = None
+
+            def tight_specialist_pack(payload, **limits):
+                nonlocal context_cap
+                if "workspace_request" in payload:
+                    raw_size = len(json.dumps(payload, ensure_ascii=False))
+                    if context_cap is None:
+                        context_cap = 1 if initial_context_denial else raw_size + 150
+                    limits["max_text_chars"] = context_cap
+                    if compact_case:
+                        compact_size = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+                        self.assertGreater(raw_size, compact_size)
+                        self.assertIs(limits.get("compact_json"), compact_case != "legacy")
+                        limits["max_text_chars"] = compact_size - (compact_case == "oversize")
+                    if reviewed_boundary:
+                        self.assertNotIn("criteria", payload)
+                        self.assertEqual(payload["objective_understanding"]["interpretation"]["success_criteria"],
+                                         reviewed_criteria)
+                        limits["max_text_chars"] = raw_size
+                        with self.assertRaises(ValueError):
+                            pack_agent_context(payload | {"criteria": reviewed_criteria}, **limits)
+                        legacy_bindings = dict(payload)
+                        legacy_bindings.pop("approved_resource_requirement_ids")
+                        legacy_bindings["approved_resource_requirements"] = [
+                            item.model_dump(include={"id", "category", "expectation"}) for item in grants
+                        ]
+                        with self.assertRaises(ValueError):
+                            pack_agent_context(legacy_bindings, **limits)
+                return pack_agent_context(payload, **limits)
+
+            packing = patch("research.orchestration.objective_research.pack_agent_context",
+                            side_effect=tight_specialist_pack) if boundary or initial_context_denial or reviewed_boundary or compact_case else nullcontext()
+            with packing:
+                result = conduct_objective_study(
+                    plan_id=uuid4(), plan={"objective": objective,
                                      "generate_workspace": True, "require_objective_completeness": True,
                                      "python_evaluation_draft": True, "approved_python_package_selector": approved,
                                      **({"python_scalar_reference": reference, "verified_input_schema": {
@@ -349,8 +449,46 @@ class ObjectiveCompletenessTest(TestCase):
                                          "private": "never-forward-this",
                                      }} if scalar_metric else {}), **custom_plan},
                 runtime=runtime, call=call, gather=lambda *_: [], alive=lambda: True,
-                budget=budget,
-            )
+                    budget=budget, share_findings=1 if boundary or initial_context_denial or reviewed_boundary or compact_case else 0,
+                    reviewed_builder_prompt_version=1 if compact_case in ("fit", "oversize") else None,
+                )
+            if overlong_criterion:
+                self.assertEqual(len(observed), 3)
+                retry, = result["response_retries"]
+                self.assertEqual((retry["reason"], retry["status"]), ("invalid_structure", "succeeded"))
+                self.assertEqual(retry["schema_diagnostics"], [
+                    {"field": "success_criteria", "kind": "string_too_long", "count": 1}
+                ])
+                self.assertEqual(observed[-1]["objective_understanding"]["interpretation"]["success_criteria"],
+                                 reviewed_criteria)
+            if compact_case in ("oversize", "legacy"):
+                self.assertEqual(len(observed), 1)
+                self.assertEqual(result["model_limits"][0]["budget_gate"], "route_context")
+                return None
+            if initial_context_denial:
+                self.assertEqual(len(observed), 1)  # Planner only, no builder dispatch.
+                self.assertFalse(result["response_retries"])
+                self.assertFalse(result["objective_completeness"]["workspaces"])
+                limit, = result["model_limits"]
+                size = limit.pop("context_size")
+                self.assertEqual(limit, {
+                    "reason": "model_budget_reached", "stage": "specialist",
+                    "role": "Builder", "budget_gate": "route_context",
+                })
+                self.assertEqual(set(size), {"required_chars", "limit_chars"})
+                self.assertEqual(size["limit_chars"], 1)
+                self.assertGreater(size["required_chars"], 1)
+                return None
+            if boundary:
+                retry, = result["response_retries"]
+                self.assertEqual(retry["status"], "succeeded")
+            if builder_invalid and max_calls == 2:
+                self.assertEqual(len(observed), 2)  # No third provider call.
+                retry, = result["response_retries"]
+                self.assertEqual((retry["status"], retry["budget_gate"], retry["reason"]),
+                                 ("budget_denied", "aggregate_calls", "invalid_json"))
+                self.assertFalse(result["objective_completeness"]["workspaces"])
+                return
             if metered and scalar_metric and truncates:
                 self.assertEqual(len(observed), 1)
                 self.assertIn("shortest valid JSON", observed[0]["response_instruction"])
@@ -371,7 +509,7 @@ class ObjectiveCompletenessTest(TestCase):
                     self.assertNotIn("private-output-key", str(limit))
                     self.assertNotIn("sensitive", str(limit))
                 self.assertFalse(result["response_retries"])
-            self.assertEqual(len(observed), 3 if truncates else 2)
+            self.assertEqual(len(observed), 2 + int(truncates) + int(builder_invalid) + int(overlong_criterion))
             self.assertEqual(result["proposal"]["python_evaluation_proposal"],
                              approved | {"workload": "Approved development cohort"})
             self.assertEqual(observed[-1]["approved_python_package_selector"], approved)
@@ -380,6 +518,10 @@ class ObjectiveCompletenessTest(TestCase):
             self.assertIn("sys.argv[2]", observed[0]["guest_contract"])
             self.assertIn("the independent evaluator owns scoring", request)
             if scalar_metric:
+                self.assertIn("3s CPU, 9s command", request)
+                self.assertIn("full approved input", request)
+                self.assertIn("reuse shared intermediates", request)
+                self.assertIn("do not change the evaluation", request)
                 self.assertIn("strict UTF-8 JSON array of finite numbers only", request)
                 self.assertIn('"features":["length","width"]', request)
                 self.assertIn('"group_indices":[0]', request)
@@ -398,11 +540,30 @@ class ObjectiveCompletenessTest(TestCase):
             else:
                 self.assertNotIn("A development row has sample_id and features only", request)
             self.assertEqual(observed[-1]["required_workspace_paths"], ["main.py"])
-            self.assertEqual(observed[-1]["approved_resource_requirements"],
-                             [item.model_dump(include={"id", "category", "expectation"}) for item in grants])
+            builder = observed[-1]
+            self.assertNotIn("approved_resource_requirements", builder)
+            self.assertEqual(builder["approved_resource_requirement_ids"], [item.id for item in grants])
+            requirements_by_id = {row["id"]: row for row in builder["objective_execution_requirements"]["requirements"]}
+            self.assertEqual([requirements_by_id[key] for key in builder["approved_resource_requirement_ids"]],
+                             [item.model_dump(mode="json") for item in grants])
             return result["objective_completeness"]["workspaces"][0]
 
         self.assertEqual(study(custom_scalar=True, metered=True)["status"], "ready_for_admission_review")
+        self.assertEqual(study(custom_scalar=True, metered=True, builder_invalid=True)["status"],
+                         "ready_for_admission_review")
+        self.assertEqual(study(custom_scalar=True, metered=True, builder_invalid=True, boundary=True)["status"],
+                         "ready_for_admission_review")
+        study(custom_scalar=True, metered=True, builder_invalid=True, max_calls=2)
+        study(custom_scalar=True, metered=True, initial_context_denial=True)
+        self.assertEqual(study(custom_scalar=True, metered=True, reviewed_boundary=True)["status"],
+                         "ready_for_admission_review")
+        self.assertEqual(study(custom_scalar=True, metered=True, overlong_criterion=True)["status"],
+                         "ready_for_admission_review")
+        for compact_case in ("fit", "oversize", "legacy"):
+            with self.subTest(compact_case=compact_case):
+                result = study(custom_scalar=True, metered=True, compact_case=compact_case)
+                self.assertEqual(result["status"] if result else None,
+                                 "ready_for_admission_review" if compact_case == "fit" else None)
         exact = study()
         self.assertEqual(exact["status"], "ready_for_admission_review")
         self.assertFalse(exact["independent_evaluation_measured"])

@@ -27,7 +27,8 @@ class Cursor:
         self.statements.append((sql, params))
 
     def fetchone(self):
-        return (False if "to_regprocedure" in self.statements[-1][0] else self.present,)
+        return (False if any(marker in self.statements[-1][0] for marker in ("to_regprocedure", "has_column_privilege"))
+                else self.present,)
 
     def fetchall(self):
         return self.phases
@@ -77,23 +78,41 @@ class ExperimentHistoryTests(TestCase):
                                ("old_or_unknown", None), (None, None)):
             with self.subTest(stored=stored):
                 cursor = Mock()
+                cursor.fetchone.return_value = (True,)
                 cursor.fetchall.side_effect = [[(evaluation,)], [(stored,)]]
                 self.assertEqual(_specific_revision_failure_reason(cursor, scope, self.plan, comparison, NUMERIC), public)
-                receipt_query, receipt_pins = cursor.execute.call_args_list[0].args
+                receipt_query, receipt_pins = cursor.execute.call_args_list[1].args
                 self.assertIn("execution.fencing_token-1", receipt_query)
                 self.assertIn("evaluation.status='succeeded'", receipt_query)
                 self.assertEqual(receipt_pins, (scope.workspace_id, scope.project_id, self.plan, comparison,
                                                 NUMERIC["baseline_receipt_sha256"], NUMERIC["candidate_receipt_sha256"]))
-                terminal_query, job_scope = cursor.execute.call_args_list[1].args
+                terminal_query, job_scope = cursor.execute.call_args_list[2].args
                 self.assertIn("fencing_token>1", terminal_query)
                 self.assertIn("lease_owner IS NULL AND lease_until IS NULL", terminal_query)
                 self.assertEqual(job_scope[:5], (scope.workspace_id, scope.project_id, operation,
                                                  OBJECT_REVISION_JOB_TYPE, str(self.plan)))
         for receipts in ([], [(evaluation,), (uuid4(),)]):
             cursor = Mock()
+            cursor.fetchone.return_value = (True,)
             cursor.fetchall.return_value = receipts
             self.assertIsNone(_specific_revision_failure_reason(cursor, scope, self.plan, comparison, NUMERIC))
-            cursor.execute.assert_called_once()
+            self.assertEqual(cursor.execute.call_count, 2)
+
+    def test_unprivileged_revision_detail_preserves_first_score(self):
+        comparison = uuid4()
+        cursor = Cursor([phase(1, comparison, profile="research-python-v2")])
+        with (patch("research.persistence.experiment_history._object_round_history",
+                    return_value={"comparison_id": str(comparison), "candidate_version_sha256": "1"*64,
+                                  "result": NUMERIC}),
+              patch("research.persistence.experiment_history.object_feedback_history",
+                    return_value={"action": "revision_failed", "reason": "revision_request_not_completed"})):
+            history = read_experiment_history(cursor, self.scope, self.plan)
+        self.assertEqual(history.stopping_reason, "revision_request_not_completed")
+        score = history.iterations[0].numeric_result
+        self.assertEqual(score.candidate_score, 2)
+        self.assertEqual(score.candidate_receipt_sha256, NUMERIC["candidate_receipt_sha256"])
+        self.assertTrue(any("has_column_privilege" in sql for sql, _ in cursor.statements))
+        self.assertFalse(any("SELECT receipt.evaluation_job_id" in sql for sql, _ in cursor.statements))
 
     def test_known_revision_failure_preserves_the_scored_round_and_legacy_fallback(self):
         comparison = uuid4()

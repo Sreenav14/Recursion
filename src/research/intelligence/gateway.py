@@ -491,7 +491,8 @@ class ModelGateway:
     def invoke(self, route_id: str, request: GatewayRequest, *, scope: Scope,
                operation_key: str,
                reserve_spend: Callable[[int, RateCard, datetime], None] | None = None,
-               admit_operation: Callable[[ModelRoute, RateCard | None, datetime, int, int | None], None] | None = None) -> GatewayResult:
+               admit_operation: Callable[[ModelRoute, RateCard | None, datetime, int, int | None], None] | None = None,
+               replay_only: bool = False) -> GatewayResult:
         if admit_operation is not None and reserve_spend is not None:
             raise ValueError("Select one model admission path.")
         route = self._registry.get(route_id)
@@ -507,6 +508,8 @@ class ModelGateway:
                 raise OperationUncertainError(
                     f"operation {operation_key!r} on route {route_id!r} has an unknown "
                     "outcome; reconcile instead of resending")
+            if replay_only:
+                raise OperationUncertainError("No settled result is available for this exact request")
             now = self._now_fn()
             if self._registry.is_suspended(route_id) or not route.eligible(now):
                 raise RouteIneligibleError(

@@ -49,6 +49,7 @@ class LiteLLMRequestError(RuntimeError):
     def __init__(self, message: str, *, reason: str | None = None):
         super().__init__(message)
         self.reason = reason
+        self.json_diagnostic: dict[str, str | int | None] | None = None
 
 
 class LiteLLMRateLimitError(ProviderRateLimit, LiteLLMRequestError):
@@ -413,6 +414,11 @@ class LiteLLMResearchModels:
         try:
             parsed = self._parse(content, contract)
         except LiteLLMRequestError as error:
+            if error.json_diagnostic is not None:
+                error.json_diagnostic.update(
+                    structured_output=self.config.structured_output,
+                    finish_reason=usage.reported_finish_reason,
+                )
             record_rejection(content, contract, error, self._parse)
             raise
         return ModelResult(result=parsed, usage=usage)
@@ -432,8 +438,19 @@ class LiteLLMResearchModels:
             try:
                 data = json.loads(text)
             except json.JSONDecodeError as error:
-                raise LiteLLMRequestError(
-                    f"provider content is not valid JSON: {error}", reason="invalid_json") from error
+                rejection = LiteLLMRequestError(
+                    "provider content is not valid JSON", reason="invalid_json")
+                rejection.json_diagnostic = {
+                    "category": "json_syntax",
+                    "position": error.pos,
+                    "line": error.lineno,
+                    "column": error.colno,
+                }
+            else:
+                rejection = None
+            if rejection is not None:
+                # JSONDecodeError retains the original provider document.
+                raise rejection
         if isinstance(data, Mapping):
             try:
                 return contract.model_validate(data)

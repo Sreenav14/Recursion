@@ -168,6 +168,23 @@ class PythonPlanAuthorizationTests(TestCase):
         self.assertEqual(denied.exception.code, "PYTHON_AUTO_AUTHORIZATION_CHANGED")
 
 
+    def test_builder_reservation_boundary_after_two_accounted_calls(self):
+        from research.orchestration.objective_research import _budget_failure_details
+        from research.persistence.objective_model_calls import (
+            _validate_aggregate_request_budget, ObjectiveModelBudgetExceeded,
+        )
+        used = 7369 + 6143
+        estimated = 6800  # Synthetic next-call estimate, not a historical receipt.
+        cap = used + estimated
+        args = dict(local=True, metered=True, registered_revision=False, count=2,
+                    tokens=used, estimated_tokens=estimated)
+        _validate_aggregate_request_budget(ObjectiveModelBudget(max_calls=6, max_tokens=cap), {}, **args)
+        with self.assertRaises(ObjectiveModelBudgetExceeded) as denied:
+            _validate_aggregate_request_budget(ObjectiveModelBudget(max_calls=6, max_tokens=cap-1), {}, **args)
+        self.assertEqual(_budget_failure_details(denied.exception), {
+            "budget_gate": "aggregate_tokens", "token_budget": {
+                "accounted_tokens": used, "estimated_next_tokens": estimated, "authorized_max_tokens": cap-1}})
+
     def test_locked_admission_threshold_still_enforces_calls_and_nonlocal_caps(self):
         from research.persistence.objective_model_calls import (
             _validate_aggregate_request_budget, ObjectiveModelBudgetExceeded, PolicyDeniedError,

@@ -7,7 +7,6 @@ Candidate source is neither imported nor executed by this scorer.
 
 from hashlib import sha256
 import json
-from uuid import UUID
 
 from ..api.object_storage import ObjectRef
 from ..kernel import Scope

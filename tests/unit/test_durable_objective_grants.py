@@ -168,8 +168,9 @@ class DurableObjectiveGrantsTests(TestCase):
 
     def test_provider_worst_case_and_exact_context_must_fit_assigned_grant(self):
         self.provider_input_max = 1600
-        with self.assertRaisesRegex(ObjectiveModelBudgetExceeded, "specialist call or token"):
+        with self.assertRaisesRegex(ObjectiveModelBudgetExceeded, "specialist call or token") as caught:
             self.invoke()
+        self.assertEqual(caught.exception.gate.value, "specialist_tokens")
         self.provider_input_max = 1100
         self.runtime.gateway.operation_context_bytes.return_value = 1700
         with self.assertRaisesRegex(ObjectiveModelBudgetExceeded, "durable reasoning grant"):
@@ -226,3 +227,25 @@ class DurableObjectiveGrantsTests(TestCase):
             self.invoke()
         self.transport.assert_not_called()
 
+
+
+class ReviewedBuilderCheckpointVersionTests(TestCase):
+    def test_legacy_and_versioned_checkpoints_replay_without_crossing_versions(self):
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        from research.orchestration.objective_research import checkpointed_objective_study
+
+        params = dict(plan_id=uuid4(), plan={"objective": "Review the proof"},
+                      plan_sha256="a" * 64, share_findings=0, alive=lambda: True)
+        receipt = {"research_status": "reviewed"}
+        legacy, versioned = {}, {"reviewed_builder_prompt_version": 1}
+        for stored, changed in ((legacy, versioned), (versioned, legacy)):
+            with self.subTest(stored=stored):
+                saver = InMemorySaver()
+                with patch("research.orchestration.objective_research.conduct_objective_study",
+                           return_value=receipt) as conduct:
+                    self.assertEqual(checkpointed_objective_study(saver, "builder", **params, **stored), receipt)
+                    self.assertEqual(checkpointed_objective_study(saver, "builder", **params, **stored), receipt)
+                    with self.assertRaisesRegex(ValueError, "checkpoint or plan"):
+                        checkpointed_objective_study(saver, "builder", **params, **changed)
+                    conduct.assert_called_once()

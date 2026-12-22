@@ -286,6 +286,34 @@ class InvocationTests(unittest.TestCase):
             gateway.invoke(route.route_id, limited, scope=SCOPE, operation_key="bounded")
         self.assertEqual((adapter.calls, adapter.cap), (1, 300))
 
+
+    def test_reviewed_builder_legacy_replay_is_byte_sensitive(self):
+        import json
+        from research.orchestration.objective_research import WorkspaceSpecialistResult
+
+        class Adapter(CountingAdapter):
+            supports_output_override = True
+
+            def structured_with_usage(self, request):
+                return self.run_specialist_with_usage(TASK, BASELINE)
+
+        route = make_route("fake-builder", feature="specialist")
+        adapter = Adapter()
+        gateway = self._gateway(route, adapter)
+        legacy = '{"objective": "Measure \u03bc", "units": ["m", "s"]}'
+        request = GatewayRequest(kind="specialist", structured_input=legacy,
+                                 structured_contract=WorkspaceSpecialistResult, max_output_tokens=120)
+        first = gateway.invoke(route.route_id, request, scope=SCOPE, operation_key="old-builder")
+        payload = json.loads(legacy)
+        default = replace(request, structured_input=json.dumps(payload, ensure_ascii=False, separators=None))
+        self.assertEqual(default.structured_input.encode(), legacy.encode())
+        self.assertIs(gateway.invoke(route.route_id, default, scope=SCOPE, operation_key="old-builder"), first)
+        compact = replace(default, structured_input=json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+        self.assertEqual(json.loads(compact.structured_input), payload)
+        with self.assertRaises(OperationMismatchError):
+            gateway.invoke(route.route_id, compact, scope=SCOPE, operation_key="old-builder")
+        self.assertEqual(adapter.calls, 1)
+
     def test_replay_rejects_changed_request(self):
         route = make_route()
         adapter = CountingAdapter()

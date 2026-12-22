@@ -70,6 +70,7 @@ export function Home({ projectsOnly = false, onContinue }: {
       : err),
   });
 
+  const canContinue = Boolean(objective.trim() && scope.projectId && writable.some(workspace => workspace.id === scope.workspaceId));
   const fieldErrors = createError instanceof ApiError ? createError.fieldErrors() : {};
 
   return (
@@ -85,30 +86,37 @@ export function Home({ projectsOnly = false, onContinue }: {
           <header className="discovery-banner">
             <div className="min-w-0">
               <p className="eyebrow flex items-center gap-2"><Sparkles size={16} aria-hidden /> Research assistant</p>
-              <h1 className="workspace-title">What do you want to discover?</h1>
+              <h1 className="workspace-title">What would you like to research?</h1>
               <p className="max-w-lg text-sm leading-relaxed">Describe your goal. Review a proposed plan and any available cost estimates before your agents start work.</p>
             </div>
           </header>
           {(!catalog.data || !me.data || writable.length > 0) && <form className="grid gap-4 p-5 sm:px-7 sm:py-6" onSubmit={event => {
             event.preventDefault();
-            if (!objective.trim() || !scope.projectId || !writable.some(workspace => workspace.id === scope.workspaceId)) return;
+            if (!canContinue) return;
             onContinue?.({ ...scope, objective: objective.trim() });
             navigate(researchPath(scope));
           }}>
             <Field label="Research objective" htmlFor="home-objective">
               <Textarea id="home-objective" required rows={3} maxLength={1000} value={objective}
                 placeholder="What would you like to investigate, build, or improve?"
+                aria-describedby="home-objective-help"
+                onKeyDown={event => {
+                  if (event.key !== "Enter" || !(event.ctrlKey || event.metaKey) || event.nativeEvent.isComposing) return;
+                  event.preventDefault();
+                  if (canContinue) event.currentTarget.form?.requestSubmit();
+                }}
                 onChange={event => setObjective(event.target.value)} />
             </Field>
+            <p id="home-objective-help" className="text-xs text-muted">Refreshing clears this unsaved objective. Ctrl or Command + Enter continues to setup without starting research.</p>
             <div className="discovery-scope">
               <ResearchScopePicker scope={scope} onChange={setScope} workspaces={writable} writeable />
-              <Button type="submit" variant="primary" className="discovery-continue min-h-11" disabled={!objective.trim() || !scope.projectId}>
-                Continue to setup <ArrowRight size={16} aria-hidden />
+              <Button type="submit" variant="primary" className="discovery-continue min-h-11" disabled={!canContinue}>
+                Continue to plan setup <ArrowRight size={16} aria-hidden />
               </Button>
             </div>
             <p className="flex items-center gap-2 text-xs text-muted"><GitBranch size={14} aria-hidden /> You can attach a repository during setup.</p>
           </form>}
-          {catalog.data && me.data && !writable.length && <p className="p-5 text-sm text-muted">
+          {catalog.data && me.data && !writable.length && <p id="home-research-access" tabIndex={-1} className="p-5 text-sm text-muted">
             {workspaces.length ? "You have read-only access. Ask an owner for permission to create research plans."
               : "Create a workspace and a project to prepare your first research plan."}
           </p>}

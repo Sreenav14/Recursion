@@ -32,6 +32,10 @@ import { Dialog } from "./ui/Dialog";
 
 type Theme = "dark" | "light";
 
+function focusHomeStart() {
+  (document.getElementById("home-objective") ?? document.getElementById("home-research-access"))?.focus();
+}
+
 function useTheme(): [Theme, () => void] {
   const [theme, setTheme] = useState<Theme>(() =>
     typeof localStorage !== "undefined" &&
@@ -136,8 +140,9 @@ export function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const landing = pathname === "/";
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const focusObjectiveAfterDrawer = useRef(false);
+  const focusObjectiveRequested = useRef(false);
   const sidebarToggle = useRef<HTMLButtonElement>(null);
+  const drawerToggle = useRef<HTMLButtonElement>(null);
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("recursion-rail") === "collapsed");
   const [theme, toggleTheme] = useTheme();
   const [searchOpen, setSearchOpen] = useState(false);
@@ -157,6 +162,13 @@ export function AppShell({ children }: { children: ReactNode }) {
     window.addEventListener("keydown", open);
     return () => window.removeEventListener("keydown", open);
   }, []);
+
+  useLayoutEffect(() => {
+    if (landing && focusObjectiveRequested.current && !drawerOpen && !document.querySelector("dialog[open]")) {
+      focusObjectiveRequested.current = false;
+      focusHomeStart();
+    }
+  }, [landing, drawerOpen]);
 
   useEffect(() => {
     setDrawerOpen(false);
@@ -182,7 +194,8 @@ export function AppShell({ children }: { children: ReactNode }) {
   ];
   const section = destinations.find(item => item.to === pathname)?.label ??
     (pathname === "/settings" ? "Settings" : "Recursion");
-  const pageTitle = research ? "Research study" : project ? "Project" : searchWorkspaceId ? "Workspace"
+  const pageTitle = research ? "Research study" : project?.campaignId ? "Research campaign"
+    : matchPath("/w/:workspaceId/p/:projectId/research", pathname) ? "New research" : project ? "Project" : searchWorkspaceId ? "Workspace"
     : pathname === "/sample" ? "Sample workspace" : section;
   useEffect(() => {
     const originalTitle = document.title;
@@ -215,13 +228,17 @@ export function AppShell({ children }: { children: ReactNode }) {
         {pathname === "/" ? <Button variant="primary" className="rail-new" aria-label="New research" title={narrow ? "New research" : undefined}
           onClick={() => {
             if (drawerOpen) {
-              focusObjectiveAfterDrawer.current = true;
+              focusObjectiveRequested.current = true;
               setDrawerOpen(false);
             } else {
-              document.getElementById("home-objective")?.focus();
+              focusHomeStart();
             }
           }}><Plus size={16} aria-hidden />{!narrow && "New research"}</Button> :
-          <Link to="/" aria-label="New research" title={narrow ? "New research" : undefined} className={buttonClass("primary", "rail-new")}><Plus size={16} aria-hidden />{!narrow && "New research"}</Link>}
+          <Link to="/" aria-label="New research" onClick={event => {
+            if (!event.defaultPrevented && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+              focusObjectiveRequested.current = true;
+            }
+          }} title={narrow ? "New research" : undefined} className={buttonClass("primary", "rail-new")}><Plus size={16} aria-hidden />{!narrow && "New research"}</Link>}
         <div className="grid gap-1">
           {!narrow && <p className="eyebrow mb-1 px-3">Workspace</p>}
           {nav}
@@ -259,9 +276,11 @@ export function AppShell({ children }: { children: ReactNode }) {
 
       <Dialog open={drawerOpen} title="Navigation" onClose={() => setDrawerOpen(false)}
         onAfterClose={() => {
-          if (focusObjectiveAfterDrawer.current) {
-            focusObjectiveAfterDrawer.current = false;
-            document.getElementById("home-objective")?.focus();
+          if (focusObjectiveRequested.current) {
+            focusObjectiveRequested.current = false;
+            focusHomeStart();
+          } else if (drawerToggle.current?.getClientRects().length) {
+            drawerToggle.current.focus({ preventScroll: true });
           } else if (sidebarToggle.current?.getClientRects().length) {
             sidebarToggle.current.focus({ preventScroll: true });
           }
@@ -275,10 +294,11 @@ export function AppShell({ children }: { children: ReactNode }) {
         <header className="flex h-16 flex-none items-center gap-2 border-b border-line bg-rail px-3 sm:gap-3 sm:px-6">
           <Button
             variant="ghost"
+            ref={drawerToggle}
             aria-label={drawerOpen ? "Close navigation" : "Open navigation"}
             aria-expanded={drawerOpen}
             aria-haspopup="dialog"
-            className="min-h-9 px-2 min-[700px]:hidden"
+            className="shell-touch-control justify-center px-2 min-[700px]:hidden"
             onClick={() => setDrawerOpen((open) => !open)}
           >
             {drawerOpen ? <X size={18} /> : <Menu size={18} />}
@@ -296,7 +316,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-3">
             <Button variant="ghost" aria-label="Search research plans" title="Search research plans (Ctrl or Cmd + Shift + K)"
               aria-keyshortcuts="Control+Shift+K Meta+Shift+K"
-              className="shell-search" onClick={() => setSearchOpen(true)}>
+              className="shell-search shell-touch-control" onClick={() => setSearchOpen(true)}>
               <Search size={16} aria-hidden />
               <span className="hidden min-[900px]:inline">Search research</span>
               <kbd aria-hidden className="ml-auto hidden rounded border border-line bg-panel px-1.5 font-sans text-[11px] text-subtle min-[1050px]:inline">Ctrl Shift K</kbd>
@@ -304,7 +324,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             <Button
               variant="ghost"
               aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-              className="min-h-9 px-2"
+              className="shell-touch-control justify-center px-2"
               title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
               onClick={toggleTheme}
             >

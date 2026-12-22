@@ -65,6 +65,7 @@ _RESTRICTED_REASONS = {
     "object_evaluation_review_required": "An independent reviewer must approve the exact dataset, baseline, metric, and candidate before this run can queue.",
     "object_evaluation_proposal_missing": "This plan did not produce a valid evaluation proposal. Revise the plan before requesting experiment approval.",
     "object_candidate_missing": "No executable candidate was generated. Revise the implementation requirements before requesting experiment approval.",
+    "comparison_rejected": "The sandbox comparison did not produce a valid execution receipt. No independent score was recorded.",
     "verification_missing": "Execution ended without independently verified evidence.",
     "object_runtime_not_ready": "The object-backed runner and independent evaluator are not both ready for this approved image.",
     "object_workspace_not_approved": "The exact object-backed workspace comparison is not independently approved for this plan.",
@@ -501,7 +502,7 @@ class PostgresResearchRuns:
             limits = ResearchWorkLimits.model_validate(saved_limits) if saved_limits else None
             if objective_review and live:
                 payload = {"model_execution": approval.model_execution, "model_budget": limits_policy.model_dump(),
-                           "analysis_output_policy": "shared-v1", "study_memory_version": 2, "revision_policy": "evidence-v2",
+                           "analysis_output_policy": "shared-v1", "study_memory_version": 2, "revision_policy": "evidence-v3",
                            "model_runtime_sha256": model_runtime_sha256, "fetch_public_references": approval.fetch_public_references}
                 if ordinary_opt_out:
                     payload["local_investigation_metered_pin"] = _local_investigation_pin
@@ -513,6 +514,7 @@ class PostgresResearchRuns:
                     payload["automatic_restricted_execution"] = True
                 if python_intent:
                     payload["python_evaluation_draft"] = True
+                    payload["reviewed_builder_prompt_version"] = 1
                 limits = _live_study_limits(limits, limits_policy, restricted=approval.automatic_restricted_execution)
             investigation, experiment = (
                 queue._enqueue(cursor, f"research:{plan_id}:{lane}", _job_type(lane), payload).id
@@ -925,6 +927,13 @@ def run_fixture_job(connect, scope, owner, lane, *, objective_runtime=None, know
         job = queue._claim(cursor, owner, (job_type,), lease_seconds=120 if objective_runtime is not None else 60)
     if job is None:
         return False
+    # Claim has committed. This is a database lease receipt, not evidence
+    # that Kafka caused the claim or that an experiment ran.
+    try:
+        print(f"Research worker lease committed: workspace={ids[0]} project={ids[1]} "
+              f"job={job.id} attempt={job.attempt_count} fence={job.fencing_token}", flush=True)
+    except OSError:
+        pass  # An unavailable log sink must not strand a committed lease.
     followup_digest = job.payload.get("dependency_review_sha256") if lane == "investigation" else None
     if followup_digest is not None:
         lane = "specialist"
@@ -1005,20 +1014,28 @@ def run_fixture_job(connect, scope, owner, lane, *, objective_runtime=None, know
                         version = job.payload["study_memory_version"]
                         if type(version) is not int or version not in (1, 2):
                             raise PolicyDeniedError("Unsupported study memory version.")
+                    prompt_version = job.payload.get("reviewed_builder_prompt_version")
+                    if "reviewed_builder_prompt_version" in job.payload and (
+                        type(prompt_version) is not int or prompt_version != 1
+                    ):
+                        raise PolicyDeniedError("Unsupported reviewed builder prompt version.")
                     revision_policy = job.payload.get("revision_policy")
-                    if revision_policy not in (None, "evidence-v1", "evidence-v2"):
+                    if revision_policy not in (None, "evidence-v1", "evidence-v2", "evidence-v3"):
                         raise PolicyDeniedError("Unsupported research revision policy.")
                     study = dict(plan_id=plan_id, plan=plan, runtime=objective_runtime,
                         analysis_output_policy=job.payload.get("analysis_output_policy"),
                         share_findings=job.payload.get("study_memory_version", 0),
-                        evidence_revision=revision_policy in ("evidence-v1", "evidence-v2"),
-                        select_eligible_durable_followup=revision_policy == "evidence-v2",
+                        evidence_revision=revision_policy in ("evidence-v1", "evidence-v2", "evidence-v3"),
+                        select_eligible_durable_followup=revision_policy in ("evidence-v2", "evidence-v3"),
+                        rank_distinct_passages=revision_policy == "evidence-v3",
                         call=calls.invoke, gather=gather, collect_public=public,
                         budget=ObjectiveModelBudget.from_job(job.payload), alive=active)
                     def active_sources(excerpts):
                         return project_source_versions_active(
                             queue, scope, [source["version_id"] for source in excerpts])
 
+                    if prompt_version is not None:
+                        study["reviewed_builder_prompt_version"] = prompt_version
                     study["validate_memory_sources"] = active_sources
                     if checkpoint_dsn:
                         from ..orchestration.checkpoints import postgres_checkpointer

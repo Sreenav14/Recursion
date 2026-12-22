@@ -65,14 +65,14 @@ def verify_two_rounds(scope, plan_id, earlier, successor, *, parent_version):
         if (case_ref.bucket != "ar-benchmarks" or not _digest(case_ref.sha256)
                 or type(case_ref.size_bytes) is not int or not 1 <= case_ref.size_bytes <= env.resources.max_evaluation_bytes
                 or type(case_ref.version_id) is not str or not case_ref.version_id.isprintable()
-                or case_ref.version_id.lower() == "null" or not case_ref.key):
+                or not case_ref.version_id.strip() or case_ref.version_id.strip().lower() == "null" or not case_ref.key):
             raise ValueError("Missing exact immutable development case object.")
         spec = ResearchMetricSpec(claim["metric"], claim["k"])
         approval = ObjectMetricApproval(spec, scope, split, env.environment_sha256,
             claim["input_sha256"], claim["protected_cohort_sha256"], claim["runtime_version"],
             claim["baseline_version"], claim["candidate_version"], claim["baseline_receipt_sha256"],
             claim["candidate_receipt_sha256"], ranking_output_limit=claim.get("ranking_output_limit"))
-        if (type(result.samples) is not int or not 1 <= result.samples <= env.resources.max_evaluation_samples
+        if (type(claim.get("case_count")) is not int or type(result.samples) is not int or not 1 <= result.samples <= env.resources.max_evaluation_samples
                 or (result.metric, result.k, result.direction, result.samples) != (spec.metric, spec.k, spec.direction, claim["case_count"])
                 or not valid_metric_comparison(spec, result.baseline_score, result.candidate_score,
                                                result.candidate_minus_baseline, improvement=result.improvement)
@@ -90,7 +90,7 @@ def verify_two_rounds(scope, plan_id, earlier, successor, *, parent_version):
         pins = (round_.evaluation_contract_sha256, round_.feature_object_sha256, round_.baseline_contract_sha256,
                 approval.baseline_version, approval.environment_sha256, approval.input_sha256,
                 approval.protected_cohort_sha256, approval.development_split_id, approval.runtime_version,
-                spec, result.samples, approval.ranking_output_limit, case_ref)
+                spec, result.samples, approval.ranking_output_limit, case_ref, result.baseline_score)
         return pins, approval.candidate_version, receipts, (round_.comparison_id, round_.execution_job_id, evaluation)
 
     before, former, old_receipts, old_jobs = verify_round(earlier)

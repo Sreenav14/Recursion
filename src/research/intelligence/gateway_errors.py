@@ -1,6 +1,7 @@
 """Gateway outcome types shared by lightweight campaign runtimes."""
 
 from datetime import datetime
+from enum import StrEnum
 
 
 class GatewayError(Exception):
@@ -19,8 +20,27 @@ class PolicyDeniedError(GatewayError):
     """The spend policy refuses this route (e.g. metered under free_only)."""
 
 
+class ObjectiveBudgetGate(StrEnum):
+    UNSPECIFIED = "unspecified"
+    AGGREGATE_CALLS = "aggregate_calls"
+    AGGREGATE_TOKENS = "aggregate_tokens"
+    PROVIDER_INPUT_BOUND = "provider_input_bound"
+    SPEND = "spend"
+    SPECIALIST_CALLS = "specialist_calls"
+    SPECIALIST_TOKENS = "specialist_tokens"
+    SPECIALIST_CONTEXT = "specialist_context"
+    SPECIALIST_SLOTS = "specialist_slots"
+    ROUTE_CONTEXT = "route_context"
+    SYNTHESIS_RESERVE = "synthesis_reserve"
+
+
 class ObjectiveModelBudgetExceeded(PolicyDeniedError):
     """An objective has insufficient approved capacity for another call."""
+
+    def __init__(self, message, *, gate=ObjectiveBudgetGate.UNSPECIFIED, token_reservation=None):
+        super().__init__(message)
+        self.gate = ObjectiveBudgetGate(gate)
+        self.token_reservation = token_reservation
 
 
 class PricingError(GatewayError):

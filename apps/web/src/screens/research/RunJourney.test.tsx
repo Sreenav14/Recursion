@@ -24,6 +24,29 @@ it("explains a pending setup without inventing execution or a score", () => {
   expect(screen.queryByLabelText("Recorded run metrics")).not.toBeInTheDocument();
 });
 
+it.each([
+  ["invalid_structure", undefined, true],
+  ["invalid_json", undefined, true],
+  ["invalid_structure", "approved_package_builder_fallback", false],
+  ["model_budget_reached", undefined, false],
+] as const)("distinguishes a recorded planner failure (%s, %s) from a completed investigation", (reason, proposal_origin, blocked) => {
+  const run: ResearchRun = {
+    plan_id: "test", plan_sha256: "a".repeat(64), control_state: "running", control_revision: 1,
+    investigation: { status: "succeeded", attempt: 1, error: null, evidence: {
+      research_status: "awaiting_guidance", proposal_origin, model_limits: [{ stage: "planning", reason }],
+    } },
+    experiment: { status: "succeeded", attempt: 1, evidence: null, error: null },
+  };
+  render(<RunJourney run={run} path="/research/test" experimentRequested={false} />);
+  const stages = screen.getByRole("list", { name: "Research stages" });
+  const row = within(stages).getByText("Investigation").closest("li")!;
+  expect(row).toHaveTextContent(blocked ? "Blocked" : "Complete");
+  if (blocked) {
+    expect(screen.getByRole("heading", { name: "Investigation stopped: invalid model response" })).toBeVisible();
+    expect(row).not.toHaveTextContent("Results saved");
+  }
+});
+
 it("counts only independently verified iterations and never calls scoring complete early", () => {
   const lane = { status: "succeeded", attempt: 1, evidence: null, error: null } as const;
   const run: ResearchRun = {

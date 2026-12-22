@@ -53,6 +53,10 @@ it("resets to a changed URL scope and never silently broadens an unavailable sco
   fireEvent.click(screen.getByRole("button", { name: "Search" }));
   await screen.findByText(/0 matches for .*capacity/);
   expect(client.searchResearch).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+  expect(screen.getByRole("textbox", { name: "Objective or plan title" })).toHaveValue("");
+  expect(screen.getByRole("textbox", { name: "Objective or plan title" })).toHaveFocus();
+  expect(screen.queryByRole("region", { name: "Research search results" })).toBeNull();
 
   rerender(view("unavailable"));
   document.querySelector<HTMLDialogElement>("dialog")!.open = true;

@@ -53,10 +53,28 @@ def _comparison_text(objective, answers, constraints):
     return "\n".join(parts) if all(isinstance(value, str) for value in parts) else None
 
 
+def _conditional_reference(text):
+    # Match conditions governing the comparator, not an independent later
+    # instruction about what to do after the measured comparison.
+    for clause in re.split(r"[.!?;\n]", text):
+        introductions = [match.start() for pattern in (_TARGET_INTRO, _REFERENCE_DIRECTIVE, _ALTERNATE_COMPARISON)
+                         if (match := pattern.search(clause)) is not None]
+        if introductions and re.search(r"\b(?:if|unless|when|provided that|in case)\b",
+                                      clause[:min(introductions)], re.IGNORECASE):
+            return True
+        for pattern in (_REFERENCE_DIRECTIVE, _ALTERNATE_COMPARISON):
+            for match in pattern.finditer(clause):
+                tail = clause[match.end():].lstrip(" ,:")
+                if re.match(r"^(?:(?:and|but)\s+only\s+|only\s+)?"
+                            r"(?:if|unless|when|provided that|in case|once)\b", tail, re.IGNORECASE):
+                    return True
+    return False
+
+
 def requires_selected_reference(objective: str, answers=None, constraints=None) -> bool:
     """Keep an explicit comparator separate from an inferred reference."""
     text = _comparison_text(objective, answers, constraints)
-    if text is None or _EXCLUDED_REFERENCE.search(text):
+    if text is None or _EXCLUDED_REFERENCE.search(text) or _conditional_reference(text):
         return True
     targets = _explicit_targets(text)
     if _REFERENCE_MENTION.search(text):
@@ -124,7 +142,7 @@ def _explicit_targets(text):
 def generated_reference_intent(objective: str, answers=None, constraints=None, *, ranking: bool):
     """Resolve a narrow supported comparator or leave an explicit choice unresolved."""
     text = _comparison_text(objective, answers, constraints)
-    if text is None or _EXCLUDED_REFERENCE.search(text):
+    if text is None or _EXCLUDED_REFERENCE.search(text) or _conditional_reference(text):
         return None
     targets = _explicit_targets(text)
     if not targets:

@@ -101,6 +101,7 @@ it.each(["owner", "developer", "viewer"] as const)("keeps the project notebook a
   expect(next).toHaveAttribute("href", project + "/research");
   fireEvent.click(next);
   await waitFor(() => expect(notebook.getByRole("link", { name: "Draft in this project" })).toHaveAttribute("aria-current", "page"));
+  expect(document.title).toMatch(/^New research/);
   expect(fetchMock.mock.calls.every(([url]) => !String(url).includes("/projects/other"))).toBe(true);
 });
 it("does not request durable research history on a demo project", async () => {
@@ -262,4 +263,27 @@ it("offers an unauthenticated sample after local startup fails, without retrying
   expect(await screen.findByText("Sample workspace.")).toBeVisible();
   expect(window.location.pathname).toBe("/sample");
   expect(fetchMock).toHaveBeenCalledExactlyOnceWith("/_local/session", expect.objectContaining({ method: "POST" }));
+});
+
+it.each(["owner", "viewer"] as const)("focuses the available New research destination for a %s", async role => {
+  localRoute("/projects");
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = input.toString();
+    if (url === "/_local/session") return json({ token: "focus-test-token" });
+    if (url === "/api/v1/users/me") return json({ id: "researcher", workspace_ids: ["w"], workspace_roles: { w: role } });
+    return json({ items: [{ id: "w", name: "Research workspace" }], next_cursor: null });
+  }));
+  render(<App />);
+  const start = await screen.findByRole("link", { name: "New research" });
+  await screen.findByRole("link", { name: "Open Research workspace" });
+  start.focus();
+  fireEvent.click(start);
+  const destination = role === "owner"
+    ? await screen.findByRole("textbox", { name: "Research objective" })
+    : await screen.findByText(/you have read-only access/i);
+  expect(destination).toHaveFocus();
+  fireEvent.click(screen.getByRole("link", { name: "Projects" }));
+  fireEvent.click(screen.getByRole("link", { name: "Home" }));
+  expect(document.activeElement?.id).not.toBe(destination.id);
+
 });

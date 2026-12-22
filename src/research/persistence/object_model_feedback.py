@@ -138,6 +138,14 @@ def work_object_model_feedback(connect, scope, owner, checkpoint_context, *, obj
         nonlocal stage
         stage = boundary
 
+    def cancel_before_dispatch(error_code: Literal[
+            "object_revision_late_diagnostics", "object_revision_binding_unavailable",
+            "object_revision_request_changed"]):
+        if queue.finish(job.id, owner, job.fencing_token, "cancelled", error_code=error_code):
+            correlation, diagnostic_fence = _diagnostic_correlation(job.id, job.fencing_token)
+            logger.warning("Object model feedback cancelled before dispatch: reason=%s job_ref=%s fence=%s",
+                           error_code, correlation, diagnostic_fence)
+
     try:
         with queue._transaction() as cursor:
             cursor.execute("SELECT ar.lock_object_model_revision(%s,%s,%s,%s,%s,%s)",
@@ -148,12 +156,12 @@ def work_object_model_feedback(connect, scope, owner, checkpoint_context, *, obj
         if current is None or current is _PENDING_DIAGNOSTICS:
             error_code = ("object_revision_late_diagnostics" if current is _PENDING_DIAGNOSTICS
                           else "object_revision_binding_unavailable")
-            queue.finish(job.id, owner, job.fencing_token, "cancelled", error_code=error_code)
+            cancel_before_dispatch(error_code)
             return True
         stage = "prepare_revision_request"
         _, comparison, evaluation, operation, digest, args = _prepare(scope, current, objective_runtime)
         if job.operation_key != operation or digest != binding["request_sha256"]:
-            queue.finish(job.id, owner, job.fencing_token, "cancelled", error_code="object_revision_request_changed")
+            cancel_before_dispatch("object_revision_request_changed")
             return True
         calls = ObjectiveModelCalls(queue, scope, plan, job, owner, objective_runtime,
                                     metered_enabled=metered_enabled, object_revision=True, revision_diagnostic=diagnostic)

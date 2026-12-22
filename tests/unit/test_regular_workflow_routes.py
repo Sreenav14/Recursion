@@ -8,6 +8,15 @@ from research.development.primary_profile import regular_feature_for_write
 
 
 class RegularWorkflowRoutes(TestCase):
+    def test_replay_admission_matches_only_the_exact_post_route(self):
+        from research.api.primary_app import support_path
+
+        replay = "/research/objective-interpretation/replay"
+        self.assertTrue(support_path("POST", replay))
+        self.assertFalse(support_path("PATCH", replay))
+        self.assertFalse(support_path("POST", replay + "/extra"))
+        self.assertFalse(support_path("POST", replay.replace("replay", "retry")))
+
     def test_regular_workflow_blockers_are_specific_to_exact_methods_and_routes(self):
         item = uuid4()
         for method, route in (

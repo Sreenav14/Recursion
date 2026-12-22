@@ -10,7 +10,6 @@ from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager, nullcontext
 from typing import Any
 from urllib.parse import urlsplit
-from uuid import UUID, uuid4
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse

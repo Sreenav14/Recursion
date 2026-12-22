@@ -42,3 +42,33 @@ class ReferenceStagingPolicyTests(TestCase):
         self.assertFalse(allow("writer", "PutObject", dict(params, Key=key + ".json")))
         self.assertFalse(allow("writer", "PutObject", dict(params, Key=key.replace(str(self.scope.project_id), str(uuid4())))))
         self.assertFalse(allow("reader", "GetObject", dict(params, Bucket="ar-benchmarks", VersionId="version-1")))
+
+
+    def test_download_reader_defaults_to_deny_and_only_uses_exact_scope(self):
+        import json
+        from unittest.mock import patch
+        from research.development.reference_staging import build_reference_download_reader
+        from research.development.python_commissioning import import_scope_key
+        from research.development.python_storage_startup import PythonStorageStartup
+
+        key = import_scope_key(self.scope)
+        peer = Scope.parse(str(self.scope.workspace_id), str(uuid4()))
+        creds = {key: {"reference-stage-reader": ["reader", "test-only"],
+                       "reference-stage-writer": ["writer", "test-only"]}}
+        base = {"RECURSION_REFERENCE_STAGING_PROJECT_SCOPE": f"{self.scope.workspace_id}/{self.scope.project_id}"}
+        default = PythonStorageStartup((), {}, _reference_staging_credentials=creds)
+        opted = PythonStorageStartup((), {}, _reference_staging_credentials=creds,
+                                   _deliver_reference_download_reader=True)
+        default_env = base | default.worker_environment("api")
+        self.assertNotIn("RECURSION_REFERENCE_DOWNLOAD_KEYS", default_env)
+        self.assertNotIn("RECURSION_REFERENCE_DOWNLOAD_KEYS", opted.worker_environment("evaluation"))
+        factory = lambda *_: self.fail("unexpected client")
+        env = base | opted.worker_environment("api")
+        with patch("research.development.scoped_lab_python._scoped_store") as store:
+            self.assertIsNone(build_reference_download_reader(default_env, self.scope, factory))
+            self.assertIsNone(build_reference_download_reader(env, peer, factory))
+            mixed = env | {"RECURSION_REFERENCE_DOWNLOAD_KEYS": json.dumps({key: ["a", "b"], "another": ["c", "d"]})}
+            self.assertIsNone(build_reference_download_reader(mixed, self.scope, factory))
+            store.assert_not_called()
+            self.assertIs(build_reference_download_reader(env, self.scope, factory), store.return_value)
+            store.assert_called_once_with("reference-stage-reader", self.scope, ["reader", "test-only"], factory)

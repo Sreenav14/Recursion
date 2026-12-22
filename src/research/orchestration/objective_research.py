@@ -11,7 +11,9 @@ from uuid import UUID, uuid5
 
 from pydantic import Field, StringConstraints, ValidationError, model_validator
 
-from ..agents.resource_allocation import AgentResources, SpecialistRequirement, allocate_agent_resources, pack_agent_context
+from ..agents.resource_allocation import (
+    AgentContextTooLarge, AgentResources, SpecialistRequirement, allocate_agent_resources, pack_agent_context,
+)
 from ..evaluation.decision_rules import DecisionBenchmark, DecisionRule, evaluate_decision_rule
 from ..evaluation.python_contract_proposal import PythonEvaluationProposal
 from ..evaluation.restricted_feedback import RestrictedDevelopmentResult
@@ -20,7 +22,7 @@ from ..intelligence.gateway import (
     GatewayRequest, PLAN_MAX_OUTPUT_TOKENS, STRUCTURED_SPECIALIST_MAX_OUTPUT_TOKENS, WORKSPACE_OUTPUT_CEILING,
 )
 from ..intelligence.gateway_errors import (
-    GatewayError, ObjectiveModelBudgetExceeded, OperationMismatchError, OperationUncertainError,
+    GatewayError, ObjectiveBudgetGate, ObjectiveModelBudgetExceeded, OperationMismatchError, OperationUncertainError,
     ProviderDispatchError, ProviderRateLimit,
     QuotaExhausted, RejectedModelResponse, RETRYABLE_RESPONSE_REASONS,
 )
@@ -418,6 +420,28 @@ def _symbolic_request_audits(specialist_id, finding):
             for index, pair in enumerate(finding.symbolic_checks, 1)]
 
 
+def _reviewed_workspace_json_instruction():
+    return (
+        "Return one complete JSON object with one approach and its workspace, not Markdown. "
+        "File content is a JSON string: escape line breaks, double quotes and backslashes; "
+        "do not include raw newlines inside a quoted string. Keep the entrypoint and all required source "
+        "complete, omit optional files if unnecessary, and keep metadata brief. Do not change approved inputs, "
+        "runtime, baseline, output order or scoring rules."
+    )
+
+
+def _reviewed_workspace_retry_instruction(reason):
+    if reason not in ("invalid_json", "output_truncated", "empty_output", "invalid_structure"):
+        raise ValueError("Unsupported workspace retry reason")
+    return {
+        "invalid_json": "The previous response was not valid JSON. Generate a new complete JSON object. ",
+        "output_truncated": "The previous response was truncated. Use short descriptions and omit optional files before shortening source needed to run. ",
+        "empty_output": "The previous response was empty. Return the complete required JSON object. ",
+        "invalid_structure": "The previous response did not match the schema. Preserve every required field and its declared type. ",
+    }[reason]
+
+
+
 class WorkspaceApproach(ProposedApproach):
     workspace: ExperimentalWorkspace
 
@@ -434,7 +458,14 @@ def matches_evidence_quote(quote, excerpt):
 
 
 def audit_approach(approach, sources):
-    by_id = {source["id"]: source["excerpt"] for source in sources}
+    by_id = {}
+    for source in sources:
+        identity, excerpt = source["id"], source["excerpt"]
+        if identity not in by_id:
+            by_id[identity] = excerpt
+        elif by_id[identity] != excerpt:
+            # A reused source ID cannot establish which text was cited.
+            by_id[identity] = None
     matches = []
     for claim in approach.claims:
         source = by_id.get(claim.evidence_id)
@@ -454,7 +485,7 @@ def audit_approach(approach, sources):
     }
 
 
-def prioritize_hypotheses(runs, criteria):
+def prioritize_hypotheses(runs, criteria, *, rank_distinct_passages=False):
     """Coalesce only duplicate proposals. Shared keywords can hide opposite conclusions."""
     def terms(value):
         return set(re.findall(r"[a-z0-9]{4,}", value.lower()))
@@ -467,11 +498,16 @@ def prioritize_hypotheses(runs, criteria):
             proposed.update(agent_id=agent, matching_quotes=audit["matching_quotes"],
                 measurable=bool(getattr(candidate, "workspace", None) or candidate.decision_expression or candidate.decision_rule),
                 criterion_overlap=len(goals & terms(f"{candidate.hypothesis} {candidate.proposed_test}")))
+            if rank_distinct_passages:
+                proposed["distinct_matched_passages"] = len({
+                    (claim["evidence_id"], " ".join(claim["quote"].split()))
+                    for claim in audit["claims"] if claim["quote_matched"] is True
+                })
             identity = fingerprint(candidate.model_dump(mode="json", exclude={"title", "claims"}))
             groups.setdefault(identity, []).append(proposed)
 
     def rank(item):
-        return (item["matching_quotes"], item["measurable"], item["criterion_overlap"])
+        return (item.get("distinct_matched_passages", item["matching_quotes"]), item["measurable"], item["criterion_overlap"])
 
     prioritized = []
     for variants in groups.values():
@@ -519,9 +555,12 @@ def checkpointed_objective_study(checkpointer, thread_id, *, collect_public=None
 
     plan_id = str(study.get("plan_id", ""))
     authority_inputs = [plan_id, plan_sha256 if plan_sha256 is not None else study.get("plan")]
-    pinned_followup_policy = study.get("select_eligible_durable_followup") is True
+    distinct_passage_policy = study.get("rank_distinct_passages") is True
+    pinned_followup_policy = study.get("select_eligible_durable_followup") is True or distinct_passage_policy
     if pinned_followup_policy:
-        authority_inputs.append("evidence-v2")
+        authority_inputs.append("evidence-v3" if distinct_passage_policy else "evidence-v2")
+    if study.get("reviewed_builder_prompt_version") is not None:
+        authority_inputs.append({"reviewed_builder_prompt_version": study["reviewed_builder_prompt_version"]})
     authority = fingerprint(authority_inputs)
 
     def check_lease():
@@ -755,9 +794,29 @@ def checkpointed_restricted_feedback(
     return completed["decision"]
 
 
+def _budget_failure_details(error):
+    if not isinstance(error, ObjectiveModelBudgetExceeded):
+        return {}
+    details = {"budget_gate": error.gate.value}
+    reservation = error.token_reservation
+    if (error.gate is ObjectiveBudgetGate.AGGREGATE_TOKENS and type(reservation) is tuple
+            and len(reservation) == 3 and all(type(n) is int and 0 <= n < 2**63 for n in reservation)):
+        used, requested, ceiling = reservation
+        if used + requested > ceiling:
+            details["token_budget"] = {"accounted_tokens": used, "estimated_next_tokens": requested,
+                                       "authorized_max_tokens": ceiling}
+    cause = error.__cause__
+    if (error.gate is ObjectiveBudgetGate.ROUTE_CONTEXT and isinstance(cause, AgentContextTooLarge)
+            and type(cause.required_chars) is int and type(cause.limit_chars) is int
+            and 0 < cause.limit_chars < cause.required_chars):
+        details["context_size"] = {"required_chars": cause.required_chars, "limit_chars": cause.limit_chars}
+    return details
+
+
 def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budget=None, collect_public=None,
                             acquired=None, analysis_output_policy=None, share_findings=False, validate_memory_sources=None,
-                            evidence_revision=False, select_eligible_durable_followup=False):
+                            evidence_revision=False, select_eligible_durable_followup=False, rank_distinct_passages=False,
+                            reviewed_builder_prompt_version=None):
     source_only = bool(_source_only_urls(plan))
     saved_review = plan.get("objective_understanding")
     review = ReviewedObjective.model_validate(saved_review) if saved_review is not None else None
@@ -861,6 +920,12 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
             f" Requested ceilings (never assume more): {limits.vcpus} vCPU, {limits.cpu_seconds}s CPU, "
             f"{limits.command_seconds}s command, {limits.address_space_bytes} bytes address space, "
             f"{limits.max_prediction_bytes} bytes predictions."
+            " Bound worst-case work on the full approved input before choosing an implementation. "
+            "Estimate total work, including tuning, validation, refitting and final predictions. "
+            "Do not rerun an identical expensive computation for each configuration; reuse shared intermediates. "
+            "Keep tuning grids small enough for the approved command and CPU limits. "
+            "If the approach cannot plausibly finish within these ceilings, choose a simpler method "
+            "consistent with the objective or report the limitation; do not change the evaluation."
         )
     compact_approved_plan = selector is not None and specialist_policy is None
     # Paid automatic scalar trials get one concise attempt per stage. Do not
@@ -917,6 +982,8 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
             "Do not invent scores, request labels or cite case data as an external source.")
     def ask(kind, route, operation, payload, contract, cap, *, assignment=None, record_sources=None,
             retry_shorter=True, retry_reasons=RETRYABLE_RESPONSE_REASONS):
+        compact_json = (reviewed_builder_prompt_version == 1 and kind == "specialist"
+                        and review is not None and "workspace_request" in payload)
         grant = grants.get(assignment["id"]) if assignment is not None else None
         call_cap = min(grant.model_calls, grant.model_tokens) if grant is not None else None
         # Leave room for approved provider input when the same grant bounds
@@ -942,27 +1009,33 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
             if grant is not None:
                 used = local_requests.get(assignment["id"], 0)
                 if used >= call_cap:
-                    raise ObjectiveModelBudgetExceeded("No remaining specialist model calls in its reasoning grant.")
+                    raise ObjectiveModelBudgetExceeded(
+                        "No remaining specialist model calls in its reasoning grant.", gate=ObjectiveBudgetGate.SPECIALIST_CALLS)
                 measure = getattr(getattr(runtime, "gateway", None), "operation_context_bytes", None)
                 try:
                     instructions = pack_agent_context(instructions, max_bytes=grant.context_bytes,
                         optional_sequences=("shared_memory", "evidence", "earlier_audit"),
-                        max_text_chars=18_000, measure_bytes=(
+                        max_text_chars=18_000, compact_json=compact_json, measure_bytes=(
                             (lambda text: measure(route, request(text))) if callable(measure) else None
                         ))
                 except ValueError as error:
-                    raise ObjectiveModelBudgetExceeded("Specialist context exceeds its approved reasoning grant.") from error
+                    raise ObjectiveModelBudgetExceeded(
+                        "Specialist context exceeds its approved reasoning grant.", gate=ObjectiveBudgetGate.SPECIALIST_CONTEXT) from error
             elif share_findings and kind == "specialist":
                 try:
                     instructions = pack_agent_context(instructions, max_bytes=4 * 18_000,
-                        max_text_chars=18_000, optional_sequences=("shared_memory", "evidence", "earlier_audit"))
+                        max_text_chars=18_000, optional_sequences=("shared_memory", "evidence", "earlier_audit"),
+                        compact_json=compact_json)
                 except ValueError as error:
-                    raise ObjectiveModelBudgetExceeded("Required specialist context exceeds the route limit.") from error
+                    raise ObjectiveModelBudgetExceeded(
+                        "Required specialist context exceeds the route limit.", gate=ObjectiveBudgetGate.ROUTE_CONTEXT) from error
             with request_count_lock:
                 if budget.max_calls is not None and requests_started >= budget.max_calls:
-                    raise ObjectiveModelBudgetExceeded("The approved objective model call limit was reached.")
+                    raise ObjectiveModelBudgetExceeded(
+                        "The approved objective model call limit was reached.", gate=ObjectiveBudgetGate.AGGREGATE_CALLS)
                 if kind == "specialist" and reserve_synthesis_call and requests_started >= budget.max_calls - 1:
-                    raise ObjectiveModelBudgetExceeded("The last model call is reserved for the final answer.")
+                    raise ObjectiveModelBudgetExceeded(
+                        "The last model call is reserved for the final answer.", gate=ObjectiveBudgetGate.SYNTHESIS_RESERVE)
                 requests_started += 1
                 output_tokens_started += max_output
             if grant is not None:
@@ -972,7 +1045,8 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
                 if "shared_memory" in instructions:
                     handoffs[key] = {"operation_id": key, "specialist_id": operation,
                         "entry_ids": [entry["id"] for entry in instructions["shared_memory"]]}
-            return call(route, key, request(json.dumps(instructions, ensure_ascii=False)))
+            return call(route, key, request(json.dumps(
+                instructions, ensure_ascii=False, separators=(",", ":") if compact_json else None)))
 
         try:
             return send(operation, payload)
@@ -980,6 +1054,12 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
             reason = model_stop_reason(error)
             if not retry_shorter or reason not in retry_reasons:
                 raise
+            retry_fields = []
+            if kind == "plan" and reason == "invalid_structure":
+                from ..intelligence.rejected_output_replay import diagnostics
+                retry_fields = diagnostics(error, contract)
+                if not retry_fields and error.__cause__ is not None:
+                    retry_fields = diagnostics(error.__cause__, contract)
             if operation == "synthesis":
                 if budget.max_calls is not None and requests_started >= budget.max_calls:
                     raise
@@ -989,6 +1069,10 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
                         raise
         # A new scoped operation requests a smaller response; any uncertain attempt stays untouched.
         response_retries[operation] = {"operation_id": operation, "reason": reason, "status": "attempted"}
+        if retry_fields:
+            response_retries[operation]["schema_diagnostics"] = [
+                {**item, "count": min(item["count"], 99)} for item in retry_fields[:8]
+            ]
         compact = {"response_instruction": "Return the shortest valid JSON. Give one result, use short fields, and omit optional details."} | payload
         if operation == "synthesis":
             compact["response_instruction"] = (
@@ -1011,11 +1095,16 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
         else:
             compact["evidence"] = compact["evidence"][:2]
             if "workspace_request" in compact:
-                compact["workspace_request"] += (
-                    " Keep the implementation complete; remove only redundant source and test content."
-                    if selector is not None else
-                    " Use only the essential source and test files, no more than 25 lines total.")
-        result = send(f"{operation}:concise", compact)
+                if selector is not None:
+                    compact["response_instruction"] = _reviewed_workspace_retry_instruction(reason)
+                else:
+                    compact["workspace_request"] += (
+                        " Use only the essential source and test files, no more than 25 lines total.")
+        try:
+            result = send(f"{operation}:concise", compact)
+        except ObjectiveModelBudgetExceeded as error:
+            response_retries[operation].update(status="budget_denied", budget_gate=error.gate.value)
+            raise
         response_retries[operation]["status"] = "succeeded"
         return result
 
@@ -1170,8 +1259,17 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
             plan_payload["task"] += (
                 " Prioritize missing required resources in specialist questions. Describe a feasible fallback "
                 "for each blocked check without changing the reviewed criteria or assuming extra permissions.")
-        if source_interface_instruction:
-            plan_payload["max_characters_per_field"] = _plan_character_limits(proposal_contract.model_json_schema())
+        limits = _plan_character_limits(proposal_contract.model_json_schema())
+        if "max_characters_per_field" not in plan_payload:
+            plan_payload["max_characters_per_field"] = limits
+        plan_payload["task"] += (
+            f" Each entry in questions must be at most {limits['questions[]']} characters; "
+            "write a short question about one decision rather than repeating the objective or full constraints. "
+            f"Each entry in success_criteria must be at most {limits['success_criteria[]']} characters. "
+            "Use concise check labels rather than copying long criteria verbatim; these labels do not replace "
+            "the full saved success criteria. Put necessary detail in interpretation or methodology. "
+            "Keep the objective and constraints authoritative and put necessary detail in interpretation or methodology."
+        )
         planning_stop = None
         planning_diagnostics = []
         reviewed_builder_fallback = False
@@ -1304,10 +1402,17 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
                 "a package is installed unless explicitly approved. Match the approved workload, baseline, "
                 "metric and threshold. Never embed credentials, protected inputs or claims of execution. "
                 "If given a parent, revise its files and explain the change in the hypothesis. "
-                "Keep descriptions short and return a single JSON object."
+                + _reviewed_workspace_json_instruction()
             )
             workspace_context["approved_python_package_selector"] = selector
-            workspace_context["approved_resource_requirements"] = approved_requirements_context
+            # The full execution contract below already carries these exact typed rows.
+            # Reference their IDs to distinguish approved bindings from planner proposals.
+            if execution_requirements and all(
+                item in execution_requirements.requirements for item in approved_requirements
+            ):
+                workspace_context["approved_resource_requirement_ids"] = [item.id for item in approved_requirements]
+            else:
+                workspace_context["approved_resource_requirements"] = approved_requirements_context
             workspace_context["workspace_request"] += guest_contract
         if requirement_receipt is not None:
             workspace_context["objective_execution_requirements"] = requirement_receipt["requirements"]
@@ -1380,7 +1485,8 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
                 "The application evaluates supported pairs without executing code or using a sandbox. "
                 "Do not predict verdicts in place of submitting expression pairs."} if requested_symbolic else {}),
             "objective": plan["objective"], "specialist": spec.model_dump(exclude={"resource_request"}),
-            "criteria": criteria,
+            # A reviewed workspace already receives the authoritative criteria in its saved interpretation.
+            **({"criteria": criteria} if review is None or not generate_workspace else {}),
             **({"methodology": proposal.methodology} if getattr(proposal, "methodology", None) else {}),
             **({"needs": [item.model_dump() for item in proposal.needs]} if isinstance(proposal, InvestigationProposal) else {}),
             "constraints": plan.get("constraints", []), **review_context,
@@ -1458,7 +1564,8 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
                 if not reason:
                     first_failure = first_failure or error
                 failures.append(assignments[identity] | {"status": "skipped" if reason else "failed",
-                                "error": type(error).__name__, "failure_reason": reason})
+                                "error": type(error).__name__, "failure_reason": reason,
+                                **_budget_failure_details(error)})
         if not runs and first_failure:
             raise first_failure
 
@@ -1593,7 +1700,8 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
             identity = assignment_id(child_index)
             reason = model_stop_reason(error)
             failures.append(assignments[identity] | {"status": "skipped" if reason else "failed",
-                            "error": type(error).__name__, "failure_reason": reason})
+                            "error": type(error).__name__, "failure_reason": reason,
+                                **_budget_failure_details(error)})
             break
         runs.append(followup_run)
         record_workspace(followup_run, parent["version_sha256"] if parent else None)
@@ -1710,9 +1818,10 @@ def conduct_objective_study(*, plan_id, plan, runtime, call, gather, alive, budg
     limits = ([{"reason": planning_stop, "stage": "planning",
                 **({"schema_diagnostics": planning_diagnostics} if planning_diagnostics else {})}]
               if planning_stop else []) + [
-        {"reason": item["failure_reason"], "stage": "specialist", "role": item["role"]}
+        {"reason": item["failure_reason"], "stage": "specialist", "role": item["role"],
+         **{key: item[key] for key in ("budget_gate", "context_size") if key in item}}
         for item in failures if item["failure_reason"]]
-    hypotheses = prioritize_hypotheses(runs, criteria)
+    hypotheses = prioritize_hypotheses(runs, criteria, rank_distinct_passages=rank_distinct_passages)
     synthesis = {}
     synthesis_incomplete = synthesis_applicable and not runs
     if synthesis_applicable and runs:

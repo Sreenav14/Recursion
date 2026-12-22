@@ -1,7 +1,6 @@
 """Independent EVI-01 blind packet assembly from exact role-scoped object versions."""
 
 import argparse
-import json
 import os
 import sys
 from pathlib import Path

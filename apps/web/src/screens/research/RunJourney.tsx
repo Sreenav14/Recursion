@@ -159,7 +159,15 @@ export function RunJourney({ run, review, setupDetail, path, experimentRequested
         : setup.status === "ready" ? "Dataset registered. Waiting for the revised plan."
           : "Waiting for the importer. This page checks for updates automatically.";
   }
-  const study = { label: "Investigation", view: "agents" as const, ...describeLane(run?.investigation) };
+  const studyEvidence = run?.investigation.evidence;
+  const invalidPlanner = run?.investigation.status === "succeeded" &&
+    studyEvidence?.research_status === "awaiting_guidance" &&
+    studyEvidence.proposal_origin !== "approved_package_builder_fallback" &&
+    records(studyEvidence.model_limits).some(limit => limit.stage === "planning" &&
+      (limit.reason === "invalid_structure" || limit.reason === "invalid_json"));
+  const study: Step = { label: "Investigation", view: "agents", ...describeLane(run?.investigation),
+    ...(invalidPlanner ? { state: "blocked", headline: "Investigation stopped: invalid model response",
+      detail: "The planner did not return a usable response. Inspect the saved investigation before retrying." } : {}) };
   const criteria = { label: "Criteria review", view: "experiments" as const, ...describeLane(run?.experiment) };
   const [sandbox, score] = executionSteps(run);
   // Older registered routes don't have Python review rows. An observed admitted

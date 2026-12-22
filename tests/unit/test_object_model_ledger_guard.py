@@ -141,3 +141,24 @@ class ObjectModelLedgerGuardTests(TestCase):
             with self.assertRaisesRegex(PolicyDeniedError, "approved data envelope"):
                 self.ledger(object_revision=True).invoke("approved", self.operation, request)
         self.runtime.gateway.operation_digest.assert_not_called()
+
+
+
+class BuilderJsonDiagnosticTests(TestCase):
+    def test_receipt_metadata_is_bounded_and_does_not_keep_provider_bytes(self):
+        from research.intelligence.litellm_adapter import LiteLLMRequestError
+        from research.persistence.objective_model_calls import _builder_json_diagnostic
+
+        error = LiteLLMRequestError("fixed rejection", reason="invalid_json")
+        raw = {"category": "json_syntax", "position": 42, "line": 2, "column": 6,
+               "structured_output": "schema", "finish_reason": "stop", "provider_body": "private"}
+        error.json_diagnostic = raw
+        expected = {k: v for k, v in raw.items() if k != "provider_body"}
+        self.assertEqual(_builder_json_diagnostic(error), expected)
+        for position in (-1, True, 1_048_577, "private"):
+            error.json_diagnostic = raw | {"position": position}
+            self.assertIsNone(_builder_json_diagnostic(error))
+        error.json_diagnostic = raw | {"finish_reason": "private", "structured_output": "private"}
+        self.assertEqual(set(_builder_json_diagnostic(error)), {"category", "position", "line", "column"})
+        error.reason = "invalid_structure"
+        self.assertIsNone(_builder_json_diagnostic(error))

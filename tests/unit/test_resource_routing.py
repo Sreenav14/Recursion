@@ -54,6 +54,22 @@ class RoutingTests(TestCase):
         self.assertEqual(prepared_dataset_needs(needs, study), {0})
         self.assertFalse(prepared_dataset_needs(needs, {"development_dataset": dataset}))
 
+    def test_prepared_label_match_is_not_proof_of_satisfied_data_constraint(self):
+        from research.orchestration.resource_routing import prepared_dataset_needs
+
+        need = SimpleNamespace(
+            kind="development_dataset", resource="Orchid temperature dataset",
+            purpose="Use only the 2010 release, not the 2020 release.", required=True,
+        )
+        study = {
+            "development_dataset": {"version_id": str(uuid4()),
+                                    "verified_source": "Orchid temperature dataset 2020"},
+            "approved_python_package_selector": {"id": "approved"},
+        }
+        # Characterize the label heuristic, not valid satisfaction: it cannot
+        # justify dropping an evidence follow-up that checks the release.
+        self.assertEqual(prepared_dataset_needs([need], study), {0})
+
     def test_assigned_sources_precede_unrelated_hits_preserving_caps(self):
         internal = [{"id": i} for i in "abcd"]
         public = [{"id": "public"}]

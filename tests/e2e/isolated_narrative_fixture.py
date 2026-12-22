@@ -6,7 +6,9 @@ import json
 from types import SimpleNamespace
 
 from research.kernel.research_contracts import ObjectiveInterpretation, ObjectiveInterpretationView, ReviewedObjective
-from research.orchestration.objective_research import InvestigationMethod, ObjectiveSynthesis, SpecialistResult
+from research.orchestration.objective_research import (
+    InvestigationMethod, ObjectiveSynthesis, SpecialistResult, _plan_character_limits,
+)
 
 
 MODEL = "test/isolated-euler-fixture"
@@ -42,7 +44,7 @@ _REVIEW = ReviewedObjective(interpretation=ObjectiveInterpretationView(
     **_RESPONSES[ObjectiveInterpretation], declared_constraints=[CONSTRAINT])).model_dump(mode="json")
 _COMMON = {"task", "objective", "constraints", "objective_understanding"}
 _FIELDS = {
-    InvestigationMethod: _COMMON | {"experiment", "prior_outcome", "resource_matches"},
+    InvestigationMethod: _COMMON | {"experiment", "prior_outcome", "resource_matches", "max_characters_per_field"},
     SpecialistResult: _COMMON | {"specialist", "criteria", "methodology", "experiment", "experiment_instruction",
                                  "evidence", "earlier_audit"},
     ObjectiveSynthesis: _COMMON | {"criteria", "open_gaps", "methodology", "specialist_notes", "evidence", "citation_audit"},
@@ -75,6 +77,9 @@ def fixed_narrative_completion(**request):
         elif (set(authored) - _FIELDS[contract] or authored.get("objective_understanding") != _REVIEW
                 or any(authored.get(key) for key in ("experiment", "prior_outcome", "resource_matches", "evidence",
                                                      "earlier_audit"))):
+            raise ValueError
+        if (contract is InvestigationMethod and authored.get("max_characters_per_field")
+                != _plan_character_limits(contract.model_json_schema())):
             raise ValueError
     except (AttributeError, IndexError, KeyError, TypeError, ValueError):
         raise ValueError("The narrative fixture requires its exact no-code objective and unbound inputs.") from None

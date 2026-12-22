@@ -3,12 +3,13 @@ import { useEffect, useRef, useState } from "react";
 import { ResourceNeeds } from "./ObjectivePreview";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, Bot, Box, CheckCircle2, Clock3, Code2, Download, FileText, FlaskConical, House, Library, LineChart, Network, Search } from "lucide-react";
-import { useDevelopmentInputAvailability } from "../../api/queries";
+import { useArtifacts, useDatasets, useDevelopmentInputAvailability } from "../../api/queries";
 import { useSession } from "../../api/session";
 import { saveVerifiedDownload } from "../../api/client";
 import { Button, buttonClass } from "../../components/ui/Button";
 import { Dialog } from "../../components/ui/Dialog";
 import { Field, Input, Textarea } from "../../components/ui/Input";
+import { Select } from "../../components/ui/Select";
 import { Notice, ProblemNotice } from "../../components/ui/Notice";
 import { Tabs } from "../../components/ui/Tabs";
 import { researchPath, type AutomaticSetupBlocker, type ObjectiveModelBudget, type ResearchLane, type ResearchPlan, type ResearchRunAction } from "../../lib/research";
@@ -29,6 +30,8 @@ import { researchHistoryKey } from "./ResearchHistory";
 import { RepositoryAttachment, useRepositoryAttachment } from "./RepositoryAttachment";
 
 import { ExperimentLaboratory, FixtureOutcome, ResearchOutcome, SandboxRecords, researchRecordPath, studyApproaches } from "./ResearchExperimentStudio";
+
+const approvalAttempts = new Map<string, "pending" | "uncertain">();
 
 const tabs = [
   { id: "activity", label: "Overview", icon: House }, { id: "agents", label: "Agents", icon: Network },
@@ -424,6 +427,8 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [confirmRegisteredCancel, setConfirmRegisteredCancel] = useState<string>();
   const [revisionDraft, setRevisionDraft] = useState<string | null>(null);
+  const [revisionDataset, setRevisionDataset] = useState("");
+  const [revisionBaseline, setRevisionBaseline] = useState("");
   const [guidanceConstraint, setGuidanceConstraint] = useState("");
   const [guidanceReference, setGuidanceReference] = useState("");
   const [guidanceWorkspace, setGuidanceWorkspace] = useState(false);
@@ -469,12 +474,33 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
     queryKey: reviewKey,
     queryFn: ({ signal }) => client.getPythonPlanReview(scope, plan.id, signal),
     enabled: pythonEvaluation && !archived && !plan.superseded_by_id,
-    refetchInterval: query => query.state.data?.dataset_setup?.successor_plan_id ? false :
+    refetchInterval: query => deniedScopedRead(query.state.error) || query.state.data?.dataset_setup?.successor_plan_id ? false :
       query.state.data?.status === "pending" ||
       query.state.data?.automatic_start === "authorized" ? 5000 : false,
   });
   const [pythonPublicConsent, setPythonPublicConsent] = useState("");
   const pythonPublicKey = JSON.stringify([scope.workspaceId, scope.projectId, plan.id, plan.revision, plan.plan_sha256]);
+  const [, renderApprovalState] = useState(0);
+  const approvalState = approvalAttempts.get(pythonPublicKey);
+  async function submitApproval(send: () => Promise<unknown>) {
+    if (approvalAttempts.has(pythonPublicKey)) return;
+    approvalAttempts.set(pythonPublicKey, "pending");
+    renderApprovalState(value => value + 1);
+    try {
+      await send();
+      approvalAttempts.delete(pythonPublicKey);
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.status < 400 || error.status >= 500 || error.status === 408) {
+        approvalAttempts.set(pythonPublicKey, "uncertain");
+        void cache.invalidateQueries({ queryKey: reviewKey, exact: true });
+        void cache.invalidateQueries({ queryKey: key, exact: true });
+      } else {
+        approvalAttempts.delete(pythonPublicKey);
+      }
+    } finally {
+      renderApprovalState(value => value + 1);
+    }
+  }
   const canReadPythonReferences = canApprove && !pythonReview.isError && pythonPublicReferenceConsentAvailable === true && publicReferencesEnabled === true && !plan.restricted_contract &&
     !plan.fixture_sha256 && !archived && !plan.superseded_by_id;
   useEffect(() => { setPythonPublicConsent(""); }, [pythonPublicKey, canReadPythonReferences]);
@@ -640,7 +666,8 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
   const revise = useMutation({
     mutationFn: ({ objective, snapshotId, adoptSpecialistScope = false, guidance }: {
       objective: string; snapshotId?: string; adoptSpecialistScope?: boolean;
-      guidance?: { constraints?: string[]; external_references?: string[]; generate_workspace?: boolean };
+      guidance?: { constraints?: string[]; external_references?: string[]; generate_workspace?: boolean;
+        dataset_version_id?: string; reference_baseline_artifact_id?: string };
     }) => revisionAction.run(
       `revise:${scope.workspaceId}:${scope.projectId}:${plan.id}:${plan.plan_sha256}:${JSON.stringify([objective, snapshotId, adoptSpecialistScope, guidance])}`,
       key => guidance ? client.reviseResearchPlan(scope, plan, objective, key, snapshotId, adoptSpecialistScope, guidance)
@@ -678,6 +705,17 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
     onSettled: () => { void cache.invalidateQueries({ queryKey: key, exact: true }); },
   });
   const currentRun = run.data;
+  const canBindInputs = canApprove && canControl && !archived && !plan.superseded_by_id &&
+    !plan.fixture_sha256 && !plan.linked_campaign_id && !plan.objective_review_pending &&
+    run.data === null && !run.isError && pythonEvaluation && Boolean(plan.objective_understanding);
+  const revisionDatasets = useDatasets(scope, canBindInputs && revisionDraft !== null);
+  const eligibleDatasets = revisionDatasets.isError ? [] : (revisionDatasets.data?.items ?? [])
+    .filter(row => row.latest.corpus_version_id === null);
+  const datasetForBinding = revisionDataset && eligibleDatasets.find(row => row.latest.id === revisionDataset);
+  const revisionArtifacts = useArtifacts(scope, canBindInputs && revisionDraft !== null && Boolean(datasetForBinding));
+  const eligibleBaselines = revisionArtifacts.isError ? [] : (revisionArtifacts.data?.items ?? []).filter(row =>
+    row.workspace_id === scope.workspaceId && row.project_id === scope.projectId &&
+    row.reference_baseline_source_eligible === true);
   const recordedExecution = currentRun?.restricted_execution;
   const sourceOnlyReview = experimentScope?.mode === "investigation_only" &&
     experimentScope.requirement === "not_requested" && plan.generate_workspace === true &&
@@ -777,10 +815,10 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
     mutationFn: async (attemptId: string) => saveVerifiedDownload(
       await client.downloadSandboxArtifact(scope, plan.id, attemptId), "sandbox-fixture.bin"),
   });
-  if (deniedScopedRead(run.error)) {
+  if (deniedScopedRead(run.error) || deniedScopedRead(pythonReview.error)) {
     return <section aria-label="Research run unavailable" className="grid gap-3">
       <h1 className="studio-title">Research run unavailable</h1>
-      <ProblemNotice error={run.error} />
+      <ProblemNotice error={deniedScopedRead(run.error) ? run.error : pythonReview.error} />
     </section>;
   }
 
@@ -809,8 +847,16 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
   const refreshSavedSetup = plan.can_refresh_experiment_setup === true && run.data === null &&
     !run.isError && !plan.superseded_by_id && !guidance && !revisionAttachment.archive &&
     !revisedSnapshot && revisedObjective === plan.objective;
+  const bindingOnly = canBindInputs && revisedObjective === plan.objective && !guidance &&
+    !revisionAttachment.archive && !revisedSnapshot;
+  const hasBindingSelection = Boolean(revisionDataset);
+  const validBinding = bindingOnly && datasetForBinding &&
+    (!revisionBaseline || eligibleBaselines.some(row => row.id === revisionBaseline)) &&
+    (revisionDataset !== plan.development_dataset?.version_id ||
+      Boolean(revisionBaseline && revisionBaseline !== plan.python_reference_baseline?.artifact_id));
   const canSaveRevision = canRevise && revisedObjective && !revise.isPending &&
-    (!revisionAttachment.archive || revisedSnapshot) && (refreshSavedSetup || guidance || revisedObjective !== plan.objective || (revisedSnapshot && revisedSnapshot !== plan.snapshot_id));
+    (hasBindingSelection ? validBinding : ((!revisionAttachment.archive || revisedSnapshot) &&
+      (refreshSavedSetup || guidance || revisedObjective !== plan.objective || (revisedSnapshot && revisedSnapshot !== plan.snapshot_id))));
   const limits = records(study?.model_limits);
   const canContinueResearch = canRevise && currentRun?.control_state !== "cancelled";
   const missingCandidateAtLimit = execution?.reason_code === "object_candidate_missing" && !executionSha &&
@@ -826,6 +872,8 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
     setGuidanceConstraint(constraint);
     setGuidanceReference("");
     setGuidanceWorkspace(false);
+    setRevisionDataset("");
+    setRevisionBaseline("");
     setRevisionDraft(plan.objective);
   };
 
@@ -1078,7 +1126,10 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
       }}>
         <form className="grid gap-3" onSubmit={event => {
           event.preventDefault();
-          if (canSaveRevision && revisedObjective) revise.mutate({ objective: revisedObjective, snapshotId: revisedSnapshot, guidance });
+          if (canSaveRevision && revisedObjective) revise.mutate(validBinding ? {
+            objective: plan.objective, snapshotId: plan.snapshot_id ?? undefined,
+            guidance: { dataset_version_id: revisionDataset, reference_baseline_artifact_id: revisionBaseline || undefined },
+          } : { objective: revisedObjective, snapshotId: revisedSnapshot, guidance });
         }}>
           {revisionDraft !== null && hasActiveLane && <Notice tone="info">
             This draft stays in this tab. You can save a new plan revision once the current run ends.
@@ -1100,6 +1151,33 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           {objectiveReview && !plan.generate_workspace && !plan.decision_benchmark && <label className="flex items-center gap-2 text-sm">
             <input type="checkbox" checked={guidanceWorkspace} onChange={event => setGuidanceWorkspace(event.target.checked)} /> Generate experimental code on the next approved run
           </label>}
+          {canBindInputs && revisionDraft !== null && (bindingOnly || hasBindingSelection) && <div className="grid gap-2 border-t border-line pt-3">
+            <p className="text-sm text-muted">Save the existing interpretation with prepared inputs. This creates a revision for independent review without starting research or transferring approval.</p>
+            {!bindingOnly && <p role="status">Keep the objective, guidance and snapshot unchanged to attach evaluation inputs.</p>}
+            {revisionDatasets.isError && <ProblemNotice error={revisionDatasets.error} />}
+            {!revisionDatasets.isError && !eligibleDatasets.length && <p role="status">
+              {revisionDatasets.isPending ? "Loading prepared datasets." : "No eligible prepared datasets in this project."}
+            </p>}
+            {(eligibleDatasets.length > 0 || revisionDataset) && <Field label="Prepared development dataset" htmlFor="revision-development-dataset">
+              <Select id="revision-development-dataset" value={revisionDataset} disabled={revise.isPending}
+                onChange={event => { setRevisionDataset(event.target.value); setRevisionBaseline(""); }}>
+                <option value="">Do not change evaluation inputs</option>
+                {revisionDataset && !datasetForBinding && <option value={revisionDataset}>Unavailable dataset</option>}
+                {eligibleDatasets.map(row => <option key={row.latest.id} value={row.latest.id}>{row.name}</option>)}
+              </Select>
+            </Field>}
+            {revisionArtifacts.isError && datasetForBinding && <ProblemNotice error={revisionArtifacts.error} />}
+            {datasetForBinding && (eligibleBaselines.length > 0 || revisionBaseline) &&
+              <Field label="Existing reference workspace (optional)" htmlFor="revision-reference-workspace">
+                <Select id="revision-reference-workspace" value={revisionBaseline} disabled={revise.isPending}
+                  onChange={event => setRevisionBaseline(event.target.value)}>
+                  <option value="">Do not select a reference</option>
+                  {revisionBaseline && !eligibleBaselines.some(row => row.id === revisionBaseline) &&
+                    <option value={revisionBaseline}>Unavailable reference workspace</option>}
+                  {eligibleBaselines.map(row => <option key={row.id} value={row.id}>{row.name} ({row.content_sha256.slice(0, 12)})</option>)}
+                </Select>
+              </Field>}
+          </div>}
           {revisionDraft !== null && canRevise && plan.domain === "repository" && <details>
             <summary className="cursor-pointer py-2 text-sm font-medium">{plan.snapshot_id ? "Replace attached snapshot" : "Attach a source snapshot"}</summary>
             <RepositoryAttachment attachment={revisionAttachment} id="revision-source" disabled={revise.isPending} />
@@ -1204,7 +1282,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
                     ? " Public reference availability is not confirmed."
                     : " Live public reference lookup is unavailable for this plan.")}</p>
               {canReadPythonReferences && <label className="flex items-start gap-2 text-sm">
-                <input type="checkbox" checked={readPythonReferences} disabled={requestReview.isPending}
+                <input type="checkbox" checked={readPythonReferences} disabled={!!approvalState || requestReview.isPending}
                   onChange={event => setPythonPublicConsent(event.target.checked ? pythonPublicKey : "")} />
                 Allow bounded public reference lookup for this revision. Recursion may send reviewed search topics and
                 excerpts from approved public sources to the configured providers. This does not authorize sandbox internet access.
@@ -1212,10 +1290,10 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
               {meteredConsent ? <p role="note">Your model provider may charge for this run. No dollar cap applies.
                 {noAggregateCallCap ? "Provider, per-call output, time and sandbox limits still apply. Model calls and token use are still recorded." : noAggregateTokenCap ? "Per-call output, call-count, time and sandbox limits still apply. Token use is still recorded." : "The model-call, token, time and sandbox limits still apply."}</p>
                 : <p className="text-muted">No paid model calls are authorized.</p>}
-              <Button variant="primary" disabled={requestReview.isPending || !validBudget}
-                onClick={() => requestReview.mutate(true)}>{meteredConsent ? "Approve and start with paid model usage" : "Approve and start"}</Button>
-              {meteredConsent && !pythonReview.data && <Button disabled={requestReview.isPending}
-                onClick={() => requestReview.mutate(false)}>Prepare evaluation only</Button>}
+              <Button variant="primary" disabled={!!approvalState || requestReview.isPending || !validBudget}
+                onClick={() => void submitApproval(() => requestReview.mutateAsync(true))}>{meteredConsent ? "Approve and start with paid model usage" : "Approve and start"}</Button>
+              {meteredConsent && !pythonReview.data && <Button disabled={!!approvalState || requestReview.isPending}
+                onClick={() => void submitApproval(() => requestReview.mutateAsync(false))}>Prepare evaluation only</Button>}
             </> : <>
               <p role="status" className="text-muted">
                 {automaticPythonModelAvailable === false
@@ -1224,8 +1302,8 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
                 Evaluation preparation does not authorize model calls.
               </p>
               <Button disabled={true}>Approve and start</Button>
-              {!pythonReview.data && <Button disabled={requestReview.isPending}
-                onClick={() => requestReview.mutate(false)}>Prepare evaluation only</Button>}
+              {!pythonReview.data && <Button disabled={!!approvalState || requestReview.isPending}
+                onClick={() => void submitApproval(() => requestReview.mutateAsync(false))}>Prepare evaluation only</Button>}
             </>}
           </>}
           {automaticStart === "authorized" && canAuthorizeBudget && <Button
@@ -1344,8 +1422,8 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
                 ? "Workspace generation requires a workspace owner to approve model research."
                 : modelReadiness || "Waiting for a model research worker for this project."}
             </p>)}
-        <Button className="min-h-11" variant={objectiveReview && canUseModel && !allowModel ? "default" : "primary"} disabled={approve.isPending || blockedExperimentScope || ((pythonEvaluation || needsExperimentConsent) && (!canOptIntoExecution || !automaticExecution)) || (plan.generate_workspace && !allowModel) || (allowModel && (!canUseModel || !validBudget))}
-          onClick={() => approve.mutate()}>
+        <Button className="min-h-11" variant={objectiveReview && canUseModel && !allowModel ? "default" : "primary"} disabled={!!approvalState || approve.isPending || blockedExperimentScope || ((pythonEvaluation || needsExperimentConsent) && (!canOptIntoExecution || !automaticExecution)) || (plan.generate_workspace && !allowModel) || (allowModel && (!canUseModel || !validBudget))}
+          onClick={() => void submitApproval(() => approve.mutateAsync())}>
           {approve.isPending ? "Queuing…" : allowModel && modelRequiresBudget && spendMicros
             ? `Approve up to ${usd(spendMicros)} and start` : allowModel ? "Approve and start model research"
             : objectiveReview ? "Start offline review" : staticReview ? "Start static review" : "Approve and queue experiment"} <ArrowRight size={16} aria-hidden />
@@ -1354,6 +1432,15 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
       </div>}
       {canRunPlan && !pythonEvaluation && !plan.superseded_by_id && run.data === null && !canApprove &&
         <Notice tone="info">Research runs require project write access and an enabled repository worker.</Notice>}
+      {approvalState === "uncertain" && !currentRun && automaticStart !== "authorized" && automaticStart !== "started" &&
+        <Notice tone="warning">
+          <p role="status">The last request may have reached Recursion. Check its status before taking any further action.</p>
+          <Button type="button" disabled={run.isFetching || pythonReview.isFetching}
+            onClick={() => {
+              if (canRunPlan) void run.refetch();
+              if (pythonEvaluation) void pythonReview.refetch();
+            }}>Check plan status</Button>
+        </Notice>}
       {approvalConflict ? <Notice tone="info">
         <strong>This plan already has a run.</strong>{" "}
         The new settings were not applied. Use a new plan revision to change them.
@@ -1367,14 +1454,17 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
       </Notice> : approve.error && <ProblemNotice error={approve.error} />}
       {canRunPlan && run.error && <ProblemNotice error={run.error} />}
     </ResearchRunHeader>
-    {canRunPlan && run.data === undefined && (run.isPending
+      {!(objectiveReview && ["agents", "experiments", "code"].includes(view)) && canRunPlan && run.data === undefined && (run.isPending
       ? <p role="status" className="studio-panel studio-content text-sm text-muted">Loading research run status…</p>
       : <div><Button disabled={run.isFetching} onClick={() => void run.refetch()}>Retry loading research</Button></div>)}
     <Tabs tabs={currentTabs} active={view} label="Research workspace" appearance="studio" manualActivation
       onChange={next => navigate(researchRecordPath(planPath, next))}>
+      {objectiveReview && ["agents", "experiments", "code"].includes(view) && canRunPlan && run.data === undefined ? (run.isPending
+      ? <p role="status" className="studio-panel studio-content text-sm text-muted">Loading research run status…</p>
+      : <div><Button disabled={run.isFetching} onClick={() => void run.refetch()}>Retry loading research</Button></div>) : <>
       {view === "activity" && objectiveReview && <ResearchSynthesis study={study} />}
       {view === "activity" && objectiveReview && run.data !== undefined && !plan.superseded_by_id &&
-        <RunJourney run={run.data} stale={run.isError && Boolean(run.data)} review={pythonReview.isError ? null : pythonReview.data} setupDetail={setupDetail} path={planPath} modelBlocked={pythonEvaluation && !automaticConsentAvailable && automaticPythonModelAvailable === false}
+        <RunJourney run={run.data} stale={(run.isError && Boolean(run.data)) || (pythonReview.isError && Boolean(pythonReview.data))} review={pythonReview.data} setupDetail={setupDetail} path={planPath} modelBlocked={pythonEvaluation && !automaticConsentAvailable && automaticPythonModelAvailable === false}
           experimentRequested={needsExperimentConsent || pythonEvaluation || Boolean(execution || run.data?.experiment_history || plan.restricted_contract)} />}
       {view === "activity" && (run.data ? <div className="grid gap-4">
         {objectiveReview && <AgentBrief study={study} run={run.data} path={planPath} />}
@@ -1758,6 +1848,7 @@ export function ResearchWorkspace({ scope, plan, fixtureTitle, canApprove, canCo
           <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-all rounded bg-bg p-3 text-xs">{JSON.stringify(evidence, null, 2)}</pre>
         </details>}
       </section>}
+    </>}
     </Tabs>
   </div>;
 }

@@ -1403,6 +1403,23 @@ class TestSourcesAndArtifacts(ApiTestCase):
         self.assertEqual(download.status_code, 200)
         self.assertEqual(download.content, b"report-bytes")
 
+    def test_artifact_download_distinguishes_policy_denial_from_storage_failure(self):
+        from unittest.mock import patch
+        from research.api.object_storage import ObjectReadDenied, ObjectStorageError
+
+        artifact = self.client.post(f"{self.base}/artifacts", headers=self.headers,
+                                    json={"name": "test", "content_base64": "dGVzdA=="})
+        self.assertEqual(artifact.status_code, 201, artifact.text)
+        url = f"{self.base}/artifacts/{artifact.json()['id']}/download"
+        for error, status, code in (
+            (ObjectReadDenied("Not allowed"), 403, "OBJECT_READ_NOT_AUTHORIZED"),
+            (ObjectStorageError("Read failed"), 503, "OBJECT_STORAGE_UNAVAILABLE"),
+        ):
+            with self.subTest(status=status), patch.object(self.client.app.state.store.objects, "read", side_effect=error):
+                response = self.client.get(url, headers=self.headers)
+                self.assertEqual(response.status_code, status, response.text)
+                self.assertEqual(response.json()["code"], code)
+
     def test_workspace_project_flow_and_listing(self):
         response = self.client.get(f"/api/v1/workspaces/{self.ws_id}/projects",
                                    headers=self.headers)

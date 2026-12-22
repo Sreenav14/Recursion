@@ -193,7 +193,7 @@ def hot_python_role_environment(environ, lane):
             return {}
         values = decoded["environment"]
         if lane == "api":
-            return values if (set(values) <= {"RECURSION_PYTHON_REVIEW_FEATURE_KEYS", "RECURSION_REFERENCE_STAGING_KEYS"}
+            return values if (set(values) <= {"RECURSION_PYTHON_REVIEW_FEATURE_KEYS", "RECURSION_REFERENCE_STAGING_KEYS", "RECURSION_REFERENCE_DOWNLOAD_KEYS"}
                               and all(type(value) is str for value in values.values())) else {}
         permitted = {"RECURSION_ENABLE_PHASE1_PYTHON", "RECURSION_ENABLE_PROMOTED_REGULAR_PYTHON",
                      "RECURSION_REGULAR_PYTHON_PROJECTS", "RECURSION_PYTHON_COMMISSIONED_PROJECT_SCOPES"}

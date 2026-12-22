@@ -12,6 +12,17 @@ def _conceptual_study(verdict):
 
 
 class ObjectiveReportTests(unittest.TestCase):
+    def test_malformed_saved_citation_records_do_not_hide_the_report(self):
+        from research.api.objective_report import objective_summary
+
+        for audit in (None, [None, {"claims": None}, {"claims": ["truncated", {"quote_matched": False}]}]):
+            with self.subTest(audit=audit):
+                study = {"citation_audit": audit}
+                summary = objective_summary(study, [])
+                self.assertEqual(summary["quotation_checks"]["matched"], 0)
+                self.assertTrue(any("malformed" in item for item in summary["limitations"]))
+                self.assertIs(study["citation_audit"], audit)
+
     def test_report_leads_with_conceptual_answer_and_identifies_self_check(self):
         for verdict, status in (("met", "answer_produced"), ("uncertain", "answer_needs_review")):
             with self.subTest(verdict=verdict):

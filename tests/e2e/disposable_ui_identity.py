@@ -12,6 +12,7 @@ import json
 import re
 
 from .disposable_object_boundary import APPROVED_REPO, DATABASE, HEAD, _validate_container_identity
+from .disposable_ui_private_network import validate_private_network
 
 
 # Include the primary/rehearsal listeners and app defaults even when stopped.
@@ -46,7 +47,7 @@ def cached_config_image_id(details):
     return image_id
 
 
-def validate_ui_target(item, *, container_id, nonce, image_id, port):
+def validate_ui_target(item, *, container_id, nonce, image_id, port, private_network=None, network_id=None):
     """Require one IPv4 host-side loopback mapping, not an egress guarantee."""
     validate_requested_port(port, ())
     if type(item) is not dict or not isinstance(image_id, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
@@ -69,10 +70,22 @@ def validate_ui_target(item, *, container_id, nonce, image_id, port):
             or type(networks) is not dict or host.get("Binds") or host.get("VolumesFrom")):
         raise PermissionError("Existing launch profiles or host mounts cannot be used for UI QA.")
     expected = {"5432/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(port)}]}
-    if (host.get("NetworkMode") != "bridge" or host.get("PortBindings") != expected
-            or network.get("Ports") != expected or set(networks) != {"bridge"}
-            or host.get("PublishAllPorts")):
-        raise PermissionError("Expected only the exact disposable loopback binding.")
+    isolated = private_network is not None or network_id is not None
+    network_name = (validate_private_network(private_network, network_id=network_id, nonce=nonce,
+                                             container_id=container_id) if isolated else "bridge")
+    endpoint = networks.get(network_name)
+    mismatches = tuple(code for code, mismatch in (
+        ("host_network_mode", host.get("NetworkMode") not in
+         ((network_name, network_id) if isolated else ("bridge",))),
+        ("endpoint_network_identity", isolated and (type(endpoint) is not dict
+                                                     or endpoint.get("NetworkID") != network_id)),
+        ("configured_port_binding", host.get("PortBindings") != expected),
+        ("effective_port_binding", network.get("Ports") != expected),
+        ("attached_network_set", set(networks) != {network_name}),
+        ("publish_all_ports", bool(host.get("PublishAllPorts"))),
+    ) if mismatch)
+    if mismatches:
+        raise PermissionError("Expected only the exact disposable loopback binding: " + ", ".join(mismatches))
 
     try:
         _validate_container_identity(item, container_id=container_id, nonce=nonce, image_id=image_id)
@@ -114,10 +127,12 @@ class VerifiedScratchBinding:
     runtime_owner: str
 
 
-def bind_ready_fixture(*, item, image_details, facts, expected_system_identifier, container_id, nonce, port):
+def bind_ready_fixture(*, item, image_details, facts, expected_system_identifier, container_id, nonce, port,
+                       private_network=None, network_id=None):
     """Join trusted observations, never request bodies, CLI JSON, or DSNs."""
     image_id = cached_config_image_id(image_details)
-    validate_ui_target(item, container_id=container_id, nonce=nonce, image_id=image_id, port=port)
+    validate_ui_target(item, container_id=container_id, nonce=nonce, image_id=image_id, port=port,
+                       private_network=private_network, network_id=network_id)
     if validate_fixture_schema(facts, expected_system_identifier=expected_system_identifier) != "ready":
         raise PermissionError("UI binding requires a migrated and verified disposable database.")
     return VerifiedScratchBinding(

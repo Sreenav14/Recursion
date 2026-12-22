@@ -294,7 +294,24 @@ def objective_summary(study, history):
     missing = [row["resource"] for row in study.get("resource_matches", [])
                if row.get("required") and row.get("status") != "evaluator_input" and retained.isdisjoint(row.get("source_ids") or []) and row.get("resource")]
     projected = revalidate_citation_audit(study)
-    claims = [claim for audit in projected.get("citation_audit", []) for claim in audit.get("claims", [])]
+    stored_audits = projected.get("citation_audit", [])
+    malformed_audit = not isinstance(stored_audits, list)
+    audits = []
+    claims = []
+    for audit in stored_audits if isinstance(stored_audits, list) else ():
+        if not isinstance(audit, dict):
+            malformed_audit = True
+            continue
+        audits.append(audit)
+        rows = audit.get("claims", [])
+        if not isinstance(rows, list):
+            malformed_audit = True
+            continue
+        for claim in rows:
+            if isinstance(claim, dict):
+                claims.append(claim)
+            else:
+                malformed_audit = True
     unchecked = [claim for claim in claims if claim.get("quote_matched") is not True]
     decision = _decision(study, history)
     limits = decision.setdefault("limitations", [])
@@ -329,7 +346,7 @@ def objective_summary(study, history):
     symbolic = []
     from ..evaluation.symbolic_identity import verify_polynomial_identity
 
-    for audit in study.get("citation_audit", []):
+    for audit in audits:
         receipt = audit.get("symbolic_identity")
         if type(receipt) is not dict:
             continue
@@ -342,7 +359,11 @@ def objective_summary(study, history):
         limits.append("Symbolic checks establish only the submitted rational polynomial equalities, not a complete proof.")
     if symbolic_pending:
         decision["next_step"] += " Resolve failed or unsupported symbolic checks."
-    if decision.get("assessment") == "model_self_check" and (missing or unchecked or undelivered or pending or symbolic_pending):
+    if malformed_audit:
+        limits.append("Some stored citation audit records were malformed and could not be verified.")
+    if decision.get("assessment") == "model_self_check" and (
+        missing or unchecked or undelivered or pending or symbolic_pending or malformed_audit
+    ):
         decision["status"] = "answer_needs_review"
     return {
         **decision,

@@ -558,6 +558,50 @@ it("rotates the idempotency key after a server preview error while preserving it
   expect(keys[2]).not.toBe(keys[1]);
 });
 
+it("does not suggest a charged preview when the admission check refused dispatch", async () => {
+  currentRole.value = "owner";
+  const scope = { workspaceId: "workspace", projectId: "project" };
+  client.researchCapabilities.mockResolvedValue({ objective_preview_available: true, local_objective_models: true });
+  client.interpretObjective.mockRejectedValueOnce(new ApiError({
+    type: "about:blank", title: "Busy", status: 503, code: "OBJECTIVE_PREVIEW_PROJECT_BUSY",
+    detail: "No model call was made by this request.", request_id: "blocked",
+  }));
+  render(<QueryClientProvider client={new QueryClient()}><ResearchScreen scope={scope} initialObjective="Compare insulation materials." /></QueryClientProvider>);
+  const start = await screen.findByRole("button", { name: "Interpret objective" });
+  await waitFor(() => expect(start).toBeEnabled());
+  fireEvent.click(start);
+  fireEvent.click(await screen.findByText("Authorize and interpret"));
+  await screen.findByText(/No model call was made by this request/);
+  expect(screen.queryByRole("button", { name: "Check previous result" })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Interpret objective" }));
+  await screen.findByText("Authorize and interpret");
+  expect(client.interpretObjective).toHaveBeenCalledTimes(1);
+});
+
+it("checks an uncertain paid preview with its original key and only makes a fresh call after new consent", async () => {
+  currentRole.value = "owner";
+  const scope = { workspaceId: "workspace", projectId: "project" };
+  client.researchCapabilities.mockResolvedValue({ objective_preview_available: true, local_objective_models: true });
+  const error = new ApiError({ type: "about:blank", title: "Preview timed out", status: 0, detail: "No reply.", code: "OBJECTIVE_PREVIEW_TIMEOUT", request_id: "first" });
+  client.interpretObjective.mockRejectedValueOnce(error).mockRejectedValueOnce(error).mockRejectedValueOnce(error);
+  render(<QueryClientProvider client={new QueryClient()}><ResearchScreen scope={scope} initialObjective="Compare insulation materials." /></QueryClientProvider>);
+  const start = await screen.findByRole("button", { name: "Interpret objective" });
+  await waitFor(() => expect(start).toBeEnabled());
+  fireEvent.click(start);
+  fireEvent.click(await screen.findByText("Authorize and interpret"));
+  fireEvent.click(await screen.findByRole("button", { name: "Check previous result" }));
+  await waitFor(() => expect(client.interpretObjective).toHaveBeenCalledTimes(2));
+  const [first, check] = client.interpretObjective.mock.calls;
+  if (!first || !check) throw new Error("Expected one dispatch and one replay");
+  expect(check).toEqual([...first, undefined, true]);
+  fireEvent.click(await screen.findByRole("button", { name: "Request a new paid interpretation" }));
+  expect(client.interpretObjective).toHaveBeenCalledTimes(2);
+  fireEvent.click(await screen.findByText("Authorize and interpret"));
+  await waitFor(() => expect(client.interpretObjective).toHaveBeenCalledTimes(3));
+  expect(client.interpretObjective.mock.calls[2]?.[2]).toEqual(expect.any(String));
+  expect(client.interpretObjective.mock.calls[2]?.[2]).not.toBe(first[2]);
+});
+
 it("keeps a truncated draft, offers pending save and asks again before another metered preview", async () => {
   currentRole.value = "owner";
   const scope = { workspaceId: "workspace", projectId: "project" };
@@ -734,4 +778,28 @@ it("clears the displayed preview after a rejected Python scope reset without dis
   expect(remove).toBeEnabled();
   expect(client.interpretObjective).toHaveBeenCalledTimes(1);
   expect(client.reviseResearchPlan).toHaveBeenCalledTimes(1);
+});
+
+it("shows the isolated synthetic pending objective to a viewer without offering any write or review action", async () => {
+  currentRole.value = "viewer";
+  const scope = { workspaceId: "workspace", projectId: "project" };
+  const plan = Object.freeze({
+    id: "synthetic-draft", revision: 1, domain: "auto", state: "needs_input",
+    objective: "Compare two ways to organize a synthetic research notebook.",
+    objective_review_pending: true, plan_sha256: "a".repeat(64),
+  });
+  const cache = new QueryClient();
+  client.getResearchPlan.mockResolvedValue(plan);
+  client.researchCapabilities.mockResolvedValue({ objective_preview_available: true, local_objective_models: true });
+  render(<QueryClientProvider client={cache}><ResearchScreen scope={scope} planId={plan.id} /></QueryClientProvider>);
+  expect(await screen.findByRole("heading", { name: "Objective interpretation pending" })).toBeVisible();
+  expect(screen.getByText(plan.objective)).toBeVisible();
+  expect(screen.getByText(/An editor with access to the active project can interpret this draft/)).toBeVisible();
+  expect(screen.queryByRole("textbox", { name: "Research objective" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /Interpret objective|Save|Prepare evaluation|Request review|Approve|Start/i })).not.toBeInTheDocument();
+  expect(client.getResearchPlan).toHaveBeenCalledWith(scope, plan.id, expect.any(AbortSignal));
+  expect(cache.getQueryData(["research-plan", scope.workspaceId, scope.projectId, plan.id])).toBe(plan);
+  expect(client.createResearchPlan).not.toHaveBeenCalled();
+  expect(client.reviseResearchPlan).not.toHaveBeenCalled();
+  expect(client.interpretObjective).not.toHaveBeenCalled();
 });

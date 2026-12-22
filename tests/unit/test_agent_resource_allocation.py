@@ -59,3 +59,58 @@ class AgentResourceAllocationTests(TestCase):
         self.assertEqual(len(payload["evidence"]), 2)
         with self.assertRaises(ValueError):
             pack_agent_context(payload, max_bytes=2)
+
+    def test_insufficient_context_reports_final_char_count_after_optional_trimming(self):
+        import json
+        from research.agents.resource_allocation import AgentContextTooLarge, pack_agent_context
+
+        payload = {"task": "line\n" + chr(0x1F600), "evidence": ["discard this"], "earlier_audit": []}
+        required = len(json.dumps(payload | {"evidence": []}, ensure_ascii=False))
+        with self.assertRaises(AgentContextTooLarge) as refusal:
+            pack_agent_context(payload, max_bytes=1024, max_text_chars=required - 1)
+        self.assertEqual(refusal.exception.required_chars, required)
+        self.assertEqual(refusal.exception.limit_chars, required - 1)
+        self.assertNotIn(payload["task"], str(refusal.exception))
+
+    def test_versioned_compact_builder_fits_without_changing_unicode_or_constraints(self):
+        import json
+        from research.agents.resource_allocation import AgentContextTooLarge, pack_agent_context
+
+        payload = {"objective": "Estimate " + chr(0x3bc), "criteria": ["MAE", "no web"], "features": ["b", "a"]}
+        compact = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        size = len(compact.encode("utf-8"))
+        seen = []
+
+        def measure(text):
+            seen.append(text)
+            return len(text.encode("utf-8"))
+
+        result = pack_agent_context(payload, max_bytes=size, compact_json=True, measure_bytes=measure)
+        self.assertEqual(seen, [compact])
+        self.assertEqual(json.loads(seen[0]), result)
+        self.assertEqual(result, payload)
+        with self.assertRaises(AgentContextTooLarge):
+            pack_agent_context(payload, max_bytes=size - 1, compact_json=True)
+        with self.assertRaises(AgentContextTooLarge):
+            pack_agent_context(payload, max_bytes=size)
+
+    def test_compact_builder_obeys_full_gateway_envelope_limit(self):
+        import json
+        from research.agents.resource_allocation import AgentContextTooLarge, pack_agent_context
+        from research.intelligence.gateway import GatewayRequest, ModelGateway
+        from research.orchestration.objective_research import WorkspaceSpecialistResult
+
+        gateway = ModelGateway({"qa": object()}, None, {"qa": object()})
+
+        def measure(text):
+            request = GatewayRequest("specialist", structured_input=text,
+                                     structured_contract=WorkspaceSpecialistResult, max_output_tokens=256)
+            return gateway.operation_context_bytes("qa", request)
+
+        payload = {"objective": chr(0x1f600), "criteria": ["MAE", "no web"]}
+        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        cap = measure(text)
+        self.assertGreater(cap, len(text.encode("utf-8")))
+        self.assertEqual(pack_agent_context(payload, max_bytes=cap, compact_json=True, measure_bytes=measure), payload)
+        with self.assertRaises(AgentContextTooLarge):
+            pack_agent_context(payload, max_bytes=cap - 1, compact_json=True, measure_bytes=measure)

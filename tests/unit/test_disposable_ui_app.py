@@ -69,6 +69,38 @@ class DisposableReadOnlyUiTests(TestCase):
                 self.assertEqual(remote.get("/health/live").status_code, 403)
             connect.assert_not_called()
 
+    def test_readiness_runs_the_real_catalog_probes_only_against_attested_scratch(self):
+        from psycopg import OperationalError
+
+        conn, cursor = self.fake_connection()
+        with patch.object(fixture.psycopg, "connect", return_value=conn) as connect:
+            ui = self.assemble()
+            with TestClient(ui.app, client=("192.0.2.1", 50000)) as remote:
+                self.assertEqual(remote.get("/health/ready").status_code, 403)
+                connect.assert_not_called()
+            with TestClient(ui.app, client=("127.0.0.1", 50000)) as client:
+                self.assertEqual(client.post("/health/ready").status_code, 403)
+                connect.assert_not_called()
+                response = client.get("/health/ready")
+                self.assertEqual((response.status_code, response.json()), (200, {"status": "ready"}))
+                connect.assert_called_once()
+                self.assertEqual(connect.call_args.kwargs["port"], self.binding.port)
+                self.assertEqual(connect.call_args.kwargs["dbname"], self.binding.database)
+                self.assertIn("default_transaction_read_only=on", connect.call_args.kwargs["options"])
+                probes = cursor.execute.call_args.args[0]
+                self.assertIn("SET LOCAL ROLE ar_control", probes)
+                self.assertIn("SELECT capability FROM ar.worker_health LIMIT 0", probes)
+
+                cursor.execute.side_effect = OperationalError("private catalog backend")
+                response = client.get("/health/ready")
+                self.assertEqual((response.status_code, response.json()["code"]), (503, "CATALOG_UNAVAILABLE"))
+                self.assertNotIn("private catalog backend", response.text)
+                cursor.execute.reset_mock(side_effect=True)
+                conn.metadata.fetchone.return_value = (["0087"], self.binding.runtime_owner, False, False)
+                response = client.get("/health/ready")
+                self.assertEqual((response.status_code, response.json()["code"]), (503, "CATALOG_UNAVAILABLE"))
+                cursor.execute.assert_not_called()
+
     def test_existing_viewer_is_read_through_the_actual_users_me_route(self):
         conn, cursor = self.fake_connection()
         cursor.fetchone.return_value = (uuid4(),)
@@ -170,10 +202,11 @@ class DisposableReadOnlyUiTests(TestCase):
                             None):
                 with self.subTest(metadata=invalid):
                     conn.metadata.fetchone.return_value = invalid
-                    with self.assertRaisesRegex(PermissionError, "schema or runtime owner drifted"):
+                    with self.assertRaisesRegex(PermissionError, "^schema_metadata:(mismatch:|unexpected_shape$)"):
                         guarded()
             self.assertEqual(conn.close.call_count, 6)
-            self.assertIn("to_regclass('ar.runtime_revisions')", conn.execute.call_args.args[0])
+            self.assertIn("runtime_schema.nspname='ar' AND runtime_catalog.relname='runtime_revisions'", conn.execute.call_args.args[0])
+            self.assertNotIn('to_regclass', conn.execute.call_args.args[0])
 
     def test_app_assembles_from_shared_ui_only_boundary(self):
         import json
@@ -212,13 +245,13 @@ class DisposableReadOnlyUiTests(TestCase):
 
         guarded = fixture._scratch_connector(self.binding, password=self.password)
         with patch.object(fixture.psycopg, "connect", side_effect=OperationalError("private DSN detail")):
-            with self.assertRaisesRegex(PermissionError, "^Could not open the disposable UI session.$") as opened:
+            with self.assertRaisesRegex(PermissionError, "^connect:database_error$") as opened:
                 guarded()
             self.assertTrue(opened.exception.__suppress_context__)
         conn, _ = self.fake_connection()
         conn.execute.side_effect = InsufficientPrivilege("private cluster identity details")
         with patch.object(fixture.psycopg, "connect", return_value=conn):
-            with self.assertRaisesRegex(PermissionError, "^Could not verify the disposable UI session.$") as verified:
+            with self.assertRaisesRegex(PermissionError, "^role_query:insufficient_privilege$") as verified:
                 guarded()
             self.assertTrue(verified.exception.__suppress_context__)
             conn.close.assert_called_once()
@@ -234,3 +267,22 @@ class DisposableReadOnlyUiTests(TestCase):
                 with self.assertRaises(PermissionError):
                     self.assemble()
             connect.assert_not_called()
+
+    def test_connector_reports_only_fixed_failed_attestation_checks(self):
+        from psycopg.errors import InsufficientPrivilege
+
+        conn, _ = self.fake_connection()
+        verify = fixture._scratch_connector(self.binding, password=self.password)
+        with patch.object(fixture.psycopg, "connect", return_value=conn):
+            good = conn.execute.return_value.fetchone.return_value
+            conn.execute.return_value.fetchone.return_value = (
+                "private_database", *good[1:7], ["private_role"], good[8],
+            )
+            with self.assertRaisesRegex(fixture.DisposableSessionError,
+                                        "^role_metadata:mismatch:database,role_set$"):
+                verify()
+            conn.execute.return_value.fetchone.return_value = good
+            conn.metadata.fetchone.side_effect = InsufficientPrivilege("private_schema")
+            with self.assertRaisesRegex(fixture.DisposableSessionError, "^schema_query:insufficient_privilege$"):
+                verify()
+        self.assertEqual(conn.close.call_count, 2)

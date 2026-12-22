@@ -23,6 +23,43 @@ from research.persistence.objective_model_calls import ObjectiveModelCalls
 
 
 class ObjectiveResearchTests(unittest.TestCase):
+    def test_hypothesis_ranking_counts_distinct_verified_passages_only_under_new_pin(self):
+        from research.orchestration.objective_research import audit_approach
+
+        first = "The cache revalidates a stale object before sending it."
+        second = "The conditional response retains the existing payload."
+        sources = [{"id": "one", "excerpt": first}, {"id": "two", "excerpt": second}]
+        repeated = [{"claim": "Documents revalidation.", "evidence_id": "one", "quote": first}] * 4
+        distinct = [repeated[0], {"claim": "Documents conditional response.", "evidence_id": "two", "quote": second}]
+        runs = []
+        for title, claims in (("Repeated citation", repeated), ("Distinct passages", distinct)):
+            result = SpecialistResult.model_validate({"open_questions": [], "approaches": [{"title": title,
+                "hypothesis": "Use conditional cache revalidation.", "proposed_test": "Check stale reads.", "claims": claims}]})
+            runs.append((title, None, sources, result, [audit_approach(result.approaches[0], sources)]))
+        old = prioritize_hypotheses(runs, ["Check stale reads."])
+        new = prioritize_hypotheses(runs, ["Check stale reads."], rank_distinct_passages=True)
+        self.assertEqual(old[0]["title"], "Repeated citation")
+        self.assertNotIn("distinct_matched_passages", old[0])
+        self.assertEqual(new[0]["title"], "Distinct passages")
+        self.assertEqual(new[0]["distinct_matched_passages"], 2)
+        self.assertEqual(new[0]["verification"], "unverified_hypothesis")
+        self.assertEqual(len(runs[0][4][0]["claims"]), 4)
+
+    def test_cache_policy_citation_rejects_conflicting_excerpts_with_the_same_identity(self):
+        from research.orchestration.objective_research import ProposedApproach, audit_approach
+
+        quote = "Pinned entries never expire while a reader holds the cache lock."
+        left = {"id": "cache-notes", "excerpt": quote}
+        right = {"id": "cache-notes", "excerpt": "Pinned entries can expire even while a reader holds the cache lock."}
+        approach = ProposedApproach(title="Cache expiry", hypothesis="Pins prevent expiry.",
+            proposed_test="Inspect the documented expiry rule.", claims=[{"claim": "Pins prevent expiry.",
+                "evidence_id": "cache-notes", "quote": quote}])
+        for sources in ([left, right], [right, left], [left, right, left]):
+            audit = audit_approach(approach, sources)
+            self.assertEqual((audit["matching_quotes"], audit["unverified_citations"]), (0, 1))
+            self.assertFalse(audit["claims"][0]["quote_matched"])
+        self.assertEqual(audit_approach(approach, [left, left])["matching_quotes"], 1)
+
     def test_checkpoint_without_shared_memory_requires_exact_plan_authority(self):
         from langgraph.checkpoint.memory import InMemorySaver
 
@@ -707,6 +744,38 @@ class ObjectiveResearchTests(unittest.TestCase):
                 if not retry_succeeds:
                     self.assertEqual(result["specialist_failures"][0]["status"], "skipped")
                     self.assertEqual(result["model_limits"][0]["reason"], "invalid_json")
+
+    def test_workspace_json_recovery_keeps_exact_schema_and_does_not_repair_source(self):
+        from research.intelligence.litellm_adapter import LiteLLMResearchModels, LiteLLMRequestError
+        from research.orchestration.objective_research import (
+            WorkspaceSpecialistResult, _reviewed_workspace_json_instruction, _reviewed_workspace_retry_instruction,
+        )
+
+        source = 'label = "a\\\\b"\nprint(label)\n'
+        workspace = {"entrypoint": "main.py", "files": [
+            {"path": "main.py", "kind": "source", "content": source}],
+            "metric": "MAE", "baseline": "frozen baseline", "acceptance_criterion": "independent MAE",
+            "representative_inputs": "frozen cases"}
+        payload = {"open_questions": [], "approaches": [
+            {"title": "Builder", "hypothesis": "Bounded candidate", "proposed_test": "Independently compare",
+             "claims": [], "workspace": workspace}]}
+        valid = json.dumps(payload)
+        malformed = valid.replace("print(label)\\n", "print(label)\n", 1)
+        self.assertNotEqual(malformed, valid)
+        with self.assertRaises(LiteLLMRequestError) as rejected:
+            LiteLLMResearchModels._parse(malformed, WorkspaceSpecialistResult)
+        self.assertEqual(rejected.exception.reason, "invalid_json")
+        instruction = _reviewed_workspace_json_instruction()
+        self.assertIn("escape line breaks", instruction)
+        self.assertIn("Do not change approved inputs", instruction)
+        for reason in ("invalid_json", "output_truncated", "empty_output", "invalid_structure"):
+            with self.subTest(reason=reason):
+                correction = _reviewed_workspace_retry_instruction(reason)
+                self.assertNotIn(instruction, correction)
+                parsed = LiteLLMResearchModels._parse(valid, WorkspaceSpecialistResult)
+                self.assertEqual(parsed.approaches[0].workspace.files[0].content, source)
+        self.assertIn("not valid JSON", _reviewed_workspace_retry_instruction("invalid_json"))
+        self.assertIn("truncated", _reviewed_workspace_retry_instruction("output_truncated"))
 
     def test_budget_stop_retains_public_evidence_without_fabricating_a_plan(self):
         source = {"id": "doc", "url": "https://docs.example.com/", "excerpt": "Prior work"}

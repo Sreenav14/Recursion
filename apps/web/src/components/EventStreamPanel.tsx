@@ -41,6 +41,11 @@ function eventTime(iso: string): string {
  */
 export function EventStreamPanel({ events, state, stale, lastConfirmedStatus }: EventStreamPanelProps) {
   const chip = STATE_CHIP[state];
+  const latestTransition = [...events].reverse().find(event => event.status !== null);
+  const confirmedTime = latestTransition && latestTransition.status === lastConfirmedStatus ? eventTime(latestTransition.created_at) : "";
+  const connectionMessage = state === "connecting" ? "Connecting to campaign activity." :
+    state === "disconnected" ? "Activity connection interrupted. Reconnecting automatically." :
+    "Connected. Checking for updates before showing the current status.";
   return (
     <section aria-label="Campaign events" className="grid gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -48,14 +53,12 @@ export function EventStreamPanel({ events, state, stale, lastConfirmedStatus }: 
         <Chip tone={chip.tone}>stream {chip.label}</Chip>
       </div>
       {stale ? (
-        <Notice tone="warning">
-          Connection lost. Showing the last-confirmed status
-          {lastConfirmedStatus ? (
-            <>
-              : <strong>{lastConfirmedStatus}</strong>
-            </>
-          ) : null}
-          . The stream reconnects automatically and replays anything missed.
+        <Notice tone={state === "disconnected" ? "warning" : "info"}>
+          <p>{connectionMessage}</p>
+          {lastConfirmedStatus && <p>
+            Last recorded status: <strong>{lastConfirmedStatus.replaceAll("_", " ")}</strong>
+            {confirmedTime && latestTransition && <> at <time dateTime={latestTransition.created_at}>{confirmedTime}</time></>}.
+          </p>}
         </Notice>
       ) : null}
       {events.length === 0 ? (
@@ -70,18 +73,19 @@ export function EventStreamPanel({ events, state, stale, lastConfirmedStatus }: 
             return (
               <li
                 key={event.sequence}
-                className="flex items-baseline gap-3 border-b border-line py-2 text-sm last:border-0"
+                className="flex flex-wrap items-baseline gap-3 border-b border-line py-2 text-sm last:border-0"
               >
                 <span className="tnum w-8 flex-none font-mono text-[11px] text-subtle">
                   #{event.sequence}
                 </span>
-                <span className="min-w-0 flex-1">
-                  <span className="font-medium">{event.event_type}</span>{" "}
-                  <span className="text-muted">
-                    {event.status ? `status ${event.status}` : ""}
-                    {summary ? `${event.status ? " · " : ""}${summary}` : ""}
-                  </span>
-                </span>
+                <div className="min-w-0 flex-1">
+                  <span className="break-words font-medium">{event.event_type.replaceAll("_", " ")}</span>
+                  {event.status && <span className="text-muted"> · {event.status.replaceAll("_", " ")}</span>}
+                  {summary && <details className="mt-1 break-words text-muted">
+                    <summary className="cursor-pointer">Event details</summary>
+                    <p>{summary}</p>
+                  </details>}
+                </div>
                 <span className="tnum flex-none font-mono text-[11px] text-subtle">
                   {eventTime(event.created_at)}
                 </span>

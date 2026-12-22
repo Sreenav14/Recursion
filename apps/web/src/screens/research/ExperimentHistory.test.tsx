@@ -31,6 +31,7 @@ it("renders recorded iterations, independently verified scores, usage, revision 
   expect(within(one).getByText("Independent evaluation: baseline 11/16; candidate 9/16.")).toBeVisible();
   expect(within(history).getByText("2 of 2 iterations have a verified score.")).toBeVisible();
   expect(within(one).getByText("Measured")).toBeVisible();
+  expect(within(one).getByText("Candidate minus baseline: -2 correct decisions.")).toBeVisible();
   const versions = within(one).getByText("Workspace versions");
   expect(versions.closest("details")).not.toHaveAttribute("open");
   fireEvent.click(versions);
@@ -44,9 +45,9 @@ it("renders recorded iterations, independently verified scores, usage, revision 
   expect(within(one).getByText("Investigate the independently measured loss.")).toBeVisible();
   expect(within(one).getByText(revisionSha)).toBeVisible();
   expect(within(one).getByText("Open revision in iteration 2")).toBeVisible();
-  const decisions = within(one).getByRole("table", { name: "Correct decisions score comparison" });
+  const decisions = within(within(one).getByRole("group", { name: "Independent decision evaluation" })).getByRole("table", { name: "Correct decisions score comparison" });
   expect(within(decisions).getByRole("rowheader", { name: "Baseline" })).toBeVisible();
-  const scores = within(two).getByRole("table", { name: "RMSE score comparison" });
+  const scores = within(within(two).getByRole("group", { name: "Independent numeric evaluation" })).getByRole("table", { name: "RMSE score comparison" });
   expect(within(scores).getByRole("cell", { name: "3" })).toBeVisible();
   expect(within(scores).getByRole("cell", { name: "2" })).toBeVisible();
   expect(within(two).getByText("Lower is better")).toBeVisible();
@@ -76,7 +77,7 @@ it("keeps unverified or invalid scores and unrecorded usage out of the history",
   expect(screen.queryByRole("heading", { name: "Iteration 3" })).toBeNull();
 });
 
-it("uses ranking direction and scale, and does not call a recorded tie a win", () => {
+it("shows only recorded aggregates and does not call a ranking tie a win", () => {
   const numeric = {
     ...second.numeric_result!, metric: "ndcg_at_k" as const, k: 3, direction: "maximize" as const,
     samples: 1, baseline_score: 0.48, candidate_score: 0.48, candidate_minus_baseline: 0,
@@ -85,7 +86,7 @@ it("uses ranking direction and scale, and does not call a recorded tie a win", (
   expect(screen.getByText("1 of 1 iteration has a verified score.")).toBeVisible();
   expect(screen.getByText("Independent evaluation: NDCG@3 on 1 sample.")).toBeVisible();
   expect(screen.getByText("Higher is better")).toBeVisible();
-  expect(screen.getByText("Bars use the full 0–1 score range.")).toBeVisible();
+  expect(screen.queryByRole("figure")).not.toBeInTheDocument();
   expect(screen.getByText(/Scores tied/)).toBeVisible();
   expect(screen.queryByText(/Candidate performed/)).toBeNull();
   expect(screen.getByRole("table", { name: "NDCG@3 score comparison" })).toBeVisible();

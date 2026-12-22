@@ -38,6 +38,35 @@ def _predictions(proposal, features):
 
 
 class ReferenceManifestTests(unittest.TestCase):
+    def test_condition_after_comparator_is_not_dropped_as_reporting_text(self):
+        for text, ranking in (
+            ("Compare with training-set median only if independently approved.", False),
+            ("Use last training observation unless original baseline available.", False),
+            ("Use the last training observation as the baseline, only if approved.", False),
+            ("Use the last training observation as the baseline, provided that it passes review.", False),
+            ("Use popularity as the baseline, but only when the reviewer approves.", True),
+            ("Use training-only median as the baseline only if approved; score by MAE.", False),
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(generated_reference_intent(text, ranking=ranking))
+                self.assertTrue(requires_selected_reference(text))
+        statement = "Use the last training observation as the baseline"
+        for ending in (".", ". If it loses, report limitations.", ", and if it loses, report limitations."):
+            self.assertEqual(generated_reference_intent(statement + ending, ranking=False), (PERSISTENCE, None))
+
+    def test_condition_before_comparator_never_authorizes_a_default(self):
+        for condition in (
+            "If the approved reference cannot be loaded, compare against the last training observation.",
+            "If the median has been independently approved, compare against the training-set median baseline using MAE.",
+            "Provided that the seasonal data have been cleared, compare against the same month of the previous year.",
+        ):
+            for parts in ((condition, None, None), ("Use MAE.", [{"answer": condition}], None),
+                          ("Use MAE.", None, [condition])):
+                with self.subTest(parts=parts):
+                    self.assertIsNone(generated_reference_intent(*parts, ranking=False))
+                    self.assertTrue(requires_selected_reference(*parts))
+        ordinary = "Compare against the last training observation. If it loses, report limitations."
+        self.assertEqual(generated_reference_intent(ordinary, ranking=False), (PERSISTENCE, None))
     def test_explicit_variable_lag_is_selected_without_dataset_specific_default(self):
         for period in (1, 6, 12, 24, 120):
             with self.subTest(period=period):

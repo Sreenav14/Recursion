@@ -430,3 +430,22 @@ The development status command compares the served OpenAPI document with the che
 - Evening QA follow-up: fixed confirmed graph synthesis truncation with a guarded concise retry; the fresh UI retest's first synthesis produced a valid proof without code or data. Merged duplicate PostgreSQL readiness connections; local three-sample medians 857.4 -> 791.4 ms (overlapping ranges). See canonical tracker; no new approval scope or infrastructure.
 
 - Release-candidate follow-up: six lanes resumed; fixed revision request-drift diagnosis, stale progress guidance and malformed retained evidence. Added evaluator-build and stopped fixture cleanup checks. Focused tests passed; no live change, second scored round, restart verification or deployment. See docs/RECURSION_QA_ACCEPTANCE.md.
+
+- Isolated browser rehearsal: temporary Docker container started, but its exact live loopback guard stopped the run before schema or browser work. Verified cleanup of containers, networks and listeners. Added offline mismatch diagnostics; no isolation change or repeat attempt.
+
+- Intelligence follow-up: audited 16 capabilities, confirmed the pinned first-gap behavior offline, fixed conditional fallback intent and ambiguous evidence IDs, and tightened local task registration. Known hypothesis-ranking and live cross-objective evidence gaps are tracked separately. Scratch PostgreSQL relay verified SCRAM and migration; API DB readiness still blocks the browser.
+
+- Dec 18: isolated browser rehearsal passed. The real viewer opened the synthetic pending draft; no edit or execution actions appeared. This verifies only the read-only UI gate, not two-round research recovery.
+
+- Dec 18 live QA: approved app/worker reload passed. Real Estate planning completed, and the new revision dialog bound exact frozen inputs without paying for another interpretation. Fresh independent review pending on revision 3 with normal, bounded automatic start; no verified scores yet.
+
+- Dec 18: Real Estate revision 3 automatically started and passed independent setup. Its UI report identified a planning question that exceeded the schema limit. Both planner calls were rejected; no sandbox or score. No new run submitted.
+
+- Real Estate rev 5: concise planning and candidate generation passed live; comparison_rejected stopped iteration 1 before a verified score.
+
+- Dec 18: sandbox diagnostics and resource-aware candidate guidance now pass 79 targeted tests. Live retest still pending; historic candidate failure cause remains unproven.
+
+- Recursion parallel audit: removed 3 unreferenced decorative components, 1 unused CSS rule and 4 unused imports after reference checks. Read-only AST and graph scans are not a complete semantic review. Local reload healthy; fresh Real Estate revision 6 stopped before run approval on a confirmed preview project-lock timeout.
+- Dec 18 evening QA continuation: 67 targeted tests passed (preview, scoped routes, history, sandbox runner, revision). Advisory preview no longer takes a project write lock; dispatch checks are unchanged. Scoped history preserves first scores when optional receipt details are not authorized. Opt-in guest timing retains completed phases on failure. These fixes are not live-verified. Historical revision-7 worker cause and second score remain open. App-only reload awaits an idle confirmation; no new dispatch, spend or restart.
+- Revision diagnostic follow-up: three pre-provider cancellation branches now log their existing allowlisted reason after durable fenced settlement. 14 feedback and two-round boundary tests passed; no admission or spending behavior changed. This does not establish the historical revision failure or live second-round acceptance.
+- Dec 18 21:15 Central: approved app-only reload passed (web/API 200, exact OpenAPI, four running workers, existing schema 0113). Reopened Real Estate revision 7 in the actual UI without redispatch, independently verified MAE 6.294789 vs 6.335578 on 82 development cases and original receipt digests 63a5fd3a / e5946f70. The UI reports revision did not complete with no revised score. History readback is live verified; two-round revision remains open. No new paid action or infrastructure changes.

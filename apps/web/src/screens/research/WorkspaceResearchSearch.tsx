@@ -62,6 +62,7 @@ function ScopedSearch({ open, workspaceId, onClose }: SearchProps) {
         {results.data.has_more ? "Refine your search to see additional matches." :
           `${results.data.items.length} ${results.data.items.length === 1 ? "match" : "matches"} for “${submitted}”`}
       </p>
+      {!results.data.items.length && !results.data.has_more && <Button className="mt-2" onClick={() => { setTerm(""); setSubmitted(""); input.current?.focus(); }}>Clear search</Button>}
       <ul className="divide-y divide-line">{results.data.items.map(hit => {
         const scope = hit.workspace_id ?? workspace?.id;
         if (!scope) return null;

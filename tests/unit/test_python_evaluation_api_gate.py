@@ -76,6 +76,21 @@ class PythonEvaluationEntryPointTest(TestCase):
         self.assertIsNone(status.json()["automatic_start"])
         self.catalog.research_runs.approve.assert_not_called()
 
+    def test_review_discovery_lock_is_retryable_without_dispatch(self):
+        from psycopg.errors import LockNotAvailable
+
+        rows = [(self.digest,), (True,), ("pending", None, self.now, None), (False,), (False,)]
+        self.cursor.fetchone.side_effect = rows * 2
+        packages = self.catalog.python_evaluation_packages
+        packages.discover.side_effect = [LockNotAvailable("private lock details"), packages.discover.return_value]
+        blocked = self.client.get(self.path, headers=_headers())
+        self.assertEqual((blocked.status_code, blocked.json()["code"]), (503, "PROJECT_TEMPORARILY_BUSY"))
+        self.assertNotIn("private lock details", blocked.text)
+        recovered = self.client.get(self.path, headers=_headers())
+        self.assertEqual((recovered.status_code, recovered.json()["status"]), (200, "pending"))
+        self.catalog.research_runs.approve.assert_not_called()
+        self.assertFalse(any("INSERT INTO" in call.args[0] for call in self.cursor.execute.call_args_list))
+
     def test_exact_metered_opt_out_records_consent_while_worker_is_temporarily_offline(self):
         from research.persistence.python_plan_review import PythonPlanReviewView
 

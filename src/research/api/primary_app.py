@@ -20,7 +20,7 @@ from research.development.reference_feature_store import ReferenceFeatureStore
 from research.kernel import Problem, Scope
 from research.api import bootstrap
 from research.api.settings import load_settings, repo_root
-from research.api.object_storage import API_BUCKETS
+from research.api.object_storage import API_BUCKETS, ObjectReadDenied
 
 WORKSPACE='91cce7eb-ed65-41c3-a476-c4cdc7396ce3'
 COMMIT=ContextVar('allow_live_lab_commit',default=False)
@@ -101,7 +101,7 @@ def reference_staging_startup_status(configured_scope, commissioned, active_proj
             pass  # Intentionally do not log raw provider/configuration failures.
     return status
 ADMITTED={
-    ('POST','/sources'),('POST','/corpora'),('POST','/research/intakes'),('POST','/research/objective-interpretation'),
+    ('POST','/sources'),('POST','/corpora'),('POST','/research/intakes'),('POST','/research/objective-interpretation'),('POST','/research/objective-interpretation/replay'),
     ('POST','/research/repositories'),('POST','/research/repository-uploads'),
 }
 def support_path(verb,suffix):
@@ -145,7 +145,7 @@ def create():
         yield from additional_import_scopes(control, env, dsn=dsn)
 
     old_connector=bootstrap.build_scoped_connector; old_s3=bootstrap.build_s3_client
-    from research.development.reference_staging import build_reference_staging_writer
+    from research.development.reference_staging import build_reference_download_reader, build_reference_staging_writer
 
     reference_scope = env.get("RECURSION_REFERENCE_STAGING_PROJECT_SCOPE")
     @wraps(old_s3)
@@ -160,6 +160,8 @@ def create():
             if (model.name not in {'HeadObject','GetObject','PutObject'} or params.get('Bucket') not in API_BUCKETS
                 or not (regular_source or key.startswith(WORKSPACE+'/'))
                 or any(s in key.lower() for s in ('holdout','confirmation','protected'))):
+                if model.name == 'GetObject':
+                    raise ObjectReadDenied('This storage profile does not permit downloading this object.')
                 raise PermissionError('Object operation outside lab phase')
         client.meta.events.register('before-parameter-build.s3.*',protect)
         return client
@@ -201,6 +203,15 @@ def create():
         str(scope.workspace_id) == WORKSPACE or
         (scope.workspace_id in fresh_knowledge and active_project(str(scope.workspace_id), str(scope.project_id), knowledge_write=True))
     )
+
+    def reference_download_reader(scope):
+        workspace, project = str(scope.workspace_id), str(scope.project_id)
+        if (reference_scope != f"{workspace}/{project}" or not commissioned(workspace, project)
+                or not active_project(workspace, project, knowledge_write=False)):
+            return None
+        return build_reference_download_reader(env, scope, old_s3)
+
+    application.state.reference_download_reader = reference_download_reader
 
     def offline_plan(workspace_id, project_id, plan_id):
         with connector(env['RECURSION_API_REPORT_CATALOG_DSN'])() as conn, conn.transaction():
@@ -244,7 +255,7 @@ def create():
                 # The queue transaction verifies write membership and live importer readiness for this project.
                 commit=True
             elif knowledge_write or (verb in {'POST','PATCH'} and (
-                (sub and REGULAR_RESEARCH.fullmatch(sub)) or (verb=='POST' and sub in {'/research/objective-interpretation','/research/objective-interpretation/local-test'}) or (not sub and verb=='PATCH')
+                (sub and REGULAR_RESEARCH.fullmatch(sub)) or (verb=='POST' and sub in {'/research/objective-interpretation','/research/objective-interpretation/local-test','/research/objective-interpretation/replay'}) or (not sub and verb=='PATCH')
             )):
                 if await run_in_threadpool(active_project,regular['workspace'],regular['project'],knowledge_write=knowledge_write):
                     commit=True
